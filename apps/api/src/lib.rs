@@ -6,6 +6,7 @@
 //! * everything else is served by the static assets binding (`apps/web/dist`).
 
 pub mod config;
+mod gmail_push;
 pub mod logging;
 pub mod platform;
 pub mod tenant;
@@ -19,6 +20,9 @@ pub use tenant::Tenant;
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     logging::init();
     let path = req.path();
+    if gmail_push::is_webhook(&path) {
+        return gmail_push::webhook(req, &env).await;
+    }
     if path == "/api" || path.starts_with("/api/") {
         return api(req, env).await;
     }
@@ -57,6 +61,13 @@ async fn api(mut req: Request, env: Env) -> Result<Response> {
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     logging::init();
+    if let Err(err) = async {
+        env.d1("DB")?.prepare("DELETE FROM gmail_watches WHERE expires_at <= ?")
+            .bind(&[(wireshock_backend::util::now_ms() as f64).into()])?.run().await?;
+        Ok::<_, worker::Error>(())
+    }.await {
+        worker::console_error!("Gmail watch cleanup failed: {err}");
+    }
     match platform::core_env(&env) {
         Ok(e) => {
             if let Err(err) = e.db.cleanup().await {

@@ -72,6 +72,9 @@ pub fn SettingsPage() -> impl IntoView {
 
 fn sign_out(app: App) {
     spawn_local(async move {
+        if let Some(endpoint) = js::push_endpoint().await.ok().and_then(|v| v.as_string()) {
+            let _ = api::post::<_, OkResponse>("/api/push/unsubscribe", &serde_json::json!({ "endpoint": endpoint })).await;
+        }
         let _ = js::push_unsubscribe().await;
         let _ = api::raw("POST", "/api/auth/logout", Some("{}".into())).await;
         sync::wipe_local(app).await;
@@ -631,11 +634,11 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
 #[component]
 fn NotificationsSection() -> impl IntoView {
     let app = app();
-    let perm = RwSignal::new(js::notif_permission());
+    let perm = RwSignal::new(if js::push_supported() { js::notif_permission() } else { "unsupported".into() });
     let subscribed = RwSignal::new(false);
     let busy = RwSignal::new(false);
     spawn_local(async move {
-        subscribed.set(js::push_is_subscribed().await.ok().and_then(|v| v.as_bool()).unwrap_or(false));
+        subscribed.set(js::push_endpoint().await.ok().and_then(|v| v.as_string()).is_some());
     });
     let ios_hint = js::is_ios() && !js::is_standalone();
     view! {
@@ -673,7 +676,12 @@ fn NotificationsSection() -> impl IntoView {
                                 let _ = js::local_notify("WireShock", "Notifications are working. Mail from people will show up like this.", "/#/all").await;
                                 return;
                             }
-                            match api::post::<_, OkResponse>("/api/push/test", &serde_json::json!({})).await {
+                            let Some(endpoint) = js::push_endpoint().await.ok().and_then(|v| v.as_string()) else {
+                                subscribed.set(false);
+                                app.toast_err("Turn on notifications on this device before testing.");
+                                return;
+                            };
+                            match api::post::<_, OkResponse>("/api/push/test", &serde_json::json!({ "endpoint": endpoint })).await {
                                 Ok(_) => app.toast("Test sent — it should arrive in a few seconds."),
                                 Err(e) => app.toast_err(e.message()),
                             }

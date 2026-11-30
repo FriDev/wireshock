@@ -286,8 +286,34 @@ Step-by-step setup: [SELF_HOSTING.md](SELF_HOSTING.md#mail-accounts-on-the-serve
 * Service worker `push` → `showNotification(title,{body, tag, data.url,
   badge, icon, renotify})`, `notificationclick` focuses/opens the URL.
   App badge via `navigator.setAppBadge(unread_total)` where supported.
-* While the app is open and focused, in-app toasts come over the event
-  socket instead of system notifications.
+* Each subscribed device receives eligible Web Push. A focused client shows
+  an in-app toast from the event socket, and its service worker displays a
+  short-lived silent notification. The Settings test sends an alert to the
+  browser subscription that requested it.
+
+### Hosted Gmail mailbox events
+
+For each Google Cloud project whose Gmail OAuth accounts should receive
+near-real-time updates, enable the Gmail and Pub/Sub APIs, create a topic in
+that project, and grant the topic's Pub/Sub Publisher role to
+`gmail-api-push@system.gserviceaccount.com`. Set `GMAIL_PUSH_TOPICS` to a JSON
+object mapping the number at the start of the OAuth client ID to the full
+topic path, for example
+`{"1234567890":"projects/example-project/topics/wireshock-gmail"}`.
+
+Create a wrapped, authenticated push subscription on each topic. Use
+`<app-origin>/api/hooks/gmail` as both the endpoint and the token audience.
+Configure the same push service account for these subscriptions and set
+`GMAIL_PUSH_SERVICE_ACCOUNT` to its email. Apply global database migrations
+before deploying. The Worker verifies the signed token and uses the event to
+wake an inbox sync. It renews watches daily during the tenant's scheduled
+sync. Existing accounts on matching OAuth projects pick up the watch on a
+scheduled pass. Scheduled sync also covers accounts without a configured
+topic and recovers from delayed or dropped events. Self-hosted installations
+use IMAP IDLE for immediate inbox changes.
+
+[Google's Gmail watch setup](https://developers.google.com/workspace/gmail/api/guides/push) ·
+[Authenticated Pub/Sub push](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions)
 * iOS: Web Push only works for PWAs added to the Home Screen (iOS ≥16.4);
   onboarding shows an "Add to Home Screen" hint on iOS Safari.
 

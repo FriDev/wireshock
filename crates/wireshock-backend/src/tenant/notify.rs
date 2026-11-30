@@ -66,25 +66,24 @@ pub async fn new_mail(ctx: &TenantCtx, account: &Account, ids: &[i64]) {
         NotifyMode::All => msgs,
         NotifyMode::People => msgs.into_iter().filter(|m| m.category == Category::People).collect(),
     };
-    // A focused app shows in-app toasts instead of system notifications.
-    if eligible.is_empty() || ctx.has_foreground_client() {
+    if eligible.is_empty() {
         return;
     }
     let unread_total = ctx.store.unread_inbox_total().unwrap_or(0);
     if let Some(p) = payload(account, &eligible, unread_total) {
-        send_all(ctx, &p, "high").await;
+        send(ctx, &p, "high", None).await;
     }
 }
 
 /// Send a payload to every subscription, pruning dead ones. Returns
 /// (delivered, failed) counts.
-pub async fn send_all(ctx: &TenantCtx, payload: &PushPayload, urgency: &str) -> (usize, usize) {
+pub async fn send(ctx: &TenantCtx, payload: &PushPayload, urgency: &str, endpoint: Option<&str>) -> (usize, usize) {
     let Some(vapid) = ctx.env.vapid() else {
         return (0, 0);
     };
     let subs = ctx.store.push_subs().unwrap_or_default();
     let body = serde_json::to_vec(payload).unwrap_or_default();
-    let futures = subs.iter().map(|s| {
+    let futures = subs.iter().filter(|s| endpoint.is_none_or(|e| s.endpoint == e)).map(|s| {
         let vapid = &vapid;
         let body = &body;
         let http = &*ctx.env.http;

@@ -202,34 +202,36 @@ export async function requestNotifPermission() {
 }
 
 export async function pushSubscribe(vapidB64url) {
-  const reg = await navigator.serviceWorker.ready;
+  const reg = await navigator.serviceWorker.getRegistration();
+  if (!reg?.active) throw new Error("Reload WireShock and try turning on notifications again.");
+  const key = new Uint8Array(b64urlToBuf(vapidB64url));
   let sub = await reg.pushManager.getSubscription();
-  if (!sub) {
-    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: new Uint8Array(b64urlToBuf(vapidB64url)) });
+  if (sub) {
+    const currentKey = new Uint8Array(sub.options.applicationServerKey || []);
+    if (currentKey.length !== key.length || key.some((byte, i) => byte !== currentKey[i])) {
+      await sub.unsubscribe();
+      sub = null;
+    }
   }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
   const j = sub.toJSON();
   return JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, device: deviceLabel() });
 }
 
 export async function pushUnsubscribe() {
-  if (!("serviceWorker" in navigator)) return null;
-  const reg = await navigator.serviceWorker.ready;
-  const sub = await reg.pushManager.getSubscription();
+  if (!pushSupported()) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  const sub = await reg?.pushManager.getSubscription();
   if (!sub) return null;
   const j = sub.toJSON();
   await sub.unsubscribe();
   return JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, device: deviceLabel() });
 }
 
-export async function pushIsSubscribed() {
-  if (!pushSupported()) return false;
-  try {
-    const reg = await navigator.serviceWorker.getRegistration();
-    if (!reg) return false;
-    return !!(await reg.pushManager.getSubscription());
-  } catch (_) {
-    return false;
-  }
+export async function pushEndpoint() {
+  if (!pushSupported() || Notification.permission !== "granted") return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return (await reg?.pushManager.getSubscription())?.endpoint ?? null;
 }
 
 export async function localNotify(title, body, url) {

@@ -22,3 +22,5 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 http = "1"
 log = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+sha2 = { version = "0.10", features = ["oid"] }

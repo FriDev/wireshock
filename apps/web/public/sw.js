@@ -213,7 +213,7 @@ async function handlePush(event) {
   }
 
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const focused = windows.find((c) => c.focused);
+  const focused = payload.account_id && windows.find((c) => c.focused);
   if (focused) focused.postMessage({ type: "PUSH", payload });
 
   // Browsers require every push (userVisibleOnly) to show a notification, or

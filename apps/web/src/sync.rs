@@ -228,6 +228,11 @@ fn on_sw_message(app: App, s: &str) {
         Some("DRAIN_OUTBOX") => spawn_local(drain_outbox(app)),
         Some("PUSH") => {
             if let Ok(p) = serde_json::from_value::<PushPayload>(v["payload"].clone()) {
+                if !p.account_id.is_empty() {
+                    // The event socket shows the new-mail toast.
+                    spawn_local(pull(app));
+                    return;
+                }
                 let url = p.url.clone();
                 app.toast_action(format!("{} — {}", p.title, p.body), "Open", 6000, move || {
                     if let Some((_, h)) = url.split_once('#') {
@@ -438,18 +443,25 @@ fn on_event(app: App, ev: ServerEvent) {
                 spawn_local(pull(app));
             }
         }
-        ServerEvent::NewMail { account_id: _, messages } => {
+        ServerEvent::NewMail { account_id, messages } => {
             app.messages.update(|map| {
                 for m in &messages {
                     map.entry(m.id).or_insert_with(|| m.clone());
                 }
             });
-            let focused = web_sys::window().and_then(|w| w.document()).and_then(|d| d.has_focus().ok()).unwrap_or(false);
-            if focused || is_visible() {
-                if let Some(m) = messages.first() {
+            if is_visible() {
+                let mode = app.accounts.with_untracked(|accounts| {
+                    accounts.iter().find(|a| a.id == account_id).map(|a| a.notify)
+                });
+                let eligible: Vec<_> = messages.iter().filter(|m| match mode {
+                    Some(NotifyMode::All) => true,
+                    Some(NotifyMode::People) => m.category == Category::People,
+                    _ => false,
+                }).collect();
+                if let Some(m) = eligible.first() {
                     let id = m.id;
-                    let text = if messages.len() > 1 {
-                        format!("{} new messages", messages.len())
+                    let text = if eligible.len() > 1 {
+                        format!("{} new messages", eligible.len())
                     } else {
                         format!("{}: {}", display_name(&m.from), if m.subject.is_empty() { "(no subject)" } else { &m.subject })
                     };

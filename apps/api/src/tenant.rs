@@ -18,6 +18,7 @@ use crate::platform::{core_env, to_core, to_worker, DoSql};
 pub struct Tenant {
     core: wireshock_backend::tenant::Tenant,
     host: Rc<DoHost>,
+    env: Env,
 }
 
 /// Per-socket state persisted across hibernation.
@@ -87,15 +88,19 @@ impl DurableObject for Tenant {
         }
         let sql = state.storage().sql();
         let host = Rc::new(DoHost { state });
-        let env = core_env(&env).expect("D1 binding `DB` is required");
+        let core_config = core_env(&env).expect("D1 binding `DB` is required");
         Self {
-            core: wireshock_backend::tenant::Tenant::new(env, Rc::new(DoSql(sql)), host.clone()),
+            core: wireshock_backend::tenant::Tenant::new(core_config, Rc::new(DoSql(sql)), host.clone()),
             host,
+            env,
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let user = req.headers().get(USER_HEADER)?.unwrap_or_default();
+        if req.path() == crate::gmail_push::SYNC_PATH && req.method() == Method::Post {
+            return crate::gmail_push::sync_inbox(self.core.ctx.clone(), &user, &req.text().await?).await;
+        }
         let is_ws = req.headers().get("Upgrade")?.map(|u| u.eq_ignore_ascii_case("websocket")).unwrap_or(false);
         if is_ws && req.path() == "/api/events" {
             if let Err(e) = self.core.ctx.bind_tenant(&user) {
@@ -109,6 +114,9 @@ impl DurableObject for Tenant {
 
     async fn alarm(&self) -> Result<Response> {
         self.core.alarm().await;
+        if let Err(error) = crate::gmail_push::renew(&self.env, &self.core.ctx).await {
+            log::warn!("Gmail watch maintenance failed: {error}");
+        }
         Response::ok("ok")
     }
 

@@ -205,9 +205,11 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             if ctx.env.vapid().is_none() {
                 return Err(ApiErr::not_configured("Web Push"));
             }
-            if !ctx.store.has_push_subs()? {
-                return Err(ApiErr::bad_request("No push subscriptions on this account yet"));
+            #[derive(Deserialize)]
+            struct Test {
+                endpoint: Option<String>,
             }
+            let test: Test = req.json()?;
             let payload = PushPayload {
                 title: "WireShock".into(),
                 body: "Notifications are working.".into(),
@@ -217,9 +219,13 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
                 message_id: None,
                 unread_total: ctx.store.unread_inbox_total()?,
             };
-            let (ok, failed) = notify::send_all(&ctx, &payload, "normal").await;
-            if ok == 0 && failed > 0 {
-                return Err(ApiErr::connection_failed("Push service rejected the notification"));
+            let (ok, failed) = notify::send(&ctx, &payload, "high", test.endpoint.as_deref()).await;
+            if ok == 0 {
+                return Err(if failed > 0 {
+                    ApiErr::connection_failed("Push service rejected the notification. Turn notifications on again and retry.")
+                } else {
+                    ApiErr::bad_request("Turn on notifications on this device before testing.")
+                });
             }
             http::ok()
         }

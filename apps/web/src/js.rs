@@ -84,8 +84,8 @@ extern "C" {
     pub async fn push_subscribe(vapid: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = pushUnsubscribe)]
     pub async fn push_unsubscribe() -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(catch, js_name = pushIsSubscribed)]
-    pub async fn push_is_subscribed() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = pushEndpoint)]
+    pub async fn push_endpoint() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = localNotify)]
     pub async fn local_notify(title: &str, body: &str, url: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = setBadge)]
