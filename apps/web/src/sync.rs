@@ -43,6 +43,10 @@ pub struct LocalDraft {
     pub html: String,
     pub reply_to_id: Option<MessageId>,
     pub forward_of_id: Option<MessageId>,
+    #[serde(default)]
+    pub draft_message_id: Option<MessageId>,
+    #[serde(default)]
+    pub attachments: Vec<OutgoingAttachment>,
     pub updated_at: f64,
 }
 
@@ -95,6 +99,57 @@ pub async fn draft_put(d: &LocalDraft) {
 }
 pub async fn draft_delete(id: &str) {
     idb_del("drafts", &[id.to_string()]).await;
+}
+
+pub async fn refresh_local_drafts_count(app: App) {
+    let list = drafts_all().await;
+    let unsynced = app.messages.with_untracked(|m| {
+        list.iter()
+            .filter(|d| d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
+            .count()
+    });
+    app.local_drafts_count.set(unsynced);
+}
+
+pub async fn save_server_draft(app: App, req: SaveDraftRequest) -> Result<MessageSummary, String> {
+    let replace = req.replace_message_id;
+    let resp: SaveDraftResponse = api::post("/api/drafts", &req).await.map_err(|e| e.message())?;
+    let summary = resp.message.clone();
+    app.messages.update(|map| {
+        if let Some(old_id) = replace {
+            if old_id != summary.id {
+                map.remove(&old_id);
+            }
+        }
+        map.insert(summary.id, summary.clone());
+    });
+    if let Some(old_id) = replace {
+        if old_id != summary.id {
+            app.bodies.update(|b| { b.remove(&old_id); });
+            idb_del("messages", &[old_id]).await;
+        }
+    }
+    idb_put("messages", std::slice::from_ref(&summary)).await;
+    Ok(summary)
+}
+
+pub async fn recategorize_inbox(app: App) -> Result<u32, String> {
+    let r: RecategorizeResponse = api::post("/api/messages/recategorize", &serde_json::json!({}))
+        .await
+        .map_err(|e| e.message())?;
+    if r.updated > 0 {
+        pull(app).await;
+    }
+    Ok(r.updated)
+}
+
+pub async fn detect_signature(account_id: &str) -> Result<DetectedSignature, String> {
+    api::post::<_, DetectedSignature>(
+        &format!("/api/accounts/{}/detect-signature", api::enc(account_id)),
+        &serde_json::json!({}),
+    )
+    .await
+    .map_err(|e| e.message())
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +326,7 @@ async fn load_cache(app: App) {
     app.messages.set(messages.into_iter().map(|m| (m.id, m)).collect());
     set_pending(app, &outbox);
     prime_unread(app);
+    spawn_local(refresh_local_drafts_count(app));
     if user.is_some() {
         app.user.set(user);
         app.phase.set(Phase::Ready);
@@ -524,7 +580,12 @@ async fn apply_changes(app: App, ch: &Changes) {
             }
         });
     }
+    if let Some(s) = &ch.settings {
+        app.settings.set(s.clone());
+        meta_set("settings", s).await;
+    }
     prime_unread(app);
+    spawn_local(refresh_local_drafts_count(app));
     idb_put("accounts", &ch.accounts).await;
     idb_put("folders", &ch.folders).await;
     idb_put("messages", &ch.messages).await;
@@ -642,6 +703,14 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
     );
     let req = ActionRequest { client_op_id: js::random_id(), ids: ids.clone(), action: action.clone() };
     if !destructive {
+        if let MessageAction::SetCategory { category, remember_sender } = &action {
+            let label = category_label(*category);
+            if *remember_sender {
+                app.toast(format!("Moved to {label} · remembered for this sender"));
+            } else {
+                app.toast(format!("Moved to {label}"));
+            }
+        }
         spawn_local(enqueue(app, req));
         return;
     }
@@ -710,6 +779,24 @@ fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
                 MessageAction::Move { folder_id } => m.folder_id = *folder_id,
                 MessageAction::Delete => {
                     map.remove(id);
+                }
+                MessageAction::SetCategory { category, .. } => {
+                    m.category = *category;
+                }
+            }
+        }
+        if let MessageAction::SetCategory { category, remember_sender: true } = action {
+            let senders: std::collections::HashSet<String> = ids
+                .iter()
+                .filter_map(|i| map.get(i))
+                .map(|m| m.from.email.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !senders.is_empty() {
+                for m in map.values_mut() {
+                    if senders.contains(&m.from.email.trim().to_ascii_lowercase()) {
+                        m.category = *category;
+                    }
                 }
             }
         }

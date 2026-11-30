@@ -297,12 +297,21 @@ fn Palette() -> impl IntoView {
     let all = move || -> Vec<Cmd> {
         let go = |r: Route| -> std::sync::Arc<dyn Fn(App) + Send + Sync> { std::sync::Arc::new(move |a: App| a.navigate(r.clone())) };
         let mut v = vec![
-            Cmd { label: "Compose new message".into(), hint: "C".into(), icon: "pencil", color: None, run: std::sync::Arc::new(|a: App| a.compose.set(Some(ComposeInit::blank()))) },
+            Cmd { label: "Compose new message".into(), hint: "C".into(), icon: "pencil", color: None, run: std::sync::Arc::new(|a: App| a.open_compose(ComposeInit::blank())) },
             Cmd { label: "All inboxes".into(), hint: String::new(), icon: "layers", color: None, run: go(Route::Mail { mailbox: Mailbox::All, open: None }) },
             Cmd { label: "Pinned".into(), hint: String::new(), icon: "pin", color: None, run: go(Route::Mail { mailbox: Mailbox::Pinned, open: None }) },
             Cmd { label: "Sent".into(), hint: String::new(), icon: "send", color: None, run: go(Route::Mail { mailbox: Mailbox::Role(FolderRole::Sent), open: None }) },
             Cmd { label: "Drafts".into(), hint: String::new(), icon: "pencil", color: None, run: go(Route::Mail { mailbox: Mailbox::Role(FolderRole::Drafts), open: None }) },
             Cmd { label: "Archive".into(), hint: String::new(), icon: "archive", color: None, run: go(Route::Mail { mailbox: Mailbox::Role(FolderRole::Archive), open: None }) },
+            Cmd { label: "Signatures".into(), hint: String::new(), icon: "signature", color: None, run: go(Route::Settings("signatures".into())) },
+            Cmd { label: "Re-categorize Smart Inbox".into(), hint: String::new(), icon: "wand", color: None, run: std::sync::Arc::new(|a: App| {
+                spawn_local(async move {
+                    match sync::recategorize_inbox(a).await {
+                        Ok(n) => a.toast_ok(if n == 0 { "Smart Inbox is already up to date".into() } else { format!("Re-categorized {n} messages") }),
+                        Err(e) => a.toast_err(e),
+                    }
+                });
+            }) },
             Cmd { label: "Settings".into(), hint: String::new(), icon: "settings", color: None, run: go(Route::Settings(String::new())) },
             Cmd { label: "Add account".into(), hint: String::new(), icon: "plus", color: None, run: go(Route::AddAccount) },
             Cmd { label: "Back up accounts".into(), hint: String::new(), icon: "download", color: None, run: std::sync::Arc::new(|a: App| a.overlay.set(Overlay::Backup)) },
@@ -310,6 +319,36 @@ fn Palette() -> impl IntoView {
                 let dark = a.dark.get_untracked();
                 sync::save_settings(a, |s| s.theme = if dark { Theme::Light } else { Theme::Dark });
             }) },
+            Cmd {
+                label: if app.sidebar_collapsed.get_untracked() { "Expand sidebar".into() } else { "Collapse sidebar".into() },
+                hint: "[".into(),
+                icon: if app.sidebar_collapsed.get_untracked() { "panel-left-open" } else { "panel-left-close" },
+                color: None,
+                run: std::sync::Arc::new(|a: App| a.toggle_sidebar()),
+            },
+            Cmd {
+                label: if app.reader_fullscreen.get_untracked() { "Exit fullscreen reader".into() } else { "Fullscreen reader".into() },
+                hint: "Z".into(),
+                icon: if app.reader_fullscreen.get_untracked() { "shrink" } else { "maximize" },
+                color: None,
+                run: std::sync::Arc::new(|a: App| {
+                    if matches!(a.route.get_untracked(), Route::Mail { open: Some(_), .. }) {
+                        a.toggle_fullscreen();
+                    } else {
+                        a.toast("Open a conversation first to read in fullscreen");
+                    }
+                }),
+            },
+            Cmd {
+                label: if app.settings.with_untracked(|s| s.density == Density::Compact) { "Switch to comfortable density".into() } else { "Switch to compact density".into() },
+                hint: String::new(),
+                icon: "layers",
+                color: None,
+                run: std::sync::Arc::new(|a: App| {
+                    let compact = a.settings.with_untracked(|s| s.density == Density::Compact);
+                    sync::save_settings(a, |s| s.density = if compact { Density::Comfortable } else { Density::Compact });
+                }),
+            },
             Cmd { label: "Sync now".into(), hint: String::new(), icon: "refresh", color: None, run: std::sync::Arc::new(sync::sync_now) },
             Cmd { label: "Keyboard shortcuts".into(), hint: "?".into(), icon: "keyboard", color: None, run: std::sync::Arc::new(|a: App| a.overlay.set(Overlay::Help)) },
         ];

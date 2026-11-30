@@ -1,5 +1,6 @@
 //! App root: phase switch, responsive shell, theme, keyboard shortcuts, toasts.
 use super::compose::ComposeHost;
+use super::context_menu::ContextMenuHost;
 use super::list::{self, ListCtx, MailList};
 use super::onboarding::Onboarding;
 use super::overlays::Overlays;
@@ -84,15 +85,22 @@ fn Shell() -> impl IntoView {
 
     shortcuts(app, ctx);
 
-    // Close the drawer with Escape / on route change.
+    // Close the drawer on route change; exit fullscreen when no message is open.
     Effect::new(move |_| {
         app.route.track();
         app.drawer.set(false);
+        if screen.get() != Screen::Mail || !has_open.get() {
+            app.reader_fullscreen.set(false);
+        }
     });
 
     view! {
         <div class="app" class:has-open=move || has_open.get() class:drawer-open=move || app.drawer.get()
-             class:screen-mail=move || screen.get() == Screen::Mail>
+             class:screen-mail=move || screen.get() == Screen::Mail
+             class:sidebar-collapsed=move || app.sidebar_collapsed.get()
+             class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
+             class:resizing=move || app.resizing.get()
+             style=move || app.list_width.get().map(|w| format!("--list-w:{w}px;")).unwrap_or_default()>
             <a class="skip-link" href="#main">"Skip to content"</a>
             <Sidebar />
             <div class="scrim" aria-hidden="true" on:click=move |_| app.drawer.set(false)></div>
@@ -102,10 +110,11 @@ fn Shell() -> impl IntoView {
                 Screen::Onboarding => view! { <Onboarding /> }.into_any(),
             }}
             <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
-                <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.compose.set(Some(ComposeInit::blank()))>{icon("pencil")}</button>
+                <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>{icon("pencil")}</button>
             </Show>
             <ComposeHost />
             <Overlays />
+            <ContextMenuHost />
         </div>
     }
 }
@@ -127,7 +136,14 @@ fn shortcuts(app: App, ctx: ListCtx) {
         if ev.meta_key() || ev.ctrl_key() || ev.alt_key() || typing_target(&ev) {
             return;
         }
-        if app.compose.get_untracked().is_some() {
+        if app.compose.get_untracked().is_some() && !app.compose_minimized.get_untracked() {
+            return;
+        }
+        if app.context_menu.get_untracked().is_some() {
+            if key == "Escape" {
+                app.context_menu.set(None);
+                ev.prevent_default();
+            }
             return;
         }
         if app.overlay.get_untracked() != Overlay::None {
@@ -157,7 +173,11 @@ fn shortcuts(app: App, ctx: ListCtx) {
             "k" | "ArrowUp" if in_mail => go(match open { Some(o) => ctx.neighbor(o, -1), None => ctx.rows().first().map(|r| r.id) }),
             "Enter" | "o" if in_mail && open.is_none() => go(ctx.rows().first().map(|r| r.id)),
             "Escape" => {
-                if app.drawer.get_untracked() {
+                if app.reader_fullscreen.get_untracked() {
+                    app.reader_fullscreen.set(false);
+                } else if app.selected.with_untracked(|s| !s.is_empty()) {
+                    app.clear_selection();
+                } else if app.drawer.get_untracked() {
                     app.drawer.set(false);
                 } else if open.is_some() {
                     app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
@@ -167,12 +187,33 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     handled = false;
                 }
             }
+            "[" => {
+                let narrow = web_sys::window()
+                    .and_then(|w| w.inner_width().ok())
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|w| w < 1100.0);
+                if narrow {
+                    app.drawer.update(|d| *d = !*d);
+                } else {
+                    app.toggle_sidebar();
+                }
+            }
+            "z" if open.is_some() => app.toggle_fullscreen(),
             "e" if open.is_some() => act_on_open(app, MessageAction::Archive),
             "#" | "Delete" if open.is_some() => act_on_open(app, MessageAction::Trash),
-            "s" if open.is_some() => {
+            "!" if open.is_some() => act_on_open(app, MessageAction::Spam),
+            "s" | "p" if open.is_some() => {
                 let ids = ctx.ids_for(open.unwrap());
                 let flagged = app.messages.with_untracked(|m| ids.iter().any(|i| m.get(i).is_some_and(|x| x.flags.flagged)));
                 act_on_open(app, if flagged { MessageAction::Unpin } else { MessageAction::Pin });
+            }
+            "x" if in_mail && open.is_some() => {
+                let o = open.unwrap();
+                app.selected.update(|s| {
+                    if !s.remove(&o) {
+                        s.insert(o);
+                    }
+                });
             }
             "u" if open.is_some() => {
                 act_on_open(app, MessageAction::MarkUnread);
@@ -189,7 +230,7 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 };
                 open_compose_reply(app, mode, last);
             }
-            "c" => app.compose.set(Some(ComposeInit::blank())),
+            "c" => app.open_compose(ComposeInit::blank()),
             "/" if in_mail => js::focus_el("#search"),
             "?" => app.overlay.set(Overlay::Help),
             _ => handled = false,

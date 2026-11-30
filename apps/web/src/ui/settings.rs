@@ -6,13 +6,15 @@ use crate::js;
 use crate::router::Route;
 use crate::state::*;
 use crate::sync;
+use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wireshock_types::*;
 
-const SECTIONS: [(&str, &str, &str); 8] = [
+const SECTIONS: [(&str, &str, &str); 9] = [
     ("general", "General", "settings"),
     ("accounts", "Accounts", "users"),
+    ("signatures", "Signatures", "signature"),
     ("plan", "Plan & usage", "gauge"),
     ("notifications", "Notifications", "bell"),
     ("backup", "Backup", "download"),
@@ -54,6 +56,7 @@ pub fn SettingsPage() -> impl IntoView {
                 <a class="btn ghost only-mobile settings-back" href="#/settings">{icon("chevron-left")}"Settings"</a>
                 {move || match active.get().as_str() {
                     "accounts" => view! { <AccountsSection /> }.into_any(),
+                    "signatures" => view! { <SignaturesSection /> }.into_any(),
                     "notifications" => view! { <NotificationsSection /> }.into_any(),
                     "backup" => view! { <BackupSection /> }.into_any(),
                     "security" => view! { <SecuritySection /> }.into_any(),
@@ -137,6 +140,7 @@ fn GeneralSection() -> impl IntoView {
             </select>
         }
     };
+    let recat_busy = RwSignal::new(false);
     view! {
         <section class="set-section">
             <h2>"General"</h2>
@@ -155,6 +159,22 @@ fn GeneralSection() -> impl IntoView {
                 </div>
                 <Toggle label="Smart Inbox" hint="Group your inboxes into People, Notifications and Newsletters, with pinned mail on top."
                     value=Signal::derive(move || s.get().smart_inbox) on_change=Callback::new(move |v| sync::save_settings(app, |x| x.smart_inbox = v)) />
+                <div class="set-row">
+                    <div class="set-text">
+                        <span class="set-label">"Re-categorize inbox"</span>
+                        <p>"Re-sort cached mail with improved Smart Inbox rules while keeping your per-sender overrides."</p>
+                    </div>
+                    <button class="btn sm" disabled=move || recat_busy.get() on:click=move |_| {
+                        recat_busy.set(true);
+                        spawn_local(async move {
+                            match sync::recategorize_inbox(app).await {
+                                Ok(n) => app.toast_ok(if n == 0 { "All messages are already up to date".into() } else { format!("Re-categorized {n} message{}", if n == 1 { "" } else { "s" }) }),
+                                Err(e) => app.toast_err(e),
+                            }
+                            recat_busy.set(false);
+                        });
+                    }>{icon("wand")}{move || if recat_busy.get() { "Sorting…" } else { "Re-categorize" }}</button>
+                </div>
                 <Toggle label="Load remote images" hint="Remote images can tell senders when you open their mail. Off keeps you private."
                     value=Signal::derive(move || s.get().load_remote_images) on_change=Callback::new(move |v| sync::save_settings(app, |x| x.load_remote_images = v)) />
                 <div class="set-row">
@@ -197,12 +217,9 @@ fn AccountsSection() -> impl IntoView {
             <Show when=move || app.accounts.with(|a| a.is_empty())>
                 <div class="set-card empty-card"><p>"No accounts yet."</p></div>
             </Show>
-            <For each={move || { let a = app.accounts.get(); let n = a.len(); a.into_iter().enumerate().map(move |(i, x)| (i, n, x)).collect::<Vec<_>>() }}
-                 key=|(i, n, a)| format!("{i}{n}{}{}{}{:?}{:?}", a.id, a.color, a.display_name, a.notify, a.signature) let:entry>
-                {
-                    let (i, n, a) = entry;
-                    view! { <AccountCard acc=a index=i count=n /> }
-                }
+            <For each=move || app.accounts.with(|a| a.iter().map(|x| x.id.clone()).collect::<Vec<_>>())
+                 key=|id| id.clone() let:acc_id>
+                <AccountCard acc_id />
             </For>
         </section>
     }
@@ -217,130 +234,397 @@ fn patch(app: App, id: String, upd: UpdateAccount) {
 }
 
 #[component]
-fn AccountCard(acc: Account, index: usize, count: usize) -> impl IntoView {
+fn AccountCard(acc_id: AccountId) -> impl IntoView {
     let app = app();
+    let id_sv = StoredValue::new(acc_id.clone());
+    let acc_memo = Memo::new(move |_| {
+        let id = id_sv.get_value();
+        app.accounts.with(|list| {
+            let total = list.len();
+            list.iter().enumerate().find(|(_, a)| a.id == id).map(|(i, a)| (i, total, a.clone()))
+        })
+    });
+    let init_acc = acc_memo.get_untracked().map(|(_, _, a)| a);
     let open = RwSignal::new(false);
-    let name = RwSignal::new(acc.display_name.clone());
-    let sig = RwSignal::new(acc.signature.clone().unwrap_or_default());
-    let id = acc.id.clone();
-    let status = match &acc.status {
-        AccountStatus::Ok => ("Synced", "ok"),
-        AccountStatus::Syncing => ("Syncing", "ok"),
-        AccountStatus::AuthError { .. } => ("Needs reconnecting", "bad"),
-        AccountStatus::Error { .. } => ("Sync problem", "warn"),
-    };
-    let status_msg = match &acc.status {
-        AccountStatus::AuthError { message } | AccountStatus::Error { message } => Some(message.clone()),
-        _ => None,
-    };
-    let notify = acc.notify;
-    let move_by = {
-        let id = id.clone();
-        move |delta: i32| {
-            let mut list = app.accounts.get_untracked();
-            let Some(i) = list.iter().position(|x| x.id == id) else { return };
-            let j = i as i32 + delta;
-            if j < 0 || j as usize >= list.len() {
-                return;
+    let name = RwSignal::new(init_acc.as_ref().map(|a| a.display_name.clone()).unwrap_or_default());
+    let sig = RwSignal::new(init_acc.as_ref().and_then(|a| a.signature.clone()).unwrap_or_default());
+    let sig_saving = RwSignal::new(false);
+
+    // Keep local draft inputs synced when remote updates arrive while untouched.
+    Effect::new(move |_| {
+        if let Some((_, _, a)) = acc_memo.get() {
+            if a.display_name != name.get_untracked() {
+                name.set(a.display_name);
             }
-            list.swap(i, j as usize);
-            for (k, a) in list.iter_mut().enumerate() {
-                if a.sort_order != k as i32 {
-                    a.sort_order = k as i32;
-                    patch(app, a.id.clone(), UpdateAccount { sort_order: Some(k as i32), ..Default::default() });
-                }
+            let remote_sig = a.signature.unwrap_or_default();
+            if remote_sig != sig.get_untracked() {
+                sig.set(remote_sig);
             }
-            app.accounts.set(list);
         }
+    });
+
+    let move_by = move |delta: i32| {
+        let id = id_sv.get_value();
+        let mut list = app.accounts.get_untracked();
+        let Some(i) = list.iter().position(|x| x.id == id) else { return };
+        let j = i as i32 + delta;
+        if j < 0 || j as usize >= list.len() {
+            return;
+        }
+        list.swap(i, j as usize);
+        for (k, a) in list.iter_mut().enumerate() {
+            if a.sort_order != k as i32 {
+                a.sort_order = k as i32;
+                patch(app, a.id.clone(), UpdateAccount { sort_order: Some(k as i32), ..Default::default() });
+            }
+        }
+        app.accounts.set(list);
     };
-    let move_up = move_by.clone();
-    let move_down = move_by;
-    let id_color = id.clone();
-    let id_name = id.clone();
-    let id_sig = id.clone();
-    let id_notify = id.clone();
-    let id_remove = id.clone();
-    let id_reauth = id.clone();
-    let email = StoredValue::new(acc.email.clone());
-    let id_remove = StoredValue::new(id_remove);
-    let needs_reauth = matches!(acc.status, AccountStatus::AuthError { .. });
+
     view! {
-        <div class="set-card acc-card">
-            <div class="acc-card-head">
-                {dot(acc.color.clone())}
-                <div class="acc-id">
-                    <strong>{if acc.display_name.is_empty() { acc.email.clone() } else { acc.display_name.clone() }}</strong>
-                    <span class="muted">{acc.email.clone()}" · "{provider_label(acc.provider)}
-                    </span>
-                </div>
-                <span class=format!("status {}", status.1)>{status.0}</span>
-                <div class="reorder">
-                    <button class="icon-btn sm" aria-label="Move up" disabled=index == 0 on:click=move |_| move_up(-1)>{icon("chevron-up")}</button>
-                    <button class="icon-btn sm" aria-label="Move down" disabled={index + 1 >= count} on:click=move |_| move_down(1)>{icon("chevron-down")}</button>
-                </div>
-                <button class="icon-btn sm" aria-label="Edit account" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
-                    <span class="chev" class:open=move || open.get()>{icon("chevron-down")}</span>
-                </button>
-            </div>
-            {status_msg.map(|m| view! { <p class="acc-msg">{m}</p> })}
-            {needs_reauth.then(|| view! {
-                <button class="btn sm" on:click=move |_| {
-                    let id = id_reauth.clone();
-                    spawn_local(async move {
-                        match sync::reconnect(app, &id).await {
-                            Ok(()) => {}
-                            Err(e) if e == "password" => app.toast("Update the password below to reconnect."),
-                            Err(e) => app.toast_err(e),
-                        }
-                    });
-                }>{icon("refresh")}"Reconnect"</button>
-            })}
-            <Show when=move || open.get()>
-                <div class="acc-edit">
-                    <label class="field"><span>"Sender name"</span>
-                        <input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))
-                            on:change={ let id = id_name.clone(); move |_| patch(app, id.clone(), UpdateAccount { display_name: Some(name.get_untracked()), ..Default::default() }) } /></label>
-                    <div class="field"><span>"Color"</span>
-                        <div class="swatches" role="radiogroup" aria-label="Account color">
-                            {ACCOUNT_COLORS.iter().map(|c| {
-                                let c = c.to_string();
-                                let c2 = c.clone();
-                                let id = id_color.clone();
-                                let on = acc.color.eq_ignore_ascii_case(&c);
-                                view! { <button type="button" role="radio" aria-checked=on.to_string() class="swatch" class:on=on style=format!("--c:{c}") aria-label=c.clone()
-                                    on:click=move |_| patch(app, id.clone(), UpdateAccount { color: Some(c2.clone()), ..Default::default() })></button> }
-                            }).collect_view()}
+        {move || {
+            let Some((index, count, acc)) = acc_memo.get() else { return ().into_any() };
+            let status = match &acc.status {
+                AccountStatus::Ok => ("Synced", "ok"),
+                AccountStatus::Syncing => ("Syncing", "ok"),
+                AccountStatus::AuthError { .. } => ("Needs reconnecting", "bad"),
+                AccountStatus::Error { .. } => ("Sync problem", "warn"),
+            };
+            let status_msg = match &acc.status {
+                AccountStatus::AuthError { message } | AccountStatus::Error { message } => Some(message.clone()),
+                _ => None,
+            };
+            let needs_reauth = matches!(acc.status, AccountStatus::AuthError { .. });
+            let cur_color = acc.color.clone();
+            let cur_notify = acc.notify;
+            let email = acc.email.clone();
+            let email_rm = email.clone();
+            view! {
+                <div class="set-card acc-card">
+                    <div class="acc-card-head">
+                        {dot(acc.color.clone())}
+                        <div class="acc-id">
+                            <strong>{if acc.display_name.is_empty() { email.clone() } else { acc.display_name.clone() }}</strong>
+                            <span class="muted">{email.clone()}" · "{provider_label(acc.provider)}</span>
                         </div>
-                    </div>
-                    <div class="field"><span>"Notify me about"</span>
-                        <div class="seg" role="radiogroup" aria-label="Notifications for this account">
-                            {[(NotifyMode::All, "All mail"), (NotifyMode::People, "People only"), (NotifyMode::Off, "Nothing")].into_iter().map(|(m, l)| {
-                                let id = id_notify.clone();
-                                view! { <button type="button" role="radio" aria-checked=(notify == m).to_string() class:on=notify == m
-                                    on:click=move |_| patch(app, id.clone(), UpdateAccount { notify: Some(m), ..Default::default() })>{l}</button> }
-                            }).collect_view()}
+                        <span class=format!("status {}", status.1)>{status.0}</span>
+                        <div class="reorder">
+                            <button class="icon-btn sm" aria-label="Move up" disabled=index == 0 on:click=move |_| move_by(-1)>{icon("chevron-up")}</button>
+                            <button class="icon-btn sm" aria-label="Move down" disabled={index + 1 >= count} on:click=move |_| move_by(1)>{icon("chevron-down")}</button>
                         </div>
+                        <button class="icon-btn sm" aria-label="Edit account" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
+                            <span class="chev" class:open=move || open.get()>{icon("chevron-down")}</span>
+                        </button>
                     </div>
-                    <label class="field"><span>"Signature"</span>
-                        <textarea rows="3" placeholder="Best,\nAlex" prop:value=move || sig.get() on:input=move |ev| sig.set(event_target_value(&ev))
-                            on:change={ let id = id_sig.clone(); move |_| { let v = sig.get_untracked(); patch(app, id.clone(), UpdateAccount { signature: Some(Some(v.trim().to_string())), ..Default::default() }) } }></textarea></label>
-                    <div class="acc-actions">
-                        <button class="btn danger sm" on:click=move |_| {
-                            let email = email.get_value();
-                            let ok = web_sys::window().and_then(|w| w.confirm_with_message(&format!("Remove {email}? Mail stays on your provider; WireShock forgets this account and its cached mail.")).ok()).unwrap_or(false);
-                            if !ok { return; }
-                            let id = id_remove.get_value();
+                    {status_msg.map(|m| view! { <p class="acc-msg">{m}</p> })}
+                    {needs_reauth.then(|| view! {
+                        <button class="btn sm" on:click=move |_| {
+                            let id = id_sv.get_value();
                             spawn_local(async move {
-                                match sync::delete_account(app, &id).await {
-                                    Ok(()) => app.toast_ok("Account removed"),
+                                match sync::reconnect(app, &id).await {
+                                    Ok(()) => {}
+                                    Err(e) if e == "password" => app.toast("Update the password below to reconnect."),
                                     Err(e) => app.toast_err(e),
                                 }
                             });
-                        }>{icon("trash")}"Remove account"</button>
+                        }>{icon("refresh")}"Reconnect"</button>
+                    })}
+                    <Show when=move || open.get()>
+                        <div class="acc-edit">
+                            <label class="field"><span>"Sender name"</span>
+                                <input type="text" prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev))
+                                    on:change=move |_| patch(app, id_sv.get_value(), UpdateAccount { display_name: Some(name.get_untracked()), ..Default::default() }) />
+                            </label>
+                            <div class="field"><span>"Color"</span>
+                                <div class="swatches" role="radiogroup" aria-label="Account color">
+                                    {ACCOUNT_COLORS.iter().map(|c| {
+                                        let c = c.to_string();
+                                        let c2 = c.clone();
+                                        let on = cur_color.eq_ignore_ascii_case(&c);
+                                        view! { <button type="button" role="radio" aria-checked=on.to_string() class="swatch" class:on=on style=format!("--c:{c}") aria-label=c.clone()
+                                            on:click=move |_| patch(app, id_sv.get_value(), UpdateAccount { color: Some(c2.clone()), ..Default::default() })></button> }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+                            <div class="field"><span>"Notify me about"</span>
+                                <div class="seg" role="radiogroup" aria-label="Notifications for this account">
+                                    {[(NotifyMode::All, "All mail"), (NotifyMode::People, "People only"), (NotifyMode::Off, "Nothing")].into_iter().map(|(m, l)| {
+                                        view! { <button type="button" role="radio" aria-checked=(cur_notify == m).to_string() class:on=cur_notify == m
+                                            on:click=move |_| patch(app, id_sv.get_value(), UpdateAccount { notify: Some(m), ..Default::default() })>{l}</button> }
+                                    }).collect_view()}
+                                </div>
+                            </div>
+                            <div class="field">
+                                <div class="field-head">
+                                    <span>"Signature"</span>
+                                    <a class="link sm" href="#/settings/signatures">"Rich editor & preview →"</a>
+                                </div>
+                                <textarea rows="3" placeholder="Best,\nAlex" prop:value=move || sig.get()
+                                    on:input=move |ev| sig.set(event_target_value(&ev))></textarea>
+                                <div class="sig-inline-bar">
+                                    <button type="button" class="btn sm" disabled=move || sig_saving.get() on:click=move |_| {
+                                        sig_saving.set(true);
+                                        let id = id_sv.get_value();
+                                        let v = sig.get_untracked().trim().to_string();
+                                        spawn_local(async move {
+                                            match sync::update_account(app, &id, UpdateAccount { signature: Some(Some(v)), ..Default::default() }).await {
+                                                Ok(_) => app.toast_ok("Signature saved & synced"),
+                                                Err(e) => app.toast_err(format!("Couldn't save: {e}")),
+                                            }
+                                            sig_saving.set(false);
+                                        });
+                                    }>{icon("check")}{move || if sig_saving.get() { "Saving…" } else { "Save signature" }}</button>
+                                </div>
+                            </div>
+                            <div class="acc-actions">
+                                <button class="btn danger sm" on:click={
+                                    let email_rm = email_rm.clone();
+                                    move |_| {
+                                        let ok = web_sys::window().and_then(|w| w.confirm_with_message(&format!("Remove {email_rm}? Mail stays on your provider; WireShock forgets this account and its cached mail.")).ok()).unwrap_or(false);
+                                        if !ok { return; }
+                                        let id = id_sv.get_value();
+                                        spawn_local(async move {
+                                            match sync::delete_account(app, &id).await {
+                                                Ok(()) => app.toast_ok("Account removed"),
+                                                Err(e) => app.toast_err(e),
+                                            }
+                                        });
+                                    }
+                                }>{icon("trash")}"Remove account"</button>
+                            </div>
+                        </div>
+                    </Show>
+                </div>
+            }.into_any()
+        }}
+    }
+}
+
+#[component]
+fn SignaturesSection() -> impl IntoView {
+    let app = app();
+    view! {
+        <section class="set-section">
+            <div class="set-head-row">
+                <h2>"Signatures"</h2>
+                <span class="sig-sync-pill">{icon("check")}"Synced across devices"</span>
+            </div>
+            <p class="set-intro">"Create a rich or plain-text signature for each account, preview how it appears in outgoing mail, or import your existing signature from Sent mail."</p>
+            <Show when=move || app.accounts.with(|a| a.is_empty())>
+                <div class="set-card empty-card"><p>"Add an account first to configure its signature."</p></div>
+            </Show>
+            <For each=move || app.accounts.with(|a| a.iter().map(|x| x.id.clone()).collect::<Vec<_>>())
+                 key=|id| id.clone() let:acc_id>
+                <SignatureEditorCard acc_id />
+            </For>
+        </section>
+    }
+}
+
+#[component]
+fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
+    let app = app();
+    let id_sv = StoredValue::new(acc_id);
+    let acc_memo = Memo::new(move |_| {
+        let id = id_sv.get_value();
+        app.accounts.with(|list| list.iter().find(|a| a.id == id).cloned())
+    });
+    let init_sig = acc_memo.get_untracked().and_then(|a| a.signature).unwrap_or_default();
+    let draft_val = RwSignal::new(init_sig.clone());
+    let saved_val = RwSignal::new(init_sig);
+    let html_mode = RwSignal::new(false);
+    let saving = RwSignal::new(false);
+    let detecting = RwSignal::new(false);
+    let rich_ref = NodeRef::<html::Div>::new();
+    let preview_ref = NodeRef::<html::Div>::new();
+
+    // Live remote sync: update editor if another device changes this account's signature while untouched.
+    Effect::new(move |_| {
+        if let Some(acc) = acc_memo.get() {
+            let remote = acc.signature.unwrap_or_default();
+            if remote != saved_val.get_untracked() {
+                let was_clean = draft_val.get_untracked().trim() == saved_val.get_untracked().trim();
+                saved_val.set(remote.clone());
+                if was_clean {
+                    draft_val.set(remote.clone());
+                    if let Some(el) = rich_ref.get_untracked() {
+                        el.set_inner_html(&signature_body_html(&remote));
+                    }
+                }
+            }
+        }
+    });
+
+    // Sync rich editor when switching back from HTML mode or first mounting.
+    Effect::new(move |_| {
+        let is_html = html_mode.get();
+        if !is_html {
+            if let Some(el) = rich_ref.get() {
+                let current = draft_val.get_untracked();
+                el.set_inner_html(&signature_body_html(&current));
+            }
+        }
+    });
+
+    // Live preview updates reactively on every keystroke!
+    Effect::new(move |_| {
+        let v = draft_val.get();
+        if let Some(el) = preview_ref.get() {
+            let rendered = signature_body_html(&v);
+            if rendered.is_empty() {
+                el.set_inner_html("<span class=\"muted\">No signature — outgoing mail won't append one.</span>");
+            } else {
+                el.set_inner_html(&format!("<div class=\"ws-sig\">-- <br>{rendered}</div>"));
+            }
+        }
+    });
+
+    let dirty = Memo::new(move |_| draft_val.get().trim() != saved_val.get().trim());
+
+    let fmt = move |cmd: &'static str| {
+        move |ev: leptos::ev::MouseEvent| {
+            ev.prevent_default();
+            if cmd == "createLink" {
+                let url = web_sys::window()
+                    .and_then(|w| w.prompt_with_message("Link URL (https://…)").ok().flatten())
+                    .unwrap_or_default();
+                if !url.trim().is_empty() {
+                    let u = if url.contains("://") || url.starts_with("mailto:") { url } else { format!("https://{url}") };
+                    js::exec_format("createLink", Some(u));
+                }
+            } else {
+                js::exec_format(cmd, None);
+            }
+            if let Some(el) = rich_ref.get_untracked() {
+                draft_val.set(el.inner_html());
+            }
+        }
+    };
+
+    let save = move || {
+        saving.set(true);
+        let id = id_sv.get_value();
+        let val = draft_val.get_untracked().trim().to_string();
+        spawn_local(async move {
+            match sync::update_account(app, &id, UpdateAccount { signature: Some(Some(val.clone())), ..Default::default() }).await {
+                Ok(updated) => {
+                    let s = updated.signature.unwrap_or_default();
+                    saved_val.set(s.clone());
+                    draft_val.set(s);
+                    app.toast_ok("Signature saved & synced");
+                }
+                Err(e) => app.toast_err(format!("Couldn't save signature: {e}")),
+            }
+            saving.set(false);
+        });
+    };
+
+    let detect = move |_| {
+        detecting.set(true);
+        let id = id_sv.get_value();
+        spawn_local(async move {
+            match sync::detect_signature(&id).await {
+                Ok(res) => match res.signature {
+                    Some(sig) => {
+                        draft_val.set(sig.clone());
+                        if let Some(el) = rich_ref.get_untracked() {
+                            el.set_inner_html(&signature_body_html(&sig));
+                        }
+                        app.toast_ok("Signature imported from Sent mail — review the preview and click Save.");
+                    }
+                    None => app.toast("No signature found in recent Sent messages."),
+                },
+                Err(e) => app.toast_err(format!("Couldn't import signature: {e}")),
+            }
+            detecting.set(false);
+        });
+    };
+
+    view! {
+        {move || {
+            let Some(acc) = acc_memo.get() else { return ().into_any() };
+            let from_line = if acc.display_name.is_empty() { acc.email.clone() } else { format!("{} <{}>", acc.display_name, acc.email) };
+            view! {
+                <div class="set-card sig-card">
+                    <div class="sig-card-head">
+                        {dot(acc.color.clone())}
+                        <div class="acc-id">
+                            <strong>{if acc.display_name.is_empty() { acc.email.clone() } else { acc.display_name.clone() }}</strong>
+                            <span class="muted">{acc.email.clone()}</span>
+                        </div>
+                        <span class="status" class:ok=move || !dirty.get() && !saved_val.get().trim().is_empty()
+                              class:warn=move || dirty.get()>
+                            {move || if dirty.get() { "Unsaved" } else if saved_val.get().trim().is_empty() { "None" } else { "Synced" }}
+                        </span>
+                    </div>
+
+                    <div class="sig-toolbar">
+                        <Show when=move || !html_mode.get()>
+                            <div class="fmt" role="toolbar" aria-label="Signature formatting">
+                                <button type="button" class="icon-btn sm" title="Bold" aria-label="Bold" on:mousedown=fmt("bold")>{icon("bold")}</button>
+                                <button type="button" class="icon-btn sm" title="Italic" aria-label="Italic" on:mousedown=fmt("italic")>{icon("italic")}</button>
+                                <button type="button" class="icon-btn sm" title="Underline" aria-label="Underline" on:mousedown=fmt("underline")>{icon("underline")}</button>
+                                <button type="button" class="icon-btn sm" title="Insert link" aria-label="Insert link" on:mousedown=fmt("createLink")>{icon("link")}</button>
+                                <button type="button" class="icon-btn sm" title="Clear formatting" aria-label="Clear formatting" on:mousedown=fmt("removeFormat")>{icon("eraser")}</button>
+                            </div>
+                        </Show>
+                        <div class="sig-toolbar-right">
+                            <button type="button" class="btn ghost sm" disabled=move || detecting.get() on:click=detect>
+                                {icon("wand")}{move || if detecting.get() { "Scanning Sent…" } else { "Import from Sent" }}
+                            </button>
+                            <button type="button" class="btn ghost sm" on:click=move |_| html_mode.update(|m| *m = !*m)>
+                                {move || if html_mode.get() { "Visual editor" } else { "HTML / Plain" }}
+                            </button>
+                        </div>
+                    </div>
+
+                    {move || if html_mode.get() {
+                        view! {
+                            <textarea class="sig-raw" rows="4" placeholder="Alex Rivera\nProduct Designer · Company"
+                                prop:value=move || draft_val.get()
+                                on:input=move |ev| draft_val.set(event_target_value(&ev))></textarea>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <div class="sig-editor" node_ref=rich_ref contenteditable="true" role="textbox"
+                                 aria-multiline="true" aria-label="Signature editor"
+                                 data-placeholder="Type your signature…"
+                                 on:input=move |_| {
+                                     if let Some(el) = rich_ref.get_untracked() {
+                                         let txt = el.inner_text();
+                                         if txt.trim().is_empty() {
+                                             draft_val.set(String::new());
+                                         } else {
+                                             draft_val.set(el.inner_html());
+                                         }
+                                     }
+                                 }></div>
+                        }.into_any()
+                    }}
+
+                    <div class="sig-preview-wrap">
+                        <div class="sig-preview-label">{icon("eye")}"Live preview"</div>
+                        <div class="sig-preview-mail">
+                            <div class="sig-preview-meta"><span>"From: "</span><strong>{from_line}</strong></div>
+                            <p class="sig-preview-sample">"Hi there — sounds great, I'll send the updated files this afternoon."</p>
+                            <div class="sig-preview-body" node_ref=preview_ref></div>
+                        </div>
+                    </div>
+
+                    <div class="sig-card-foot">
+                        <button type="button" class="btn ghost sm" disabled=move || draft_val.get().trim().is_empty() on:click=move |_| {
+                            draft_val.set(String::new());
+                            if let Some(el) = rich_ref.get_untracked() {
+                                el.set_inner_html("");
+                            }
+                        }>"Clear"</button>
+                        <button type="button" class="btn primary sm" disabled=move || saving.get() || !dirty.get() on:click=move |_| save()>
+                            {icon("check")}{move || if saving.get() { "Saving…" } else { "Save & sync" }}
+                        </button>
                     </div>
                 </div>
-            </Show>
-        </div>
+            }.into_any()
+        }}
     }
 }
 
@@ -541,21 +825,25 @@ fn SecuritySection() -> impl IntoView {
     }
 }
 
-pub const SHORTCUTS: [(&str, &str); 16] = [
+pub const SHORTCUTS: [(&str, &str); 20] = [
     ("j / ↓", "Next conversation"),
     ("k / ↑", "Previous conversation"),
     ("Enter", "Open conversation"),
-    ("Esc", "Close / back to list"),
+    ("Esc", "Exit fullscreen / close / clear selection"),
     ("e", "Archive"),
     ("#", "Move to Trash"),
+    ("!", "Mark as spam"),
     ("r", "Reply"),
     ("a", "Reply all"),
     ("f", "Forward"),
     ("c", "Compose"),
     ("/", "Search"),
     ("u", "Toggle read / unread"),
-    ("s", "Pin / unpin"),
+    ("s / p", "Pin / unpin"),
+    ("x", "Select conversation"),
     ("v", "Move to folder"),
+    ("[", "Collapse / expand sidebar"),
+    ("z", "Fullscreen reader"),
     ("Ctrl/⌘ K", "Command palette"),
     ("?", "Show shortcuts"),
 ];

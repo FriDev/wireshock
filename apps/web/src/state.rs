@@ -50,6 +50,8 @@ pub struct ComposeInit {
     pub reply_to_id: Option<MessageId>,
     pub forward_of_id: Option<MessageId>,
     pub draft_id: Option<String>,
+    /// Server IMAP draft message id when editing/syncing a server draft.
+    pub draft_message_id: Option<MessageId>,
     pub attachments: Vec<OutgoingAttachment>,
 }
 
@@ -67,9 +69,46 @@ impl ComposeInit {
             reply_to_id: None,
             forward_of_id: None,
             draft_id: None,
+            draft_message_id: None,
             attachments: vec![],
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ListFilter {
+    #[default]
+    All,
+    Unread,
+    Pinned,
+    Attachments,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContextMenu {
+    Message {
+        x: f64,
+        y: f64,
+        row_id: MessageId,
+        ids: Vec<MessageId>,
+        account_id: AccountId,
+        from: Address,
+        subject: String,
+        unread: bool,
+        flagged: bool,
+        draft: bool,
+        category: Category,
+        role: FolderRole,
+        conv_count: usize,
+    },
+    Sidebar {
+        x: f64,
+        y: f64,
+        mailbox: crate::router::Mailbox,
+        account_id: Option<AccountId>,
+        label: String,
+        unread: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -99,8 +138,18 @@ pub struct App {
     pub syncing: RwSignal<bool>,
     pub toasts: RwSignal<Vec<Toast>>,
     pub compose: RwSignal<Option<ComposeInit>>,
+    pub compose_minimized: RwSignal<bool>,
     pub search: RwSignal<String>,
+    pub list_filter: RwSignal<ListFilter>,
+    pub selected: RwSignal<HashSet<MessageId>>,
+    pub last_selected: StoredValue<Option<MessageId>>,
+    pub context_menu: RwSignal<Option<ContextMenu>>,
+    pub local_drafts_count: RwSignal<usize>,
     pub collapsed: RwSignal<HashSet<u8>>,
+    pub sidebar_collapsed: RwSignal<bool>,
+    pub reader_fullscreen: RwSignal<bool>,
+    pub list_width: RwSignal<Option<u32>>,
+    pub resizing: RwSignal<bool>,
     pub drawer: RwSignal<bool>,
     pub overlay: RwSignal<Overlay>,
     pub bodies: RwSignal<HashMap<MessageId, MessageDetail>>,
@@ -115,6 +164,44 @@ pub struct App {
     /// `GET /api/info` (instance name, signup policy, public URL).
     pub server_info: RwSignal<Option<ServerInfo>>,
     pub usage: RwSignal<Option<Usage>>,
+}
+
+fn load_collapsed_sections() -> HashSet<u8> {
+    let mut set = HashSet::new();
+    if let Ok(Some(ls)) = web_sys::window().and_then(|w| w.local_storage().ok()).ok_or(()) {
+        if let Ok(Some(raw)) = ls.get_item("wsCollapsed") {
+            for part in raw.split(',') {
+                if let Ok(n) = part.trim().parse::<u8>() {
+                    set.insert(n);
+                }
+            }
+        }
+    }
+    set
+}
+
+pub fn persist_collapsed_sections(set: &HashSet<u8>) {
+    if let Some(Ok(Some(ls))) = web_sys::window().map(|w| w.local_storage()) {
+        let mut v: Vec<u8> = set.iter().copied().collect();
+        v.sort_unstable();
+        let s: Vec<String> = v.into_iter().map(|x| x.to_string()).collect();
+        let _ = ls.set_item("wsCollapsed", &s.join(","));
+    }
+}
+
+fn load_sidebar_collapsed() -> bool {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item("wsSidebarCollapsed").ok().flatten())
+        .is_some_and(|v| v == "1")
+}
+
+fn load_list_width() -> Option<u32> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item("wsListWidth").ok().flatten())
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|w| w.clamp(280, 560))
 }
 
 impl App {
@@ -134,8 +221,18 @@ impl App {
             syncing: RwSignal::new(false),
             toasts: RwSignal::new(vec![]),
             compose: RwSignal::new(None),
+            compose_minimized: RwSignal::new(false),
             search: RwSignal::new(String::new()),
-            collapsed: RwSignal::new(HashSet::new()),
+            list_filter: RwSignal::new(ListFilter::All),
+            selected: RwSignal::new(HashSet::new()),
+            last_selected: StoredValue::new(None),
+            context_menu: RwSignal::new(None),
+            local_drafts_count: RwSignal::new(0),
+            collapsed: RwSignal::new(load_collapsed_sections()),
+            sidebar_collapsed: RwSignal::new(load_sidebar_collapsed()),
+            reader_fullscreen: RwSignal::new(false),
+            list_width: RwSignal::new(load_list_width()),
+            resizing: RwSignal::new(false),
             drawer: RwSignal::new(false),
             overlay: RwSignal::new(Overlay::None),
             bodies: RwSignal::new(HashMap::new()),
@@ -211,6 +308,43 @@ impl App {
         self.search.set(String::new());
         if matches!(self.route.get_untracked(), Route::Mail { mailbox: crate::router::Mailbox::Search(_), .. }) {
             self.navigate(Route::default());
+        }
+    }
+
+    pub fn open_compose(&self, init: ComposeInit) {
+        self.compose_minimized.set(false);
+        self.compose.set(Some(init));
+    }
+
+    pub fn clear_selection(&self) {
+        self.selected.update(|s| s.clear());
+        self.last_selected.set_value(None);
+    }
+
+    pub fn toggle_sidebar(&self) {
+        let next = !self.sidebar_collapsed.get_untracked();
+        self.sidebar_collapsed.set(next);
+        if let Some(Ok(Some(ls))) = web_sys::window().map(|w| w.local_storage()) {
+            let _ = ls.set_item("wsSidebarCollapsed", if next { "1" } else { "0" });
+        }
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        self.reader_fullscreen.update(|f| *f = !*f);
+    }
+
+    pub fn set_list_width(&self, w: Option<u32>) {
+        let clamped = w.map(|v| v.clamp(280, 560));
+        self.list_width.set(clamped);
+        if let Some(Ok(Some(ls))) = web_sys::window().map(|w| w.local_storage()) {
+            match clamped {
+                Some(px) => {
+                    let _ = ls.set_item("wsListWidth", &px.to_string());
+                }
+                None => {
+                    let _ = ls.remove_item("wsListWidth");
+                }
+            }
         }
     }
 
@@ -343,5 +477,67 @@ pub fn provider_label(p: Provider) -> &'static str {
         Provider::Gmx => "GMX",
         Provider::Proton => "Proton Mail (Bridge)",
         Provider::Other => "IMAP / POP3",
+    }
+}
+
+/// Sanitize and format a signature string (plain text or rich HTML) into safe
+/// inner HTML for preview and compose insertion.
+pub fn signature_body_html(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let looks_html = trimmed.contains("<br")
+        || trimmed.contains("<p")
+        || trimmed.contains("<div")
+        || trimmed.contains("<b")
+        || trimmed.contains("<strong")
+        || trimmed.contains("<i")
+        || trimmed.contains("<em")
+        || trimmed.contains("<u")
+        || trimmed.contains("<a ")
+        || trimmed.contains("<span")
+        || trimmed.contains("<table");
+    if looks_html {
+        sanitize_rich_html(trimmed)
+    } else {
+        crate::sync::html_escape(trimmed).replace('\n', "<br>")
+    }
+}
+
+/// Strip dangerous tags and event handler attributes from rich HTML snippets
+/// (signatures, quoted replies, drafts) before placing in contenteditable/preview.
+pub fn sanitize_rich_html(h: &str) -> String {
+    let mut out = h.to_string();
+    for tag in ["script", "style", "iframe", "object", "embed", "form", "meta", "link", "base"] {
+        loop {
+            let l = out.to_lowercase();
+            let Some(s) = l.find(&format!("<{tag}")) else { break };
+            let close = format!("</{tag}>");
+            let e = l[s..]
+                .find(&close)
+                .map(|x| s + x + close.len())
+                .unwrap_or_else(|| l[s..].find('>').map(|x| s + x + 1).unwrap_or(l.len()));
+            out.replace_range(s..e, "");
+        }
+    }
+    out.replace(" on", " data-x-on")
+        .replace("javascript:", "blocked:")
+}
+
+pub fn signature_block_html(raw: &str) -> String {
+    let inner = signature_body_html(raw);
+    if inner.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"ws-sig\">-- <br>{inner}</div>")
+    }
+}
+
+pub fn category_label(c: Category) -> &'static str {
+    match c {
+        Category::People => "People",
+        Category::Notification => "Notification",
+        Category::Newsletter => "Newsletter",
     }
 }

@@ -93,6 +93,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             remember(&ctx, op_id, &OkResponse { ok: true })
         }
         (Method::POST, ["accounts", id, "reauth"]) => json(&accounts::reauth(&ctx, id).await?),
+        (Method::POST, ["accounts", id, "detect-signature"]) => json(&accounts::detect_signature(&ctx, id).await?),
 
         // -- sync / changes ----------------------------------------------------------
         (Method::GET, ["changes"]) => {
@@ -122,6 +123,13 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let a: ActionRequest = req.json()?;
             json(&actions::handle(&ctx, a).await?)
         }
+        (Method::POST, ["messages", "recategorize"]) => {
+            let updated = ctx.store.recategorize_all()?;
+            if updated > 0 {
+                ctx.broadcast_changed();
+            }
+            json(&RecategorizeResponse { updated })
+        }
         (Method::GET, ["messages", id]) => {
             let id = parse_id(id)?;
             json(&messages::detail(&ctx, id).await?)
@@ -140,6 +148,10 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::POST, ["send"]) => {
             let s: SendRequest = req.json()?;
             json(&send::handle(&ctx, s).await?)
+        }
+        (Method::POST, ["drafts"]) => {
+            let d: SaveDraftRequest = req.json()?;
+            json(&send::save_draft(&ctx, d).await?)
         }
 
         // -- usage -----------------------------------------------------------------
@@ -161,6 +173,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
                 return Err(ApiErr::bad_request("undo_send_seconds must be ≤ 60"));
             }
             ctx.store.set_settings(&s)?;
+            ctx.broadcast_changed();
             json(&s)
         }
 

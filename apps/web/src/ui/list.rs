@@ -1,5 +1,7 @@
 //! Message list: thread grouping, smart inbox sections, virtualized
-//! rendering, swipe actions and pull-to-refresh.
+//! rendering, hover quick actions, right-click menus, multi-select,
+//! quick filters, swipe actions and pull-to-refresh.
+use super::compose::open_compose_draft;
 use super::{dot, icon, Avatar};
 use crate::router::{self, Mailbox, Route};
 use crate::search;
@@ -30,6 +32,8 @@ pub struct Row {
     pub flagged: bool,
     pub attach: bool,
     pub draft: bool,
+    pub category: Category,
+    pub role: FolderRole,
     pub subject: String,
     pub snippet: String,
     pub date: i64,
@@ -47,8 +51,8 @@ impl Item {
         match self {
             Item::Header { sec, count, unread, collapsed, .. } => format!("h{sec}:{count}:{unread}:{collapsed}"),
             Item::Row(r) => format!(
-                "r{}:{}:{}:{}:{}:{}:{}",
-                r.id, r.unread as u8, r.flagged as u8, r.pending as u8, r.count, r.color, r.snippet.len()
+                "r{}:{}:{}:{}:{}:{}:{}:{:?}",
+                r.id, r.unread as u8, r.flagged as u8, r.pending as u8, r.count, r.color, r.snippet.len(), r.category
             ),
         }
     }
@@ -95,6 +99,7 @@ impl ListCtx {
             }
         }
     }
+
 
     pub fn rows(&self) -> Vec<Row> {
         self.items.with_untracked(|it| it.iter().filter_map(|i| if let Item::Row(r) = i { Some(r.clone()) } else { None }).collect())
@@ -292,6 +297,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
     let settings = app.settings.get();
     let collapsed = app.collapsed.get();
     let pending = app.pending.get();
+    let filter = app.list_filter.get();
     let colors: HashMap<AccountId, String> = app.accounts.with(|a| a.iter().map(|x| (x.id.clone(), x.color.clone())).collect());
     let roles: HashMap<FolderId, (FolderRole, AccountId)> =
         app.folders.with(|f| f.values().map(|x| (x.id, (x.role, x.account_id.clone()))).collect());
@@ -378,7 +384,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
                 unread: v.iter().any(|m| !m.flags.seen),
                 flagged: v.iter().any(|m| m.flags.flagged),
                 attach: v.iter().any(|m| m.has_attachments),
-                draft: latest.flags.draft,
+                draft: latest.flags.draft || role_of(latest.folder_id) == FolderRole::Drafts,
+                category: latest.category,
+                role: role_of(latest.folder_id),
                 subject: if latest.subject.trim().is_empty() { "(no subject)".into() } else { latest.subject.clone() },
                 snippet: latest.snippet.clone(),
                 date: latest.date,
@@ -387,9 +395,20 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
         })
         .collect();
     drop(msgs);
+    if !searching {
+        match filter {
+            ListFilter::All => {}
+            ListFilter::Unread => rows.retain(|(_, r)| r.unread),
+            ListFilter::Pinned => rows.retain(|(_, r)| r.flagged),
+            ListFilter::Attachments => rows.retain(|(_, r)| r.attach),
+        }
+    }
     rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.date));
 
-    let smart = settings.smart_inbox && !searching && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
+    let smart = settings.smart_inbox
+        && !searching
+        && filter == ListFilter::All
+        && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
     if !smart {
         return rows.into_iter().map(|(_, r)| Item::Row(r)).collect();
     }
@@ -505,8 +524,28 @@ pub fn MailList() -> impl IntoView {
         }
     };
 
+    // Reset filter and multi-selection when changing mailbox.
+    Effect::new(move |prev: Option<Mailbox>| {
+        let mb = ctx.mailbox.get();
+        if prev.as_ref().is_some_and(|p| p != &mb) {
+            app.list_filter.set(ListFilter::All);
+            app.clear_selection();
+        }
+        mb
+    });
+
+    let show_filters = Memo::new(move |_| {
+        ctx.query.get().is_empty()
+            && !matches!(ctx.mailbox.get(), Mailbox::Role(FolderRole::Drafts) | Mailbox::Search(_))
+    });
+    let empty_folder_role = Memo::new(move |_| match ctx.mailbox.get() {
+        Mailbox::Role(FolderRole::Trash) => Some((FolderRole::Trash, "Trash")),
+        Mailbox::Role(FolderRole::Spam) => Some((FolderRole::Spam, "Spam")),
+        _ => None,
+    });
+
     view! {
-        <section class="pane list-pane" aria-label="Messages">
+        <section class="pane list-pane" class:selecting=move || app.selected.with(|s| !s.is_empty()) aria-label="Messages">
             <header class="list-head">
                 <div class="list-head-row">
                     <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>
@@ -541,7 +580,32 @@ pub fn MailList() -> impl IntoView {
                         <button class="icon-btn sm" aria-label="Clear search" on:click=move |_| app.clear_search()>{icon("x")}</button>
                     </Show>
                 </div>
+                <Show when=move || show_filters.get()>
+                    <div class="filter-bar" role="tablist" aria-label="Filter messages">
+                        {[
+                            (ListFilter::All, "All"),
+                            (ListFilter::Unread, "Unread"),
+                            (ListFilter::Pinned, "Pinned"),
+                            (ListFilter::Attachments, "Files"),
+                        ]
+                        .into_iter()
+                        .map(|(f, label)| {
+                            view! {
+                                <button type="button" role="tab" class="filter-pill"
+                                    class:on=move || app.list_filter.get() == f
+                                    aria-selected=move || (app.list_filter.get() == f).to_string()
+                                    on:click=move |_| app.list_filter.set(f)>
+                                    {label}
+                                </button>
+                            }
+                        })
+                        .collect_view()}
+                    </div>
+                </Show>
             </header>
+            <Show when=move || app.selected.with(|s| !s.is_empty())>
+                <BulkActionBar />
+            </Show>
             <div role="status">
                 {move || match ctx.search_state.get() {
                     SearchState::Loading(ids) => view! {
@@ -567,6 +631,29 @@ pub fn MailList() -> impl IntoView {
                     </span>
                 </div>
             </Show>
+            {move || {
+                let Some((role, name)) = empty_folder_role.get() else { return ().into_any() };
+                let has_rows = ctx.items.with(|it| it.iter().any(|i| matches!(i, Item::Row(_))));
+                if !has_rows {
+                    return ().into_any();
+                }
+                view! {
+                    <div class="banner folder-banner">
+                        {icon(if role == FolderRole::Trash { "trash" } else { "shield" })}
+                        <span>{format!("Messages in {name} can be cleared permanently.")}</span>
+                        <button class="btn danger sm" on:click=move |_| {
+                            let ids: Vec<MessageId> = ctx.rows().into_iter().flat_map(|r| r.ids).collect();
+                            if ids.is_empty() { return; }
+                            let ok = web_sys::window()
+                                .and_then(|w| w.confirm_with_message(&format!("Permanently delete {} message{} in {name}?", ids.len(), if ids.len() == 1 { "" } else { "s" })).ok())
+                                .unwrap_or(false);
+                            if ok {
+                                sync::act(app, ids, MessageAction::Delete);
+                            }
+                        }>{format!("Empty {name}")}</button>
+                    </div>
+                }.into_any()
+            }}
             <For each=move || reauth.get() key=|a| a.id.clone() let:acc>
                 <ReauthBanner acc=acc />
             </For>
@@ -574,7 +661,134 @@ pub fn MailList() -> impl IntoView {
                 <LocalDrafts />
             </Show>
             <VirtualList />
+            <PaneResizer />
         </section>
+    }
+}
+
+#[component]
+fn PaneResizer() -> impl IntoView {
+    let app = app();
+    let start_x = StoredValue::new(0.0f64);
+    let start_w = StoredValue::new(360.0f64);
+    let active_ptr = StoredValue::new(None::<i32>);
+    let on_down = move |ev: leptos::ev::PointerEvent| {
+        if ev.button() != 0 {
+            return;
+        }
+        ev.prevent_default();
+        let cur_w = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.parent_element())
+            .map(|p| p.get_bounding_client_rect().width())
+            .unwrap_or_else(|| app.list_width.get_untracked().unwrap_or(360) as f64);
+        start_x.set_value(ev.client_x() as f64);
+        start_w.set_value(cur_w);
+        active_ptr.set_value(Some(ev.pointer_id()));
+        app.resizing.set(true);
+        if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = el.set_pointer_capture(ev.pointer_id());
+        }
+    };
+    let on_move = move |ev: leptos::ev::PointerEvent| {
+        if active_ptr.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        let next = (start_w.get_value() + (ev.client_x() as f64 - start_x.get_value())).round().clamp(280.0, 560.0) as u32;
+        app.list_width.set(Some(next));
+    };
+    let finish = move |ev: leptos::ev::PointerEvent| {
+        if active_ptr.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        active_ptr.set_value(None);
+        app.resizing.set(false);
+        app.set_list_width(app.list_width.get_untracked());
+    };
+    view! {
+        <div class="pane-resizer hide-mobile" role="separator" aria-orientation="vertical"
+            aria-label="Resize message list" title="Drag to resize · double-click to reset"
+            on:pointerdown=on_down on:pointermove=on_move on:pointerup=finish on:pointercancel=finish
+            on:dblclick=move |_| app.set_list_width(None)></div>
+    }
+}
+
+#[component]
+fn BulkActionBar() -> impl IntoView {
+    let app = app();
+    let ctx = expect_context::<ListCtx>();
+    let selected_rows = Memo::new(move |_| {
+        let sel = app.selected.get();
+        ctx.items.with(|it| {
+            it.iter()
+                .filter_map(|i| match i {
+                    Item::Row(r) if sel.contains(&r.id) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let count = Memo::new(move |_| selected_rows.with(|r| r.len()));
+    let total_rows = Memo::new(move |_| ctx.items.with(|it| it.iter().filter(|i| matches!(i, Item::Row(_))).count()));
+    let any_unread = Memo::new(move |_| selected_rows.with(|r| r.iter().any(|x| x.unread)));
+    let all_pinned = Memo::new(move |_| selected_rows.with(|r| !r.is_empty() && r.iter().all(|x| x.flagged)));
+    let in_trash_like = Memo::new(move |_| {
+        matches!(
+            ctx.mailbox.get(),
+            Mailbox::Role(FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts)
+        )
+    });
+    let run = move |action: MessageAction| {
+        let ids: Vec<MessageId> = selected_rows.with_untracked(|r| r.iter().flat_map(|x| x.ids.clone()).collect());
+        if !ids.is_empty() {
+            sync::act(app, ids, action);
+        }
+        app.clear_selection();
+    };
+    view! {
+        <div class="bulk-bar" role="toolbar" aria-label="Selected conversations">
+            <button type="button" class="bulk-count" title="Select all / clear" on:click=move |_| {
+                if count.get_untracked() >= total_rows.get_untracked() {
+                    app.clear_selection();
+                } else {
+                    let all_ids: std::collections::HashSet<MessageId> = ctx.rows().into_iter().map(|r| r.id).collect();
+                    app.selected.set(all_ids);
+                }
+            }>
+                <span class="chk on">{icon("check")}</span>
+                <span>{move || format!("{} selected", count.get())}</span>
+            </button>
+            <div class="bulk-actions">
+                <button type="button" class="icon-btn sm" title=move || if all_pinned.get() { "Unpin selected" } else { "Pin selected" }
+                    aria-label="Pin selected" class:pin-on=move || all_pinned.get()
+                    on:click=move |_| run(if all_pinned.get_untracked() { MessageAction::Unpin } else { MessageAction::Pin })>
+                    {icon("pin")}
+                </button>
+                <button type="button" class="icon-btn sm" title=move || if any_unread.get() { "Mark as read" } else { "Mark as unread" }
+                    aria-label="Toggle read"
+                    on:click=move |_| run(if any_unread.get_untracked() { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
+                    {move || if any_unread.get() { icon("mail-open") } else { icon("mail") }}
+                </button>
+                <button type="button" class="icon-btn sm" title="Archive" aria-label="Archive"
+                    on:click=move |_| run(MessageAction::Archive)>{icon("archive")}</button>
+                <button type="button" class="icon-btn sm" title="Move to folder…" aria-label="Move"
+                    on:click=move |_| {
+                        let ids: Vec<MessageId> = selected_rows.with_untracked(|r| r.iter().flat_map(|x| x.ids.clone()).collect());
+                        app.clear_selection();
+                        if !ids.is_empty() {
+                            app.overlay.set(Overlay::Move(ids));
+                        }
+                    }>{icon("move")}</button>
+                <button type="button" class="icon-btn sm" title=move || if in_trash_like.get() { "Delete forever" } else { "Trash" }
+                    aria-label="Delete"
+                    on:click=move |_| run(if in_trash_like.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>
+                    {icon("trash")}
+                </button>
+                <button type="button" class="icon-btn sm" title="Clear selection (Esc)" aria-label="Clear selection"
+                    on:click=move |_| app.clear_selection()>{icon("x")}</button>
+            </div>
+        </div>
     }
 }
 
@@ -584,12 +798,22 @@ fn LocalDrafts() -> impl IntoView {
     let drafts = RwSignal::new(Vec::<sync::LocalDraft>::new());
     Effect::new(move |_| {
         app.compose.track();
-        spawn_local(async move { drafts.set(sync::drafts_all().await) });
+        app.messages.track();
+        spawn_local(async move {
+            let all = sync::drafts_all().await;
+            let unsynced: Vec<sync::LocalDraft> = app.messages.with_untracked(|m| {
+                all.into_iter()
+                    .filter(|d| d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
+                    .collect()
+            });
+            app.local_drafts_count.set(unsynced.len());
+            drafts.set(unsynced);
+        });
     });
     view! {
         <Show when=move || !drafts.get().is_empty()>
             <div class="local-drafts">
-                <div class="ld-head">{icon("pencil")}"On this device"</div>
+                <div class="ld-head">{icon("pencil")}"Unsynced drafts (on this device)"</div>
                 <For each=move || drafts.get() key=|d| (d.id.clone(), d.updated_at as i64) let:d>
                     {
                         let d2 = d.clone();
@@ -600,16 +824,29 @@ fn LocalDrafts() -> impl IntoView {
                                 <button class="ld-open" on:click=move |_| {
                                     let d = d2.clone();
                                     let mut c = ComposeInit::blank();
-                                    c.account_id = d.account_id; c.to = d.to; c.cc = d.cc; c.bcc = d.bcc; c.subject = d.subject;
-                                    c.html = d.html; c.reply_to_id = d.reply_to_id; c.forward_of_id = d.forward_of_id; c.draft_id = Some(d.id);
-                                    app.compose.set(Some(c));
+                                    c.account_id = d.account_id;
+                                    c.to = d.to;
+                                    c.cc = d.cc;
+                                    c.bcc = d.bcc;
+                                    c.subject = d.subject;
+                                    c.html = d.html;
+                                    c.reply_to_id = d.reply_to_id;
+                                    c.forward_of_id = d.forward_of_id;
+                                    c.draft_id = Some(d.id);
+                                    c.draft_message_id = d.draft_message_id;
+                                    c.attachments = d.attachments;
+                                    app.open_compose(c);
                                 }>
                                     <span class="ld-subj">{if d.subject.trim().is_empty() { "(no subject)".to_string() } else { d.subject.clone() }}</span>
                                     <span class="ld-to">{if to.is_empty() { "No recipients yet".to_string() } else { format!("To {to}") }}" · "{short_time(d.updated_at as i64)}</span>
                                 </button>
-                                <button class="icon-btn sm" aria-label="Discard draft" on:click=move |_| {
+                                <button class="icon-btn sm" aria-label="Discard draft" title="Discard draft" on:click=move |_| {
                                     let id = id.clone();
-                                    spawn_local(async move { sync::draft_delete(&id).await; drafts.set(sync::drafts_all().await); });
+                                    spawn_local(async move {
+                                        sync::draft_delete(&id).await;
+                                        sync::refresh_local_drafts_count(app).await;
+                                        drafts.set(sync::drafts_all().await);
+                                    });
                                 }>{icon("trash")}</button>
                             </div>
                         }
@@ -817,7 +1054,12 @@ fn VirtualList() -> impl IntoView {
         pull_start.set_value(None);
     };
 
-    let empty = Memo::new(move |_| ctx.items.with(|i| i.is_empty()));
+    let empty = Memo::new(move |_| {
+        let has_local_drafts = ctx.mailbox.get() == Mailbox::Role(FolderRole::Drafts)
+            && ctx.query.get().is_empty()
+            && app.local_drafts_count.get() > 0;
+        !has_local_drafts && ctx.items.with(|i| i.is_empty())
+    });
 
     view! {
         <div class="ptr" style:height=move || format!("{}px", if refreshing.get() { 56.0 } else { pull.get() })
@@ -890,6 +1132,19 @@ fn EmptyState() -> impl IntoView {
                             SearchState::Loading(_) => ().into_any(),
                         }}
                     }.into_any()
+                } else if app.list_filter.get() != ListFilter::All {
+                    let what = match app.list_filter.get() {
+                        ListFilter::Unread => "unread messages",
+                        ListFilter::Pinned => "pinned messages",
+                        ListFilter::Attachments => "messages with files",
+                        ListFilter::All => "messages",
+                    };
+                    view! {
+                        <div class="empty-mark muted">{icon("inbox")}</div>
+                        <h2>{format!("No {what}")}</h2>
+                        <p>"Nothing in this view matches the active filter."</p>
+                        <button class="btn sm" on:click=move |_| app.list_filter.set(ListFilter::All)>"Show all"</button>
+                    }.into_any()
                 } else {
                     let all_caught_up = matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_));
                     if all_caught_up {
@@ -920,12 +1175,19 @@ fn SectionHeader(top: f64, sec: u8, count: usize, unread: usize, collapsed: bool
             if !c.remove(&sec) {
                 c.insert(sec);
             }
+            persist_collapsed_sections(c);
         })
     };
     let unread_ids: Vec<MessageId> = app.messages.with_untracked(|m| ids.iter().filter(|i| m.get(i).is_some_and(|x| !x.flags.seen)).cloned().collect());
     let mark_all = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
         sync::act(app, unread_ids.clone(), MessageAction::MarkRead);
+    };
+    let can_archive_all = matches!(sec, SEC_NOTIF | SEC_NEWS);
+    let all_ids = StoredValue::new(ids);
+    let archive_all = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
+        sync::act(app, all_ids.get_value(), MessageAction::Archive);
     };
     view! {
         <div class="sec-head" class:collapsed=collapsed style=format!("transform:translateY({top}px)") role="presentation">
@@ -936,11 +1198,18 @@ fn SectionHeader(top: f64, sec: u8, count: usize, unread: usize, collapsed: bool
                 {collapsed.then(|| view! { <span class="sec-preview">{preview.clone()}</span> })}
                 <span class="sec-chev">{icon("chevron-down")}</span>
             </button>
-            {(unread > 0).then(|| view! {
-                <button class="sec-markall" on:click=mark_all title="Mark all as read">
-                    {icon("check-all")}<span>{format!("Mark {unread} read")}</span>
-                </button>
-            })}
+            <div class="sec-actions">
+                {(unread > 0).then(|| view! {
+                    <button class="sec-markall" on:click=mark_all title="Mark all as read">
+                        {icon("check-all")}<span>{format!("Read {unread}")}</span>
+                    </button>
+                })}
+                {can_archive_all.then(|| view! {
+                    <button class="sec-markall sec-arch" on:click=archive_all title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
+                        {icon("archive")}
+                    </button>
+                })}
+            </div>
         </div>
     }
 }
@@ -1042,9 +1311,104 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
         start.set_value(None);
         swiping.set_value(false);
     };
+    let is_selected = Memo::new(move |_| app.selected.with(|s| s.contains(&id)));
+    let toggle_select = move |shift: bool| {
+        if shift {
+            if let Some(anchor) = app.last_selected.get_value() {
+                let rows = ctx.rows();
+                if let (Some(a), Some(b)) = (rows.iter().position(|x| x.id == anchor), rows.iter().position(|x| x.id == id)) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    app.selected.update(|s| {
+                        for x in &rows[lo..=hi] {
+                            s.insert(x.id);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        app.selected.update(|s| {
+            if !s.remove(&id) {
+                s.insert(id);
+            }
+        });
+        app.last_selected.set_value(Some(id));
+    };
+
     let on_click = move |ev: leptos::ev::MouseEvent| {
         if suppress_click.get_value() {
             ev.prevent_default();
+            return;
+        }
+        if ev.meta_key() || ev.ctrl_key() || ev.shift_key() {
+            ev.prevent_default();
+            toggle_select(ev.shift_key());
+            return;
+        }
+        let row = r.get_value();
+        if row.draft && ctx.mailbox.get_untracked() == Mailbox::Role(FolderRole::Drafts) {
+            ev.prevent_default();
+            open_compose_draft(app, id);
+        }
+    };
+
+    let on_contextmenu = move |ev: leptos::ev::MouseEvent| {
+        ev.prevent_default();
+        ev.stop_propagation();
+        let row = r.get_value();
+        let sel = app.selected.get_untracked();
+        if sel.len() > 1 && sel.contains(&id) {
+            let sel_rows: Vec<Row> = ctx.rows().into_iter().filter(|x| sel.contains(&x.id)).collect();
+            let all_ids: Vec<MessageId> = sel_rows.iter().flat_map(|x| x.ids.clone()).collect();
+            let unread = sel_rows.iter().any(|x| x.unread);
+            let flagged = sel_rows.iter().all(|x| x.flagged);
+            app.context_menu.set(Some(ContextMenu::Message {
+                x: ev.client_x() as f64,
+                y: ev.client_y() as f64,
+                row_id: row.id,
+                ids: all_ids,
+                account_id: row.account_id,
+                from: row.from,
+                subject: row.subject,
+                unread,
+                flagged,
+                draft: false,
+                category: row.category,
+                role: row.role,
+                conv_count: sel_rows.len(),
+            }));
+        } else {
+            app.context_menu.set(Some(ContextMenu::Message {
+                x: ev.client_x() as f64,
+                y: ev.client_y() as f64,
+                row_id: row.id,
+                ids: row.ids,
+                account_id: row.account_id,
+                from: row.from,
+                subject: row.subject,
+                unread: row.unread,
+                flagged: row.flagged,
+                draft: row.draft,
+                category: row.category,
+                role: row.role,
+                conv_count: 1,
+            }));
+        }
+    };
+
+    let quick_act = move |ev: leptos::ev::MouseEvent, action: MessageAction| {
+        ev.prevent_default();
+        ev.stop_propagation();
+        let row = r.get_value();
+        let open_match = matches!(app.route.get_untracked(), Route::Mail { open: Some(o), .. } if row.ids.contains(&o));
+        let leaves = matches!(
+            action,
+            MessageAction::Archive | MessageAction::Trash | MessageAction::Delete | MessageAction::NotSpam | MessageAction::Spam
+        );
+        if open_match && leaves {
+            super::reader::act_on_open(app, action);
+        } else {
+            sync::act(app, row.ids, action);
         }
     };
 
@@ -1052,6 +1416,11 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
     let color = row.color.clone();
     let wire_color = row.color.clone();
     let account_title = app.account(&row.account_id).map(|a| a.email).unwrap_or_default();
+    let in_trash_like = matches!(row.role, FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts);
+    let in_archived = matches!(row.role, FolderRole::Archive | FolderRole::All | FolderRole::Trash | FolderRole::Spam);
+    let is_flagged = row.flagged;
+    let is_unread = row.unread;
+    let is_draft = row.draft;
     view! {
         <div class="row-wrap" style=format!("transform:translateY({top}px)") role="listitem">
             <div class=format!("swipe-bg left {right_cls}") class:armed={move || dx.get() > 96.0} style:opacity={move || if dx.get() > 4.0 { "1" } else { "0" }}>
@@ -1061,14 +1430,24 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
                 <span>{left_label}</span>{icon(left_ic)}
             </div>
             <a class="row" href=href
-               class:unread=row.unread class:open=move || is_open.get() class:settle=move || settling.get()
+               class:unread=row.unread class:open=move || is_open.get() class:selected=move || is_selected.get() class:settle=move || settling.get()
                style:--wire-c=wire_color
                style:transform=move || { let d = dx.get(); if d == 0.0 { String::new() } else { format!("translateX({d}px)") } }
-               on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up on:click=on_click
+               on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up
+               on:click=on_click on:contextmenu=on_contextmenu
                aria-current=move || is_open.get().then_some("true")
                aria-label=format!("{}{}, {}, {}", if row.unread { "Unread, " } else { "" }, row.who, row.subject, date)>
                 <span class="row-unread" aria-hidden="true"></span>
-                <Avatar addr=row.from.clone() />
+                <button type="button" class="row-avatar-btn" aria-label="Select conversation"
+                    aria-pressed=move || is_selected.get().to_string()
+                    on:click=move |ev| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        toggle_select(ev.shift_key());
+                    }>
+                    <Avatar addr=row.from.clone() />
+                    <span class="row-chk" class:on=move || is_selected.get()>{icon("check")}</span>
+                </button>
                 <span class="row-main">
                     <span class="row-top">
                         <span class="row-who">{row.who.clone()}</span>
@@ -1077,7 +1456,10 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
                         <span class="row-meta">
                             {row.pending.then(|| view! { <span class="queued" title="Queued — will sync when online">{icon("clock")}</span> })}
                             {row.attach.then(|| view! { <span class="meta-ic" title="Has attachments">{icon("paperclip")}</span> })}
-                            {row.flagged.then(|| view! { <span class="meta-ic pin" title="Pinned">{icon("pin")}</span> })}
+                            {row.flagged.then(|| view! {
+                                <button type="button" class="meta-ic pin pin-btn" title="Unpin" aria-label="Unpin"
+                                    on:click=move |ev| quick_act(ev, MessageAction::Unpin)>{icon("pin")}</button>
+                            })}
                             <Show when=move || multi_account.get()>
                                 <span title=account_title.clone()>{dot(color.clone())}</span>
                             </Show>
@@ -1087,6 +1469,34 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
                     <span class="row-subject">{row.subject.clone()}</span>
                     <span class="row-snippet">{row.snippet.clone()}</span>
                 </span>
+                <div class="row-hover-actions" role="group" aria-label="Quick actions">
+                    {(!is_draft).then(|| view! {
+                        <button type="button" class="icon-btn sm" class:pin-on=is_flagged
+                            title=if is_flagged { "Unpin (s)" } else { "Pin (s)" }
+                            aria-label=if is_flagged { "Unpin" } else { "Pin" }
+                            on:click=move |ev| quick_act(ev, if is_flagged { MessageAction::Unpin } else { MessageAction::Pin })>
+                            {icon("pin")}
+                        </button>
+                        <button type="button" class="icon-btn sm"
+                            title=if is_unread { "Mark as read" } else { "Mark as unread (u)" }
+                            aria-label=if is_unread { "Mark as read" } else { "Mark as unread" }
+                            on:click=move |ev| quick_act(ev, if is_unread { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
+                            {icon(if is_unread { "mail-open" } else { "mail" })}
+                        </button>
+                        <button type="button" class="icon-btn sm"
+                            title=if in_archived { "Move to Inbox" } else { "Archive (e)" }
+                            aria-label=if in_archived { "Move to Inbox" } else { "Archive" }
+                            on:click=move |ev| quick_act(ev, if in_archived { MessageAction::NotSpam } else { MessageAction::Archive })>
+                            {icon(if in_archived { "inbox" } else { "archive" })}
+                        </button>
+                    })}
+                    <button type="button" class="icon-btn sm"
+                        title=if in_trash_like { "Delete forever" } else { "Move to Trash (#)" }
+                        aria-label=if in_trash_like { "Delete forever" } else { "Trash" }
+                        on:click=move |ev| quick_act(ev, if in_trash_like { MessageAction::Delete } else { MessageAction::Trash })>
+                        {icon("trash")}
+                    </button>
+                </div>
             </a>
         </div>
     }

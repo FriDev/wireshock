@@ -253,6 +253,7 @@ pub fn Onboarding() -> impl IntoView {
             },
             credentials: creds,
             notify: Some(NotifyMode::People),
+            signature: None,
         }
     };
 

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod compose;
+pub mod context_menu;
 pub mod list;
 pub mod onboarding;
 pub mod overlays;

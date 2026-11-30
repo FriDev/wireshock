@@ -150,7 +150,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
 fn is_tenant_route(first: &str) -> bool {
     matches!(
         first,
-        "accounts" | "changes" | "messages" | "threads" | "send" | "search" | "sync" | "settings" | "push"
+        "accounts" | "changes" | "messages" | "threads" | "send" | "drafts" | "search" | "sync" | "settings" | "push"
     )
 }
 

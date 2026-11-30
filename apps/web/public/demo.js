@@ -1105,13 +1105,16 @@ function route(method, path, rawBody) {
     }
     case "GET /api/messages": return ok(messagePage(q));
     case "POST /api/messages/actions": { const r = applyAction(parseBody(rawBody)); if (r) changed(); return OK(); }
+    case "POST /api/messages/recategorize": return ok({ updated: 0 });
     case "POST /api/send": return ok(send(parseBody(rawBody)));
+    case "POST /api/drafts": return ok(saveDraft(parseBody(rawBody)));
     case "GET /api/search": return ok({ messages: search(q.get("q") || "", q.get("account_id"), Math.max(1, Math.min(500, Number(q.get("limit")) || 50))) });
     case "POST /api/sync": syncNow(q.get("account_id")); return OK();
     case "GET /api/settings": return ok(clone(settings));
     case "PUT /api/settings": {
       const b = parseBody(rawBody);
       for (const k of Object.keys(settings)) if (b[k] !== undefined && b[k] !== null) settings[k] = b[k];
+      changed();
       return ok(clone(settings));
     }
     case "POST /api/push/subscribe": case "POST /api/push/unsubscribe": case "POST /api/push/test": return OK();
@@ -1125,6 +1128,11 @@ function route(method, path, rawBody) {
     const acc = accounts.get(decodeURIComponent(m[1])) || fail(404, "not_found", "Account not found");
     setStatus(acc, { type: "ok" }); acc.last_sync_at = Date.now(); changed();
     return ok({ account: accOut(acc), authorize_url: acc.auth_kind === "gmail_oauth" ? `/#/accounts/${acc.id}?connected=1` : null });
+  }
+  if ((m = p.match(/^\/api\/accounts\/([^/]+)\/detect-signature$/)) && method === "POST") {
+    const acc = accounts.get(decodeURIComponent(m[1])) || fail(404, "not_found", "Account not found");
+    const sig = acc.signature || `${acc.display_name || "Alex Rivera"}\nSent from ${acc.email}`;
+    return ok({ signature: sig, source: "sent_mail" });
   }
   if ((m = p.match(/^\/api\/messages\/(\d+)$/)) && method === "GET") return ok(detail(Number(m[1])));
   if ((m = p.match(/^\/api\/messages\/(\d+)\/attachments\/([^/]+)$/)) && method === "GET") fail(400, "bad_request", "Use demo.attachment() for downloads");
@@ -1333,7 +1341,7 @@ function detail(id) {
 // Mutations
 // ---------------------------------------------------------------------------
 
-const ACTIONS = ["mark_read", "mark_unread", "pin", "unpin", "archive", "trash", "delete", "spam", "not_spam", "move"];
+const ACTIONS = ["mark_read", "mark_unread", "pin", "unpin", "archive", "trash", "delete", "spam", "not_spam", "move", "set_category"];
 function applyAction(req) {
   if (!req || !req.client_op_id || !Array.isArray(req.ids) || !req.action || !ACTIONS.includes(req.action.type)) fail(400, "bad_request", "Invalid action request");
   if (ops.has(req.client_op_id)) return false;
@@ -1345,6 +1353,7 @@ function applyAction(req) {
   }
   ops.set(req.client_op_id, { ok: true });
   const touched = new Set();
+  const senderCats = new Set();
   for (const id of req.ids) {
     const m = msgs.get(id); if (!m) continue;
     touched.add(m.folder_id);
@@ -1360,13 +1369,70 @@ function applyAction(req) {
       case "spam": ch = to("spam"); break;
       case "not_spam": ch = to("inbox"); break;
       case "move": if (m.folder_id !== Number(a.folder_id)) { m.folder_id = Number(a.folder_id); ch = true; } break;
+      case "set_category":
+        if (m.category !== a.category) { m.category = a.category; ch = true; }
+        if (a.remember_sender && m.from?.email) senderCats.add(m.from.email.toLowerCase());
+        break;
       case "delete": msgs.delete(id); bodies.delete(id); tombs.push({ seq: ++seq, kind: "message", ref: id }); continue;
     }
     if (ch) m.$seq = ++seq;
     touched.add(m.folder_id);
   }
+  if (senderCats.size) {
+    for (const m of msgs.values()) {
+      if (m.from?.email && senderCats.has(m.from.email.toLowerCase()) && m.category !== a.category) {
+        m.category = a.category;
+        m.$seq = ++seq;
+      }
+    }
+  }
   touched.forEach(recount);
   return true;
+}
+
+function saveDraft(req) {
+  if (!req || !req.client_op_id || !req.account_id) fail(400, "bad_request", "Invalid draft request");
+  if (ops.has(req.client_op_id)) return clone(ops.get(req.client_op_id));
+  const acc = accounts.get(req.account_id) || fail(404, "not_found", "Account not found");
+  const drafts = folderOf(acc.id, "drafts") || fail(400, "bad_request", "No Drafts folder");
+  let old = null;
+  let oldBody = null;
+  if (req.replace_message_id != null && msgs.has(req.replace_message_id)) {
+    old = msgs.get(req.replace_message_id);
+    oldBody = bodies.get(old.id) || null;
+    msgs.delete(old.id);
+    bodies.delete(old.id);
+    tombs.push({ seq: ++seq, kind: "message", ref: old.id });
+  }
+  const parent = req.reply_to_id != null ? msgs.get(req.reply_to_id) : null;
+  const addr = (x) => ({ name: x.name || null, email: x.email });
+  const atts = (req.attachments || []).map((x, i) => ({ part_id: String(i + 2), filename: x.filename, mime_type: x.mime_type || "application/octet-stream", size: Math.floor(((x.data || "").length * 3) / 4), inline: false, content_id: null, data: x.data }));
+  const id = msgN++;
+  const mid = `<draft-${b64u(randBytes(8)).replace(/[-_]/g, "x")}@${acc.email.split("@")[1]}>`;
+  const m = {
+    id, account_id: acc.id, folder_id: drafts.id,
+    thread_id: parent ? parent.thread_id : (old ? old.thread_id : `thr_d${id.toString(36)}`),
+    from: { name: acc.display_name, email: acc.email },
+    to: (req.to || []).map(addr), cc: (req.cc || []).map(addr),
+    subject: req.subject || "", snippet: collapse(req.text || htmlToText(req.html || "")).slice(0, 200),
+    date: Date.now(), flags: { seen: true, flagged: false, answered: false, draft: true },
+    has_attachments: atts.length > 0, category: "people",
+    size: (req.text || "").length + (req.html || "").length + 600 + atts.reduce((s, x) => s + x.size, 0),
+    $seq: ++seq,
+  };
+  msgs.set(id, m);
+  bodies.set(id, {
+    message_id_header: mid,
+    in_reply_to: parent ? (bodies.get(parent.id)?.message_id_header || null) : (oldBody?.in_reply_to || null),
+    references: parent ? [...(bodies.get(parent.id)?.references || []), bodies.get(parent.id)?.message_id_header].filter(Boolean).slice(-10) : (oldBody?.references || []),
+    reply_to: [], bcc: (req.bcc || []).map(addr),
+    text: req.text || "", html: req.html || null, attachments: atts, list_unsubscribe: null,
+  });
+  recount(drafts.id);
+  changed();
+  const res = { message: sum(m) };
+  ops.set(req.client_op_id, res);
+  return clone(res);
 }
 
 function send(req) {
@@ -1380,19 +1446,29 @@ function send(req) {
   const deliver = () => {
     if (!accounts.has(acc.id)) return;
     const parent = req.reply_to_id != null ? msgs.get(req.reply_to_id) : null;
+    const oldDraft = req.draft_message_id != null ? msgs.get(req.draft_message_id) : null;
+    const oldDraftBody = oldDraft ? bodies.get(oldDraft.id) : null;
     const sent = folderOf(acc.id, "sent");
     const addr = (x) => ({ name: x.name || null, email: x.email });
     const atts = (req.attachments || []).map((x, i) => ({ part_id: String(i + 2), filename: x.filename, mime_type: x.mime_type || "application/octet-stream", size: Math.floor(((x.data || "").length * 3) / 4), inline: false, content_id: null, data: x.data }));
     const id = msgN++;
     const pb = parent ? bodies.get(parent.id) : null;
-    const m = { id, account_id: acc.id, folder_id: sent.id, thread_id: parent ? parent.thread_id : `thr_s${id.toString(36)}`, from: { name: acc.display_name, email: acc.email },
+    const m = { id, account_id: acc.id, folder_id: sent.id, thread_id: parent ? parent.thread_id : (oldDraft ? oldDraft.thread_id : `thr_s${id.toString(36)}`), from: { name: acc.display_name, email: acc.email },
       to: (req.to || []).map(addr), cc: (req.cc || []).map(addr), subject: req.subject || "(no subject)", snippet: collapse(req.text).slice(0, 200), date: Date.now(),
       flags: { seen: true, flagged: false, answered: false, draft: false }, has_attachments: atts.length > 0, category: "people",
       size: (req.text || "").length + (req.html || "").length + 1200 + atts.reduce((s, x) => s + x.size, 0), $seq: ++seq };
     msgs.set(id, m);
-    bodies.set(id, { message_id_header: mid, in_reply_to: pb ? pb.message_id_header : null, references: pb ? [...pb.references, pb.message_id_header].slice(-10) : [], reply_to: [], bcc: (req.bcc || []).map(addr),
+    bodies.set(id, { message_id_header: mid, in_reply_to: pb ? pb.message_id_header : (oldDraftBody?.in_reply_to || null), references: pb ? [...pb.references, pb.message_id_header].slice(-10) : (oldDraftBody?.references || []), reply_to: [], bcc: (req.bcc || []).map(addr),
       text: req.text || "", html: req.html || null, attachments: atts, list_unsubscribe: null });
     if (parent && !parent.flags.answered) { parent.flags.answered = true; parent.$seq = ++seq; }
+    if (req.draft_message_id != null && msgs.has(req.draft_message_id)) {
+      const dm = msgs.get(req.draft_message_id);
+      const dfid = dm.folder_id;
+      msgs.delete(dm.id);
+      bodies.delete(dm.id);
+      tombs.push({ seq: ++seq, kind: "message", ref: dm.id });
+      recount(dfid);
+    }
     recount(sent.id);
     changed();
   };

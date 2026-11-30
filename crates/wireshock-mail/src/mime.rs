@@ -1026,38 +1026,86 @@ const NOTIFY_LOCALPARTS: &[&str] = &[
     "notifications", "notification", "notify", "notifier", "alerts", "alert", "mailer-daemon", "postmaster", "bounce",
     "bounces", "automated", "system", "robot", "daemon", "calendar-notification", "security-noreply",
     "account-security", "accountprotection", "shipment", "shipment-tracking", "ship-confirm",
-    "order-update", "order-updates", "receipts", "auto-reply", "autoreply",
+    "order-update", "order-updates", "receipts", "receipt", "auto-reply", "autoreply", "billing", "invoice",
+    "invoices", "payments", "payment", "orders", "order", "shipping", "delivery", "tracking", "security",
+    "verify", "verification", "auth", "login", "signin", "confirm", "confirmation", "booking", "bookings",
+    "reservation", "reservations", "statements", "statement", "calendar", "invites", "invitation", "invitations",
+    "reminders", "reminder", "status", "builds", "ci", "deploy", "monitoring", "errors", "crash", "ticket",
+    "tickets", "helpdesk", "customercare", "customerservice", "auto", "bot", "dispatch", "accounts", "account",
 ];
 const NOREPLY_LOCALPARTS: &[&str] = &[
-    "noreply", "no-reply", "no_reply", "donotreply", "do-not-reply", "do_not_reply", "dontreply", "dont-reply",
-    "noresponse", "no-response", "mailer", "auto-confirm", "autoconfirm",
+    "noreply", "no-reply", "no_reply", "no.reply", "donotreply", "do-not-reply", "do_not_reply", "dontreply",
+    "dont-reply", "noresponse", "no-response", "mailer", "auto-confirm", "autoconfirm", "unmonitored",
 ];
 const ROLE_LOCALPARTS: &[&str] = &[
     "info", "hello", "hi", "support", "team", "billing", "receipts", "receipt", "orders", "order", "account",
     "accounts", "security", "service", "services", "admin", "updates", "update", "news", "newsletter", "newsletters",
     "marketing", "promo", "promotions", "offers", "deals", "digest", "community", "contact", "help", "store", "shop",
     "sales", "events", "invoice", "invoices", "payments", "statements", "mail", "email", "membership", "rewards",
+    "editorial", "edition", "brief", "briefing", "roundup", "bulletin", "announce", "announcements", "blog", "press",
+    "care", "feedback", "survey", "loyalty", "concierge", "reply",
 ];
-const NEWSLETTER_LOCALPARTS: &[&str] =
-    &["newsletter", "newsletters", "news", "digest", "marketing", "promo", "promotions", "offers", "deals", "weekly"];
+const NEWSLETTER_LOCALPARTS: &[&str] = &[
+    "newsletter", "newsletters", "news", "digest", "marketing", "promo", "promotions", "offers", "deals", "weekly",
+    "daily", "monthly", "editorial", "edition", "brief", "briefing", "roundup", "bulletin", "announce",
+    "announcements", "blog", "updates", "community", "events",
+];
+
+const BULK_SUBDOMAINS: &[&str] = &[
+    "mail.", "email.", "e.", "em.", "em1.", "em2.", "m.", "go.", "news.", "newsletter.", "newsletters.",
+    "marketing.", "promo.", "promotions.", "comms.", "digest.", "mkt.", "mailer.", "mg.", "sg.", "send.", "post.",
+    "campaign.", "updates.", "info.", "messages.",
+];
+const NOTIFY_SUBDOMAINS: &[&str] = &[
+    "notify.", "notifications.", "notification.", "alerts.", "alert.", "noreply.", "no-reply.", "bounce.", "bounces.",
+    "transactional.", "billing.", "accounts.", "account.", "auth.", "id.", "security.", "support.", "status.",
+    "calendar.", "reply.", "replies.", "orders.", "shipping.", "receipts.", "mail-noreply.",
+];
+const NEWSLETTER_DOMAINS: &[&str] = &[
+    "substack.com", "beehiiv.com", "convertkit.com", "buttondown.email", "revue.email", "ghost.io", "medium.com",
+    "campaign-archive.com", "mailchimp.com", "mailerlite.com", "constantcontact.com", "klaviyo.com", "brevo.com",
+    "sendinblue.com", "hubspotemail.net", "rsgsv.net", "mcsv.net", "cmail19.com", "cmail20.com", "kit.com",
+    "morningbrew.com", "tldrnewsletter.com",
+];
 
 const ESP_HEADER_PREFIXES: &[&str] = &[
-    "x-mailchimp", "x-mc-user", "x-campaign", "x-campaignid", "x-sg-eid", "x-sg-id", "x-sfmc", "x-mailgun",
-    "x-mailjet", "x-sendgrid", "x-ses-outgoing", "x-pm-message-id", "x-postmark", "x-mandrill", "x-mktmail",
-    "x-marketo", "x-hubspot", "x-hs-", "x-klaviyo", "x-ems", "x-emarsys", "x-brevo", "x-sib-id", "x-sendinblue",
-    "x-csa-complaints", "x-rpcampaign", "x-listmonk", "x-mailerlite", "x-cm-", "x-constant-contact", "x-roving",
-    "x-ac-", "x-convertkit", "x-substack", "x-beehiiv", "x-ymlp", "x-sparkpost", "x-msys-api", "x-mailin-campaign",
-    "x-msfbl", "x-iterable", "x-braze", "x-customerio", "x-cio", "x-job",
+    "x-mailchimp", "x-mc-", "x-campaign", "x-campaignid", "x-sg-eid", "x-sg-id", "x-sfmc", "x-mailgun",
+    "x-mailjet", "x-sendgrid", "x-ses-outgoing", "x-ses-", "x-amz-ses-", "x-pm-message-id", "x-postmark",
+    "x-mandrill", "x-mktmail", "x-marketo", "x-hubspot", "x-hs-", "x-klaviyo", "x-ems", "x-emarsys", "x-brevo",
+    "x-sib-id", "x-sendinblue", "x-csa-complaints", "x-rpcampaign", "x-listmonk", "x-mailerlite", "x-cm-",
+    "x-constant-contact", "x-roving", "x-ac-", "x-convertkit", "x-substack", "x-beehiiv", "x-ymlp", "x-sparkpost",
+    "x-msys-api", "x-mailin-campaign", "x-msfbl", "x-iterable", "x-braze", "x-customerio", "x-cio", "x-job",
+    "x-resend", "resend-id", "x-ghost", "x-medium", "x-newsletter", "x-bulk", "x-salesforce", "x-sailthru",
+    "x-autopilot", "x-drip", "x-omnisend", "x-activecampaign", "x-intercom", "x-zendesk", "x-freshdesk",
 ];
 const TRANSACTIONAL_HEADERS: &[&str] = &[
     "x-github-reason", "x-github-sender", "x-gitlab-project", "x-gitlab-notificationreason", "x-jira-fingerprint",
-    "x-atlassian-token", "x-bitbucket-", "x-linear-", "x-asana-", "x-trello-", "x-notion-",
+    "x-atlassian-token", "x-bitbucket-", "x-linear-", "x-asana-", "x-trello-", "x-notion-", "x-figma-",
     "x-slack-", "x-launchpad-", "x-phabricator-", "x-redmine-", "x-bugzilla-", "x-circleci-", "x-sentry-",
+    "x-stripe-", "x-vercel-", "x-shopify-", "x-twilio-", "x-pagerduty-", "x-datadog-", "x-cloudflare-",
+    "x-auto-response-suppress", "x-autoreply", "x-autorespond", "x-notifications-", "x-linkedin-",
+    "x-facebook-", "x-twitter-", "x-google-calendar",
 ];
 const ESP_MAILERS: &[&str] = &[
     "mailchimp", "sendgrid", "mailgun", "mailjet", "constant contact", "campaign monitor", "hubspot", "marketo",
     "klaviyo", "sendinblue", "brevo", "mailerlite", "convertkit", "substack", "beehiiv", "salesforce marketing",
     "exacttarget", "acoustic", "emarsys", "phplist", "listmonk", "mautic", "sparkpost", "customer.io", "iterable",
+    "amazon ses", "postmark", "resend", "braze", "sailthru", "activecampaign", "omnisend", "ghost", "klaviyo",
+];
+
+const NOTIFY_SUBJECT_PHRASES: &[&str] = &[
+    "verification code", "security code", "one-time password", "one-time code", "passcode", "login code",
+    "sign-in code", "2fa code", "two-factor", "confirm your email", "verify your email", "verify your account",
+    "reset your password", "password reset", "security alert", "new sign-in", "new login", "unusual sign-in",
+    "suspicious login", "your receipt", "receipt from", "receipt for", "invoice #", "your invoice",
+    "payment received", "payment confirmation", "payment failed", "order confirmation", "order confirmed",
+    "order #", "has shipped", "out for delivery", "your package", "tracking number", "delivery update",
+    "flight confirmation", "booking confirmation", "reservation confirmed", "statement is ready",
+    "monthly statement", "billing statement", "automatic reply", "out of office", "delivery status notification",
+];
+const NEWSLETTER_SUBJECT_PHRASES: &[&str] = &[
+    "weekly digest", "daily digest", "monthly digest", "newsletter", "weekly roundup", "monthly roundup",
+    "daily briefing", "weekly briefing", "issue #", "edition #",
 ];
 
 fn localpart(addr: &Address) -> String {
@@ -1068,11 +1116,33 @@ fn localpart_matches(lp: &str, list: &[&str]) -> bool {
     if list.contains(&lp) {
         return true;
     }
-    // "noreply-12345", "noreply+abc", "account-noreply", "jira.noreply"
+    // "noreply-12345", "noreply+abc", "account-noreply", "jira.noreply", "order-update"
     lp.split(['+', '-', '.', '_'])
         .filter(|seg| !seg.is_empty())
         .any(|seg| list.contains(&seg) && seg.len() >= 5)
-        || list.iter().any(|w| w.len() >= 7 && lp.contains(w))
+}
+
+fn localpart_contains_noreply(lp: &str) -> bool {
+    lp.contains("noreply")
+        || lp.contains("no-reply")
+        || lp.contains("no_reply")
+        || lp.contains("donotreply")
+        || lp.contains("do-not-reply")
+        || lp.contains("do_not_reply")
+        || lp.contains("dontreply")
+        || lp.contains("notifications")
+        || lp.contains("autoreply")
+        || lp.contains("auto-reply")
+        || lp.contains("mailer-daemon")
+}
+
+fn domain_is_or_sub(domain: &str, list: &[&str]) -> bool {
+    list.iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+}
+
+fn domain_has_sub_prefix(domain: &str, prefixes: &[&str]) -> bool {
+    // Only match subdomains (require at least 2 dots, e.g. mail.example.com).
+    domain.matches('.').count() >= 2 && prefixes.iter().any(|p| domain.starts_with(p))
 }
 
 fn has_header(h: &ParsedHeaders, name: &str) -> bool {
@@ -1083,13 +1153,19 @@ fn has_header_prefix(h: &ParsedHeaders, prefixes: &[&str]) -> bool {
     h.header_names.iter().any(|n| prefixes.iter().any(|p| n.starts_with(p)))
 }
 
+fn has_http_unsubscribe(unsub: Option<&str>) -> bool {
+    unsub.is_some_and(|u| {
+        let l = u.to_ascii_lowercase();
+        l.contains("http://") || l.contains("https://")
+    })
+}
+
 /// Spark-style smart inbox classification.
-/// * Newsletter: List-Unsubscribe / List-Id / Precedence bulk|list / ESP headers.
-/// * Notification: Auto-Submitted != no, no-reply / notifications@ / alerts@
-///   style senders, transactional ESP markers.
-/// * People: everything else.
-///
-/// Deliberately conservative: when in doubt, People.
+/// * Newsletter: List-Unsubscribe (HTTP/one-click) / List-Id / Precedence bulk|list /
+///   ESP headers / newsletter platforms & subdomains.
+/// * Notification: Auto-Submitted != no, no-reply / notifications@ / billing@ /
+///   receipts@ / security@ style senders, transactional headers & subjects.
+/// * People: everything else (especially human replies and discussion lists).
 pub fn categorize(headers: &ParsedHeaders) -> Category {
     let from = headers.from.as_ref().or(headers.sender.as_ref());
     let lp = from.map(localpart).unwrap_or_default();
@@ -1097,6 +1173,7 @@ pub fn categorize(headers: &ParsedHeaders) -> Category {
         .and_then(|a| a.email.rsplit('@').next())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let subj = headers.subject.to_ascii_lowercase();
 
     let auto_submitted = headers
         .auto_submitted
@@ -1104,9 +1181,10 @@ pub fn categorize(headers: &ParsedHeaders) -> Category {
         .map(|v| v.trim().to_ascii_lowercase())
         .is_some_and(|v| !v.is_empty() && !v.starts_with("no"));
     let precedence = headers.precedence.as_deref().map(|p| p.trim().to_ascii_lowercase()).unwrap_or_default();
-    let bulk_prec = precedence == "bulk" || precedence == "junk";
+    let bulk_prec = precedence == "bulk" || precedence == "junk" || precedence == "auto_reply";
     let list_prec = precedence == "list";
     let has_unsub = headers.list_unsubscribe.is_some();
+    let http_unsub = has_http_unsubscribe(headers.list_unsubscribe.as_deref());
     let has_list_id = headers.list_id.is_some();
     let one_click = has_header(headers, "list-unsubscribe-post");
     let esp = has_header_prefix(headers, ESP_HEADER_PREFIXES)
@@ -1116,16 +1194,24 @@ pub fn categorize(headers: &ParsedHeaders) -> Category {
     let is_reply = headers.in_reply_to.is_some() || !headers.references.is_empty();
 
     let notify_lp = localpart_matches(&lp, NOTIFY_LOCALPARTS);
-    let noreply_lp = localpart_matches(&lp, NOREPLY_LOCALPARTS);
+    let noreply_lp = localpart_matches(&lp, NOREPLY_LOCALPARTS) || localpart_contains_noreply(&lp);
     let role_lp = ROLE_LOCALPARTS.contains(&lp.as_str());
-    let newsletter_lp = NEWSLETTER_LOCALPARTS.contains(&lp.as_str());
-    let person_like = !notify_lp && !noreply_lp && !role_lp && !lp.is_empty();
+    let newsletter_lp = localpart_matches(&lp, NEWSLETTER_LOCALPARTS);
+    let bulk_sub = domain_has_sub_prefix(&domain, BULK_SUBDOMAINS);
+    let notify_sub = domain_has_sub_prefix(&domain, NOTIFY_SUBDOMAINS);
+    let newsletter_dom = domain_is_or_sub(&domain, NEWSLETTER_DOMAINS);
+    let notify_subj = NOTIFY_SUBJECT_PHRASES.iter().any(|p| subj.contains(p));
+    let newsletter_subj = NEWSLETTER_SUBJECT_PHRASES.iter().any(|p| subj.contains(p));
+    let person_like = !notify_lp && !noreply_lp && !role_lp && !newsletter_lp && !lp.is_empty();
 
-    // 1. Strong automation markers.
-    if auto_submitted || notify_lp || transactional {
+    // 1. Strong automation / transactional markers.
+    if auto_submitted || transactional {
         return Category::Notification;
     }
     if lp == "mailer-daemon" || lp == "postmaster" || domain.starts_with("bounce") {
+        return Category::Notification;
+    }
+    if notify_lp && !is_reply {
         return Category::Notification;
     }
 
@@ -1144,30 +1230,54 @@ pub fn categorize(headers: &ParsedHeaders) -> Category {
     if discussion_list && person_like && !esp && !one_click && !bulk_prec {
         return Category::People;
     }
-    if is_reply && person_like && !esp && !bulk_prec {
+    if is_reply && person_like && !esp && !bulk_prec && !newsletter_dom {
         return Category::People;
     }
 
-    // 3. Bulk / newsletter.
-    let bulk_signals = [has_list_id, bulk_prec || list_prec, esp, one_click, newsletter_lp]
-        .iter()
-        .filter(|b| **b)
-        .count();
-    if (has_unsub && bulk_signals >= 1) || bulk_signals >= 2 {
-        if noreply_lp && !has_unsub && !esp {
+    // 3. Newsletter / marketing / bulk mail.
+    if newsletter_dom && !is_reply {
+        return Category::Newsletter;
+    }
+    let bulk_signals = [
+        has_list_id,
+        bulk_prec || list_prec,
+        esp,
+        one_click,
+        newsletter_lp,
+        bulk_sub,
+        newsletter_subj,
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if (has_unsub && (http_unsub || bulk_signals >= 1 || role_lp || noreply_lp)) || bulk_signals >= 2 {
+        // Transactional notifications that happen to include List-Unsubscribe
+        // (e.g. bank/order alerts or noreply security mails) stay Notification.
+        if notify_subj || (notify_sub && (noreply_lp || notify_lp)) {
+            return Category::Notification;
+        }
+        if noreply_lp && !has_unsub && !esp && !newsletter_lp && !bulk_sub {
             return Category::Notification;
         }
         return Category::Newsletter;
     }
 
-    // 4. Weaker notification markers.
-    if noreply_lp {
+    // 4. Transactional / notification markers.
+    if noreply_lp || notify_sub {
         return Category::Notification;
     }
-    if esp && role_lp {
-        // Transactional mail via an ESP (receipts, account mail) without
-        // list headers.
+    if !is_reply && notify_subj {
         return Category::Notification;
+    }
+    if esp && (role_lp || !person_like) {
+        return Category::Notification;
+    }
+    if bulk_sub && (role_lp || newsletter_lp) {
+        return if newsletter_lp || newsletter_subj {
+            Category::Newsletter
+        } else {
+            Category::Notification
+        };
     }
 
     Category::People
@@ -1180,19 +1290,128 @@ pub fn categorize_raw(raw_headers: &[u8]) -> Category {
     if cat != Category::People {
         return cat;
     }
-    // X-Mailer of a known ESP + List-Unsubscribe => newsletter.
-    if h.list_unsubscribe.is_some() {
-        if let Some(m) = MessageParser::new()
-            .parse_headers(raw_headers)
-            .and_then(|m| m.root().headers().get("x-mailer").and_then(|x| unfold_raw(x.raw_value())))
-        {
+    if let Some(msg) = MessageParser::new().parse_headers(raw_headers) {
+        let hdrs = msg.root().headers();
+        if let Some(m) = hdrs.get("x-mailer").and_then(|x| unfold_raw(x.raw_value())) {
             let m = m.to_ascii_lowercase();
             if ESP_MAILERS.iter().any(|e| m.contains(e)) {
+                return if h.list_unsubscribe.is_some() { Category::Newsletter } else { Category::Notification };
+            }
+        }
+        if let Some(p) = hdrs.get("x-precedence").and_then(|x| unfold_raw(x.raw_value())) {
+            let p = p.trim().to_ascii_lowercase();
+            if p == "bulk" || p == "junk" || p == "list" {
                 return Category::Newsletter;
             }
         }
     }
     cat
+}
+
+/// Re-classify an already-cached message summary when full raw headers are no
+/// longer stored (uses sender address, subject and optional cached List-Unsubscribe).
+pub fn categorize_summary(from: &Address, subject: &str, list_unsubscribe: Option<&str>) -> Category {
+    let h = ParsedHeaders {
+        from: Some(from.clone()),
+        subject: subject.to_string(),
+        list_unsubscribe: list_unsubscribe.map(str::to_string),
+        ..Default::default()
+    };
+    categorize(&h)
+}
+
+/// Best-effort signature extraction from a user's sent message (HTML or plain text).
+/// Recognizes Gmail (`.gmail_signature`), Outlook (`#Signature`), WireShock (`.ws-sig`),
+/// Apple Mail, and RFC 3676 `-- \n` signature delimiters.
+pub fn extract_signature(html: Option<&str>, text: Option<&str>) -> Option<String> {
+    if let Some(h) = html {
+        for marker in [
+            "class=\"gmail_signature\"",
+            "class='gmail_signature'",
+            "data-smartmail=\"gmail_signature\"",
+            "class=\"ws-sig\"",
+            "class='ws-sig'",
+            "id=\"Signature\"",
+            "id=\"signature\"",
+            "class=\"AppleMailSignature\"",
+        ] {
+            if let Some(pos) = h.find(marker) {
+                // Walk back to the opening `<` of that element.
+                if let Some(open) = h[..pos].rfind('<') {
+                    let b = h.as_bytes();
+                    let (tag, _, content_start) = parse_tag(b, open);
+                    if !tag.is_empty() && content_start <= b.len() {
+                        let open_pat = format!("<{tag}");
+                        let close_pat = format!("</{tag}");
+                        let mut depth = 1usize;
+                        let mut k = content_start;
+                        let mut end = None;
+                        while k < b.len() {
+                            let next_close = find_ci(b, k, close_pat.as_bytes());
+                            let next_open = find_ci(b, k, open_pat.as_bytes()).filter(|&o| {
+                                b.get(o + open_pat.len()).is_some_and(|ch| !ch.is_ascii_alphanumeric())
+                            });
+                            match (next_open, next_close) {
+                                (Some(o), Some(cl)) if o < cl => {
+                                    depth += 1;
+                                    k = o + open_pat.len();
+                                }
+                                (_, Some(cl)) => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        end = Some(cl);
+                                        break;
+                                    }
+                                    let (_, _, after) = parse_tag(b, cl);
+                                    k = after;
+                                }
+                                (_, None) => break,
+                            }
+                        }
+                        if let Some(cl) = end {
+                            let inner = h[content_start..cl].trim();
+                            let plain = html_to_plain(inner).trim().to_string();
+                            if !plain.is_empty() && plain.len() <= 1000 && inner.len() <= 8000 {
+                                // Strip leading "-- <br>" if WireShock's own wrapper was matched.
+                                let cleaned = inner
+                                    .strip_prefix("-- <br>")
+                                    .or_else(|| inner.strip_prefix("--<br>"))
+                                    .unwrap_or(inner)
+                                    .trim();
+                                if !cleaned.is_empty() {
+                                    return Some(cleaned.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(t) = text {
+        let normalized = t.replace("\r\n", "\n").replace('\r', "\n");
+        let lines: Vec<&str> = normalized.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            if *line == "-- " || *line == "--" {
+                let mut sig_lines = Vec::new();
+                for (j, next) in lines.iter().enumerate().skip(i + 1) {
+                    let tt = next.trim();
+                    if tt.starts_with('>')
+                        || SEPARATOR_LINES.iter().any(|s| tt.to_lowercase().starts_with(s))
+                        || is_reply_header_line(tt, lines.get(j + 1).copied())
+                    {
+                        break;
+                    }
+                    sig_lines.push(*next);
+                }
+                let sig = sig_lines.join("\n").trim().to_string();
+                if !sig.is_empty() && sig.len() <= 1000 {
+                    return Some(sig);
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1260,6 +1479,16 @@ fn mime_type_or_default(m: &str) -> String {
 /// Build an RFC 5322 message. Returns (raw bytes, Message-ID header value
 /// without angle brackets). Bcc is NOT written into the headers.
 pub fn build_message(msg: &OutgoingMessage<'_>) -> (Vec<u8>, String) {
+    build_message_inner(msg, false)
+}
+
+/// Build an RFC 5322 draft message for IMAP APPEND to Drafts (preserves Bcc
+/// and allows empty recipients).
+pub fn build_draft_message(msg: &OutgoingMessage<'_>) -> (Vec<u8>, String) {
+    build_message_inner(msg, true)
+}
+
+fn build_message_inner(msg: &OutgoingMessage<'_>, include_bcc: bool) -> (Vec<u8>, String) {
     let counter = MESSAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut h = Fnv64::new();
     h.field(&msg.date.to_le_bytes())
@@ -1291,11 +1520,14 @@ pub fn build_message(msg: &OutgoingMessage<'_>) -> (Vec<u8>, String) {
         .message_id(message_id.clone());
     if !msg.to.is_empty() {
         b = b.to(baddr_list(msg.to));
-    } else if msg.cc.is_empty() {
+    } else if msg.cc.is_empty() && !include_bcc {
         b = b.to(BAddress::new_group(Some("undisclosed-recipients"), Vec::new()));
     }
     if !msg.cc.is_empty() {
         b = b.cc(baddr_list(msg.cc));
+    }
+    if include_bcc && !msg.bcc.is_empty() {
+        b = b.bcc(baddr_list(msg.bcc));
     }
     b = b.subject(msg.subject.to_string());
 
@@ -1806,6 +2038,56 @@ List-Unsubscribe: <https://lists.example.org/unsub>\r\nX-Mailman-Version: 2.1.29
     fn categorize_raw_xmailer() {
         let raw = b"From: Bob <bob@shop.com>\r\nList-Unsubscribe: <https://x/u>\r\nX-Mailer: MailChimp Mailer - **CID123**\r\n\r\n";
         assert_eq!(categorize_raw(raw), Category::Newsletter);
+    }
+
+    #[test]
+    fn categorize_modern_real_world_mail() {
+        // Newsletter with only HTTP List-Unsubscribe (no X-ESP headers)
+        assert_eq!(
+            cat("From: Founder <hello@example.com>\r\nSubject: March product update\r\nList-Unsubscribe: <https://example.com/unsub/123>\r\n\r\n"),
+            Category::Newsletter
+        );
+        // Substack / Beehiiv newsletter even without List-Id
+        assert_eq!(
+            cat("From: Stratechery <author@stratechery.substack.com>\r\nSubject: The state of chips\r\n\r\n"),
+            Category::Newsletter
+        );
+        // Marketing subdomain + role address
+        assert_eq!(
+            cat("From: Acme <hello@mail.acme.com>\r\nSubject: Weekly digest: top stories\r\n\r\n"),
+            Category::Newsletter
+        );
+        // Transactional billing/security without ESP headers
+        assert_eq!(
+            cat("From: Stripe <billing@stripe.com>\r\nSubject: Invoice #1042\r\n\r\n"),
+            Category::Notification
+        );
+        assert_eq!(
+            cat("From: Acme <team@acme.com>\r\nSubject: Your verification code is 482910\r\n\r\n"),
+            Category::Notification
+        );
+        // Transactional receipt with List-Unsubscribe stays Notification
+        assert_eq!(
+            cat("From: Uber <noreply@uber.com>\r\nSubject: Your receipt from Uber\r\nList-Unsubscribe: <https://uber.com/u>\r\n\r\n"),
+            Category::Notification
+        );
+        // Real human reply stays People even from a company domain
+        assert_eq!(
+            cat("From: Alice <alice@stripe.com>\r\nSubject: Re: Invoice question\r\nIn-Reply-To: <abc@x.com>\r\n\r\n"),
+            Category::People
+        );
+    }
+
+    #[test]
+    fn extract_signature_html_and_plain() {
+        let gmail = r#"<div>Hi there</div><div class="gmail_signature"><b>Alex Rivera</b><br>Design Lead</div>"#;
+        assert_eq!(extract_signature(Some(gmail), None).as_deref(), Some("<b>Alex Rivera</b><br>Design Lead"));
+
+        let plain = "Sounds good!\n\n-- \nAlex Rivera\nKestrel Works\n\nOn Mon, Jan 5, Maya wrote:\n> Hi";
+        assert_eq!(extract_signature(None, Some(plain)).as_deref(), Some("Alex Rivera\nKestrel Works"));
+
+        let ws = r#"<p>Hello</p><div class="ws-sig">-- <br>Best,<br>Alex</div>"#;
+        assert_eq!(extract_signature(Some(ws), None).as_deref(), Some("Best,<br>Alex"));
     }
 
     // ---- building ----

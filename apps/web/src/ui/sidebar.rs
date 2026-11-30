@@ -30,10 +30,27 @@ pub fn Sidebar() -> impl IntoView {
 
     let item = move |mb: Mailbox, label: &'static str, ic: &'static str, count: Signal<u32>, muted_count: bool| {
         let mb2 = mb.clone();
+        let mb_ctx = mb.clone();
         let active = Memo::new(move |_| current.get().as_ref() == Some(&mb2));
         let href = router::to_hash(&Route::Mail { mailbox: mb, open: None });
+        let on_ctx = move |ev: leptos::ev::MouseEvent| {
+            ev.prevent_default();
+            app.context_menu.set(Some(ContextMenu::Sidebar {
+                x: ev.client_x() as f64,
+                y: ev.client_y() as f64,
+                mailbox: mb_ctx.clone(),
+                account_id: None,
+                label: label.to_string(),
+                unread: if muted_count { 0 } else { count.get_untracked() },
+            }));
+        };
         view! {
-            <a class="nav-item" href=href class:active=active aria-current=move || active.get().then_some("page") on:click=move |_| app.drawer.set(false)>
+            <a class="nav-item" href=href class:active=active aria-current=move || active.get().then_some("page")
+               title=move || {
+                   let c = count.get();
+                   if c == 0 { label.to_string() } else { format!("{label} ({c})") }
+               }
+               on:click=move |_| app.drawer.set(false) on:contextmenu=on_ctx>
                 {icon(ic)}<span class="nav-label">{label}</span>
                 <span class="nav-count" class:muted=muted_count>{move || { let c = count.get(); if c == 0 { String::new() } else { c.to_string() } }}</span>
             </a>
@@ -43,10 +60,17 @@ pub fn Sidebar() -> impl IntoView {
     view! {
         <nav class="sidebar" aria-label="Mailboxes">
             <div class="side-top">
-                <a class="brand" href="#/all" aria-label="WireShock — All inboxes">{logo("brand-logo")}<span>"WireShock"</span></a>
+                <a class="brand" href="#/all" aria-label="WireShock — All inboxes" title="WireShock — All inboxes">{logo("brand-logo")}<span>"WireShock"</span></a>
+                <button type="button" class="icon-btn sm side-toggle only-desktop"
+                    aria-label=move || if app.sidebar_collapsed.get() { "Expand sidebar" } else { "Collapse sidebar" }
+                    aria-expanded=move || (!app.sidebar_collapsed.get()).to_string()
+                    title=move || if app.sidebar_collapsed.get() { "Expand sidebar ([)" } else { "Collapse sidebar ([)" }
+                    on:click=move |_| app.toggle_sidebar()>
+                    {move || icon(if app.sidebar_collapsed.get() { "panel-left-open" } else { "panel-left-close" })}
+                </button>
                 <button class="icon-btn only-mobile-tablet" aria-label="Close navigation" on:click=move |_| app.drawer.set(false)>{icon("x")}</button>
             </div>
-            <button class="btn primary compose-btn hide-mobile" on:click=move |_| { app.compose.set(Some(ComposeInit::blank())); app.drawer.set(false); }>
+            <button class="btn primary compose-btn hide-mobile" title="Compose (C)" aria-label="Compose" on:click=move |_| { app.open_compose(ComposeInit::blank()); app.drawer.set(false); }>
                 {icon("pencil")}<span>"Compose"</span><kbd>"C"</kbd>
             </button>
             <div class="side-scroll">
@@ -66,25 +90,28 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="nav-group">
                     <div class="nav-heading"><span>"Everywhere"</span></div>
                     {item(Mailbox::Role(FolderRole::Sent), "Sent", "send", Signal::derive(|| 0), true)}
-                    {item(Mailbox::Role(FolderRole::Drafts), "Drafts", "pencil", Signal::derive(move || app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Drafts).map(|x| x.total).sum::<u32>())), true)}
+                    {item(Mailbox::Role(FolderRole::Drafts), "Drafts", "pencil", Signal::derive(move || {
+                        let srv: u32 = app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Drafts).map(|x| x.total).sum());
+                        srv.saturating_add(app.local_drafts_count.get() as u32)
+                    }), true)}
                     {item(Mailbox::Role(FolderRole::Archive), "Archive", "archive", Signal::derive(|| 0), true)}
                     {item(Mailbox::Role(FolderRole::Spam), "Spam", "shield", Signal::derive(move || role_unread(FolderRole::Spam)), true)}
                     {item(Mailbox::Role(FolderRole::Trash), "Trash", "trash", Signal::derive(|| 0), true)}
                 </div>
             </div>
             <div class="side-foot">
-                <a class="nav-item" href="#/settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>
+                <a class="nav-item" href="#/settings" title="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>
                     {icon("settings")}<span class="nav-label">"Settings"</span>
                 </a>
                 <div class="sync-state" role="status">
                     {move || if !app.online.get() {
-                        view! { <span class="state off">{icon("cloud-off")}"Offline"</span> }.into_any()
+                        view! { <span class="state off" title="Offline">{icon("cloud-off")}<span class="state-txt">"Offline"</span></span> }.into_any()
                     } else if app.syncing.get() {
-                        view! { <span class="state">{icon("refresh")}"Syncing…"</span> }.into_any()
+                        view! { <span class="state" title="Syncing…">{icon("refresh")}<span class="state-txt">"Syncing…"</span></span> }.into_any()
                     } else if app.demo.get() {
-                        view! { <span class="state demo">{icon("sparkles")}"Demo mode"</span> }.into_any()
+                        view! { <span class="state demo" title="Demo mode">{icon("sparkles")}<span class="state-txt">"Demo mode"</span></span> }.into_any()
                     } else {
-                        view! { <span class="state ok">{icon("check")}"Up to date"</span> }.into_any()
+                        view! { <span class="state ok" title="Up to date">{icon("check")}<span class="state-txt">"Up to date"</span></span> }.into_any()
                     }}
                 </div>
             </div>
@@ -132,10 +159,25 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
             }
         });
     };
+    let mb_ctx = mb.clone();
+    let id_ctx = id.clone();
+    let label_ctx = label.clone();
     view! {
         <div class="acc-nav">
             <a class="nav-item acc" href=router::to_hash(&Route::Mail { mailbox: mb, open: None }) class:active=active
-               aria-current=move || active.get().then_some("page") title=format!("{} <{}>", acc.display_name, acc.email) on:click=move |_| app.drawer.set(false)>
+               aria-current=move || active.get().then_some("page") title=format!("{} <{}>", acc.display_name, acc.email)
+               on:click=move |_| app.drawer.set(false)
+               on:contextmenu=move |ev| {
+                   ev.prevent_default();
+                   app.context_menu.set(Some(ContextMenu::Sidebar {
+                       x: ev.client_x() as f64,
+                       y: ev.client_y() as f64,
+                       mailbox: mb_ctx.clone(),
+                       account_id: Some(id_ctx.clone()),
+                       label: label_ctx.clone(),
+                       unread: unread.get_untracked(),
+                   }));
+               }>
                 {dot(acc.color.clone())}
                 <span class="nav-label">{label}</span>
                 {auth_err.then(|| view! { <span class="warn-ic" title="Needs reconnecting">{icon("alert")}</span> })}

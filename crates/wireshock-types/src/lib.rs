@@ -276,6 +276,8 @@ pub struct NewAccount {
     pub username: String,
     pub credentials: AccountCredentials,
     pub notify: Option<NotifyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -313,17 +315,37 @@ pub struct SavedOauthClients {
     pub microsoft: Option<SavedOauthClient>,
 }
 
+mod double_option {
+    use serde::{Deserialize, Deserializer};
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Deserialize::deserialize(deserializer).map(Some)
+    }
+}
+
 /// `PATCH /api/accounts/:id` — all fields optional.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdateAccount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<NotifyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option::deserialize")]
     pub signature: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_order: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incoming: Option<ServerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outgoing: Option<ServerConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<AccountCredentials>,
 }
 
@@ -587,6 +609,9 @@ pub struct Changes {
     pub deleted_accounts: Vec<AccountId>,
     pub deleted_folders: Vec<FolderId>,
     pub deleted_messages: Vec<MessageId>,
+    /// Present when user settings changed since `since`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
 }
 
 // ---------------------------------------------------------------------------
@@ -603,11 +628,17 @@ pub enum MessageAction {
     Unpin,
     Archive,
     Trash,
-    /// Permanent delete (only from Trash/Spam).
+    /// Permanent delete (only from Trash, Spam or Drafts).
     Delete,
     Spam,
     NotSpam,
     Move { folder_id: FolderId },
+    /// Reclassify messages into a Smart Inbox category (and optionally remember for the sender).
+    SetCategory {
+        category: Category,
+        #[serde(default)]
+        remember_sender: bool,
+    },
 }
 
 /// `POST /api/messages/actions`
@@ -643,12 +674,53 @@ pub struct SendRequest {
     pub attachments: Vec<OutgoingAttachment>,
     /// Schedule for later (stored server side, sent by the tenant alarm).
     pub send_at: Option<UnixMs>,
+    /// Synced server draft message to delete after sending succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_message_id: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SendResponse {
     pub queued: bool,
     pub message_id_header: String,
+}
+
+/// `POST /api/drafts` — save or update a draft in the account's Drafts folder.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SaveDraftRequest {
+    pub client_op_id: String,
+    pub account_id: AccountId,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub text: String,
+    pub html: Option<String>,
+    pub reply_to_id: Option<MessageId>,
+    pub forward_of_id: Option<MessageId>,
+    #[serde(default)]
+    pub attachments: Vec<OutgoingAttachment>,
+    /// Existing server draft to replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_message_id: Option<MessageId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SaveDraftResponse {
+    pub message: MessageSummary,
+}
+
+/// `POST /api/accounts/:id/detect-signature`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DetectedSignature {
+    pub signature: Option<String>,
+    pub source: Option<String>,
+}
+
+/// `POST /api/messages/recategorize`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecategorizeResponse {
+    pub updated: u32,
 }
 
 /// Generic `{ "ok": true }` / error body.
@@ -829,5 +901,25 @@ mod tests {
             serde_json::to_string(&st).unwrap(),
             r#"{"type":"auth_error","message":"x"}"#
         );
+    }
+
+    #[test]
+    fn update_account_signature_double_option() {
+        let color_only = UpdateAccount { color: Some("#10B981".into()), ..Default::default() };
+        let j = serde_json::to_string(&color_only).unwrap();
+        assert_eq!(j, r##"{"color":"#10B981"}"##);
+        let back: UpdateAccount = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.signature, None);
+
+        let clear = UpdateAccount { signature: Some(None), ..Default::default() };
+        let j = serde_json::to_string(&clear).unwrap();
+        assert_eq!(j, r#"{"signature":null}"#);
+        let back: UpdateAccount = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.signature, Some(None));
+
+        let set = UpdateAccount { signature: Some(Some("Best,\nAlex".into())), ..Default::default() };
+        let j = serde_json::to_string(&set).unwrap();
+        let back: UpdateAccount = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.signature, Some(Some("Best,\nAlex".into())));
     }
 }

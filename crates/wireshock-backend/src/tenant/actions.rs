@@ -21,6 +21,7 @@ enum Local {
     Flags { id: i64, flags: Flags },
     Move { id: i64, dest: i64 },
     Delete { id: i64 },
+    Category { id: i64, category: Category, remember_sender: Option<String> },
 }
 
 // Built once per action and consumed immediately; boxing buys nothing here.
@@ -108,9 +109,22 @@ fn plan_account(ctx: &TenantCtx, account: Account, rows: Vec<MsgRow>, action: &M
                     stores.entry(src.id).or_default().push(row.uid as u32);
                 }
             }
+            MessageAction::SetCategory { category, remember_sender } => {
+                let sender = if *remember_sender {
+                    let e = row.from_addr().email.trim().to_ascii_lowercase();
+                    (!e.is_empty()).then_some(e)
+                } else {
+                    None
+                };
+                plan.local.push(Local::Category {
+                    id: row.id,
+                    category: *category,
+                    remember_sender: sender,
+                });
+            }
             MessageAction::Delete => {
-                if !pop && !matches!(src_role, FolderRole::Trash | FolderRole::Spam) {
-                    return Err(ApiErr::bad_request("Permanent delete is only allowed in Trash or Spam"));
+                if !pop && !matches!(src_role, FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts) {
+                    return Err(ApiErr::bad_request("Permanent delete is only allowed in Trash, Spam or Drafts"));
                 }
                 plan.local.push(Local::Delete { id: row.id });
                 if unseen {
@@ -219,6 +233,13 @@ fn apply_local(ctx: &TenantCtx, plan: &Plan) -> super::store::SqlResult<()> {
             Local::Flags { id, flags } => ctx.store.set_flags(*id, *flags, pending)?,
             Local::Move { id, dest } => ctx.store.move_local(*id, *dest, pending)?,
             Local::Delete { id } => deletes.push(*id),
+            Local::Category { id, category, remember_sender } => {
+                ctx.store.set_category(*id, *category)?;
+                if let Some(email) = remember_sender {
+                    ctx.store.set_sender_category(email, *category)?;
+                    ctx.store.set_sender_messages_category(email, *category)?;
+                }
+            }
         }
     }
     ctx.store.delete_messages(&deletes)?;

@@ -1,7 +1,9 @@
 //! Compose sheet: From picker, recipient chips with suggestions, rich text,
-//! attachments, autosaved drafts, undo send and scheduled send.
+//! attachments (click & drag-and-drop), signature switcher, synced drafts,
+//! minimize bar, undo send and scheduled send.
 use super::{dot, icon};
 use crate::js;
+use crate::router::Route;
 use crate::state::*;
 use crate::sync::{self, LocalDraft};
 use leptos::html;
@@ -28,9 +30,44 @@ pub fn parse_addr(s: &str) -> Option<Address> {
         let mut parts = email.split('@');
         let local = parts.next().unwrap_or("");
         let domain = parts.next().unwrap_or("");
-        parts.next().is_none() && !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !email.contains(' ')
+        parts.next().is_none()
+            && !local.is_empty()
+            && domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && !email.contains(' ')
     };
     valid.then_some(Address { name, email })
+}
+
+/// Open an existing server/IMAP draft directly in the Compose editor.
+pub fn open_compose_draft(app: App, id: MessageId) {
+    spawn_local(async move {
+        let detail = sync::load_body(app, id).await.ok();
+        let Some(m) = app
+            .messages
+            .with_untracked(|map| map.get(&id).cloned())
+            .or_else(|| detail.as_ref().map(|d| d.summary.clone()))
+        else {
+            app.toast_err("Couldn't open that draft.");
+            return;
+        };
+        let mut c = ComposeInit::blank();
+        c.account_id = Some(m.account_id.clone());
+        c.to = m.to.clone();
+        c.cc = m.cc.clone();
+        c.bcc = detail.as_ref().map(|d| d.bcc.clone()).unwrap_or_default();
+        c.subject = m.subject.clone();
+        c.draft_message_id = Some(id);
+        c.html = match &detail {
+            Some(d) => match &d.html {
+                Some(h) if !h.trim().is_empty() => sanitize_rich_html(h),
+                _ => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
+            },
+            None => sync::html_escape(&m.snippet),
+        };
+        app.open_compose(c);
+    });
 }
 
 fn contacts(app: App) -> Vec<Address> {
@@ -64,15 +101,39 @@ fn contacts(app: App) -> Vec<Address> {
     v.into_iter().map(|x| x.0).take(500).collect()
 }
 
+fn commit_addr_text(text: RwSignal<String>, list: RwSignal<Vec<Address>>) -> Option<String> {
+    let t = text.get_untracked();
+    if t.trim().is_empty() {
+        return None;
+    }
+    let mut bad: Option<String> = None;
+    for part in t.split([',', ';']) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        match parse_addr(p) {
+            Some(a) => list.update(|l| {
+                if !l.iter().any(|x| x.email.eq_ignore_ascii_case(&a.email)) {
+                    l.push(a);
+                }
+            }),
+            None => bad = Some(p.to_string()),
+        }
+    }
+    text.set(bad.clone().unwrap_or_default());
+    bad
+}
+
 #[component]
 fn AddrField(
     label: &'static str,
     list: RwSignal<Vec<Address>>,
+    text: RwSignal<String>,
     book: StoredValue<Vec<Address>>,
     #[prop(optional)] autofocus: bool,
     #[prop(optional)] trailing: Option<AnyView>,
 ) -> impl IntoView {
-    let text = RwSignal::new(String::new());
     let sel = RwSignal::new(0usize);
     let focused = RwSignal::new(false);
     let input = NodeRef::<html::Input>::new();
@@ -92,25 +153,14 @@ fn AddrField(
         })
     });
     let commit = move || {
-        let t = text.get_untracked();
-        let mut rest = String::new();
-        for part in t.split([',', ';']) {
-            if part.trim().is_empty() {
-                continue;
-            }
-            match parse_addr(part) {
-                Some(a) => list.update(|l| {
-                    if !l.iter().any(|x| x.email.eq_ignore_ascii_case(&a.email)) {
-                        l.push(a)
-                    }
-                }),
-                None => rest = part.trim().to_string(),
-            }
-        }
-        text.set(rest);
+        let _ = commit_addr_text(text, list);
     };
     let pick = move |a: Address| {
-        list.update(|l| l.push(a));
+        list.update(|l| {
+            if !l.iter().any(|x| x.email.eq_ignore_ascii_case(&a.email)) {
+                l.push(a);
+            }
+        });
         text.set(String::new());
         sel.set(0);
         if let Some(i) = input.get_untracked() {
@@ -197,6 +247,50 @@ fn AddrField(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DraftStatus {
+    Idle,
+    Saving,
+    SavedLocal,
+    Synced,
+}
+
+/// Replace, insert, or remove the `.ws-sig` signature element inside `editor`.
+fn apply_signature_to_editor(el: &web_sys::HtmlDivElement, sig_raw: Option<&str>) {
+    let existing = el.query_selector(".ws-sig").ok().flatten();
+    let inner = sig_raw.map(signature_body_html).unwrap_or_default();
+    if inner.is_empty() {
+        if let Some(node) = existing {
+            node.remove();
+        }
+        return;
+    }
+    let content = format!("-- <br>{inner}");
+    if let Some(node) = existing {
+        node.set_inner_html(&content);
+        return;
+    }
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(div) = doc.create_element("div") else { return };
+    let _ = div.set_attribute("class", "ws-sig");
+    div.set_inner_html(&content);
+    let spacer = doc.create_element("div").ok();
+    if let Some(sp) = &spacer {
+        sp.set_inner_html("<br>");
+    }
+    if let Ok(Some(quote)) = el.query_selector(".ws-quote") {
+        if let Some(sp) = spacer {
+            let _ = el.insert_before(&sp, Some(&quote));
+        }
+        let _ = el.insert_before(&div, Some(&quote));
+    } else {
+        if let Some(sp) = spacer {
+            let _ = el.append_child(&sp);
+        }
+        let _ = el.append_child(&div);
+    }
+}
+
 #[component]
 pub fn Compose(init: ComposeInit) -> impl IntoView {
     let app = app();
@@ -213,47 +307,62 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let to = RwSignal::new(init.to.clone());
     let cc = RwSignal::new(init.cc.clone());
     let bcc = RwSignal::new(init.bcc.clone());
+    let to_text = RwSignal::new(String::new());
+    let cc_text = RwSignal::new(String::new());
+    let bcc_text = RwSignal::new(String::new());
     let show_cc = RwSignal::new(!init.cc.is_empty() || !init.bcc.is_empty());
     let subject = RwSignal::new(init.subject.clone());
     let attachments = RwSignal::new(init.attachments.clone());
     let attaching = RwSignal::new(0u32);
     let schedule_open = RwSignal::new(false);
+    let sig_menu_open = RwSignal::new(false);
+    let link_open = RwSignal::new(false);
+    let link_url = RwSignal::new(String::new());
+    let dragging = RwSignal::new(false);
     let custom_when = RwSignal::new(String::new());
     let draft_id = init.draft_id.clone().unwrap_or_else(js::random_id);
     let draft_id = StoredValue::new(draft_id);
+    let server_draft_id = RwSignal::new(init.draft_message_id);
+    let syncing_draft = StoredValue::new(false);
     let editor = NodeRef::<html::Div>::new();
     let book = StoredValue::new(contacts(app));
     let dirty = StoredValue::new(false);
     let save_timer = StoredValue::new(None::<TimeoutHandle>);
-    let saved = RwSignal::new(false);
+    let sync_timer = StoredValue::new(None::<TimeoutHandle>);
+    let status = RwSignal::new(if init.draft_message_id.is_some() { DraftStatus::Synced } else { DraftStatus::Idle });
     let reply_to_id = init.reply_to_id;
     let forward_of_id = init.forward_of_id;
     let mode = init.mode.clone();
     let mode_sv = StoredValue::new(mode.clone());
     let title = match mode {
-        ComposeMode::New => "New message",
+        ComposeMode::New => if init.draft_message_id.is_some() || init.draft_id.is_some() { "Draft" } else { "New message" },
         ComposeMode::Reply => "Reply",
         ComposeMode::ReplyAll => "Reply all",
         ComposeMode::Forward => "Forward",
     };
 
-    let signature_html = move |acc_id: &str| -> String {
-        app.account(acc_id)
-            .and_then(|a| a.signature)
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| format!("<div class=\"ws-sig\">-- <br>{}</div>", sync::html_escape(&s).replace('\n', "<br>")))
-            .unwrap_or_default()
+    let account_sig = move |acc_id: &str| -> Option<String> {
+        app.account(acc_id).and_then(|a| a.signature).filter(|s| !s.trim().is_empty())
     };
+    let active_sig_acc = RwSignal::new(
+        if init.draft_id.is_none() && init.draft_message_id.is_none() {
+            account_sig(&from.get_untracked()).map(|_| from.get_untracked())
+        } else {
+            None
+        },
+    );
 
     // Initial editor content.
     let initial_html = {
         let mut h = String::new();
         h.push_str(if init.html.is_empty() { "<div><br></div>" } else { &init.html });
-        if init.draft_id.is_none() {
-            let sig = signature_html(&from.get_untracked());
-            if !sig.is_empty() {
-                h.push_str("<div><br></div>");
-                h.push_str(&sig);
+        if init.draft_id.is_none() && init.draft_message_id.is_none() {
+            if let Some(sig) = account_sig(&from.get_untracked()) {
+                let block = signature_block_html(&sig);
+                if !block.is_empty() {
+                    h.push_str("<div><br></div>");
+                    h.push_str(&block);
+                }
             }
         }
         if !init.quote_html.is_empty() {
@@ -279,8 +388,17 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
 
     let html_now = move || editor.get_untracked().map(|e| e.inner_html()).unwrap_or_default();
     let text_now = move || editor.get_untracked().map(|e| e.inner_text()).unwrap_or_default();
+    let has_content = move || {
+        !to.get_untracked().is_empty()
+            || !cc.get_untracked().is_empty()
+            || !bcc.get_untracked().is_empty()
+            || !to_text.get_untracked().trim().is_empty()
+            || !subject.get_untracked().trim().is_empty()
+            || !attachments.get_untracked().is_empty()
+            || !text_now().trim().is_empty()
+    };
 
-    let save_draft = move || {
+    let save_local = move || {
         let d = LocalDraft {
             id: draft_id.get_value(),
             account_id: Some(from.get_untracked()),
@@ -291,20 +409,82 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             html: html_now(),
             reply_to_id,
             forward_of_id,
+            draft_message_id: server_draft_id.get_untracked(),
+            attachments: attachments.get_untracked(),
             updated_at: js::now(),
         };
         spawn_local(async move {
             sync::draft_put(&d).await;
-            saved.set(true);
+            sync::refresh_local_drafts_count(app).await;
+            if status.get_untracked() != DraftStatus::Synced {
+                status.set(DraftStatus::SavedLocal);
+            }
         });
     };
+
+    let sync_draft_remote = move |toast_on_done: bool| {
+        if !app.online.get_untracked() || !has_content() || syncing_draft.get_value() {
+            return;
+        }
+        let acc_id = from.get_untracked();
+        if acc_id.is_empty() {
+            return;
+        }
+        if app.account(&acc_id).is_some_and(|a| a.protocol != Protocol::Imap) {
+            return;
+        }
+        syncing_draft.set_value(true);
+        status.set(DraftStatus::Saving);
+        let req = SaveDraftRequest {
+            client_op_id: js::random_id(),
+            account_id: acc_id,
+            to: to.get_untracked(),
+            cc: cc.get_untracked(),
+            bcc: bcc.get_untracked(),
+            subject: subject.get_untracked(),
+            text: text_now(),
+            html: Some(html_now()),
+            reply_to_id,
+            forward_of_id,
+            attachments: attachments.get_untracked(),
+            replace_message_id: server_draft_id.get_untracked(),
+        };
+        let local_id = draft_id.get_value();
+        spawn_local(async move {
+            let res = sync::save_server_draft(app, req).await;
+            syncing_draft.set_value(false);
+            match res {
+                Ok(msg) => {
+                    server_draft_id.set(Some(msg.id));
+                    // Remove redundant local-only draft once synced to server Drafts.
+                    sync::draft_delete(&local_id).await;
+                    sync::refresh_local_drafts_count(app).await;
+                    status.set(DraftStatus::Synced);
+                    if toast_on_done {
+                        app.toast("Draft saved to Drafts folder");
+                    }
+                }
+                Err(_) => {
+                    status.set(DraftStatus::SavedLocal);
+                    if toast_on_done {
+                        app.toast("Draft saved on this device");
+                    }
+                }
+            }
+        });
+    };
+
     let touch = move || {
         dirty.set_value(true);
-        saved.set(false);
+        status.set(DraftStatus::Saving);
         if let Some(h) = save_timer.get_value() {
             h.clear();
         }
-        save_timer.set_value(set_timeout_with_handle(save_draft, Duration::from_millis(1200)).ok());
+        if let Some(h) = sync_timer.get_value() {
+            h.clear();
+        }
+        save_timer.set_value(set_timeout_with_handle(save_local, Duration::from_millis(900)).ok());
+        sync_timer.set_value(set_timeout_with_handle(move || sync_draft_remote(false), Duration::from_millis(3500)).ok());
     };
     Effect::new(move |first: Option<()>| {
         to.track();
@@ -312,6 +492,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         bcc.track();
         subject.track();
         from.track();
+        attachments.track();
         if first.is_some() {
             touch();
         }
@@ -329,6 +510,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         reply_to_id,
         forward_of_id,
         draft_id: Some(draft_id.get_value()),
+        draft_message_id: server_draft_id.get_untracked(),
         attachments: attachments.get_untracked(),
     };
 
@@ -336,18 +518,59 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         if let Some(h) = save_timer.get_value() {
             h.clear();
         }
-        let has_content = !to.get_untracked().is_empty() || !subject.get_untracked().trim().is_empty() || !text_now().trim().is_empty();
-        if keep && dirty.get_value() && has_content {
-            save_draft();
-            app.toast("Draft saved on this device");
+        if let Some(h) = sync_timer.get_value() {
+            h.clear();
+        }
+        let _ = commit_addr_text(to_text, to);
+        let _ = commit_addr_text(cc_text, cc);
+        let _ = commit_addr_text(bcc_text, bcc);
+        let snap = snapshot();
+        let content = has_content();
+        if keep && dirty.get_value() && content {
+            save_local();
+            if app.online.get_untracked() {
+                sync_draft_remote(true);
+            } else {
+                app.toast("Draft saved on this device");
+            }
         } else if !keep {
             let id = draft_id.get_value();
-            spawn_local(async move { sync::draft_delete(&id).await });
+            let srv_id = server_draft_id.get_untracked();
+            spawn_local(async move {
+                sync::draft_delete(&id).await;
+                sync::refresh_local_drafts_count(app).await;
+            });
+            if let Some(mid) = srv_id {
+                sync::act(app, vec![mid], MessageAction::Delete);
+            }
+            if content {
+                let mut restore_snap = snap.clone();
+                restore_snap.draft_message_id = None;
+                app.toast_action("Draft discarded", "Undo", 5000, move || {
+                    app.open_compose(restore_snap.clone());
+                });
+            }
         }
+        app.compose_minimized.set(false);
         app.compose.set(None);
     };
 
     let do_send = move |send_at: Option<i64>| {
+        if let Some(bad) = commit_addr_text(to_text, to) {
+            app.toast_err(format!("Check the recipient address: “{bad}”"));
+            js::focus_el("#addr-to");
+            return;
+        }
+        if let Some(bad) = commit_addr_text(cc_text, cc) {
+            app.toast_err(format!("Check the Cc address: “{bad}”"));
+            js::focus_el("#addr-cc");
+            return;
+        }
+        if let Some(bad) = commit_addr_text(bcc_text, bcc) {
+            app.toast_err(format!("Check the Bcc address: “{bad}”"));
+            js::focus_el("#addr-bcc");
+            return;
+        }
         if to.get_untracked().is_empty() && cc.get_untracked().is_empty() && bcc.get_untracked().is_empty() {
             app.toast_err("Add at least one recipient.");
             js::focus_el("#addr-to");
@@ -362,6 +585,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             return;
         }
         let html = html_now();
+        let srv_draft = server_draft_id.get_untracked();
         let req = SendRequest {
             client_op_id: js::random_id(),
             account_id: from.get_untracked(),
@@ -375,12 +599,17 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             forward_of_id,
             attachments: attachments.get_untracked(),
             send_at,
+            draft_message_id: srv_draft,
         };
         let snap = snapshot();
         if let Some(h) = save_timer.get_value() {
             h.clear();
         }
+        if let Some(h) = sync_timer.get_value() {
+            h.clear();
+        }
         let draft = draft_id.get_value();
+        app.compose_minimized.set(false);
         app.compose.set(None);
         let secs = app.settings.with_untracked(|s| s.undo_send_seconds);
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -393,6 +622,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             let draft = draft.clone();
             spawn_local(async move {
                 sync::draft_delete(&draft).await;
+                sync::refresh_local_drafts_count(app).await;
                 sync::enqueue_send(app, req).await;
             });
         };
@@ -406,14 +636,12 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         }
         app.toast_action(label, "Undo", secs * 1000, move || {
             c2.store(true, std::sync::atomic::Ordering::Relaxed);
-            app.compose.set(Some(snap.clone()));
+            app.open_compose(snap.clone());
         });
         set_timeout(go, Duration::from_millis(secs as u64 * 1000));
     };
 
-    let on_files = move |ev: leptos::ev::Event| {
-        let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
-        let Some(files) = input.files() else { return };
+    let attach_files = move |files: web_sys::FileList| {
         for i in 0..files.length() {
             let Some(f) = files.get(i) else { continue };
             if f.size() > 25.0 * 1024.0 * 1024.0 {
@@ -435,18 +663,44 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                 attaching.update(|a| *a -= 1);
             });
         }
+    };
+
+    let on_files = move |ev: leptos::ev::Event| {
+        let Some(input) = ev.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
+        if let Some(files) = input.files() {
+            attach_files(files);
+        }
         input.set_value("");
+    };
+
+    let on_dragover = move |ev: leptos::ev::DragEvent| {
+        ev.prevent_default();
+        dragging.set(true);
+    };
+    let on_dragleave = move |ev: leptos::ev::DragEvent| {
+        if ev.target() == ev.current_target() {
+            dragging.set(false);
+        }
+    };
+    let on_drop = move |ev: leptos::ev::DragEvent| {
+        ev.prevent_default();
+        dragging.set(false);
+        if let Some(dt) = ev.data_transfer() {
+            if let Some(files) = dt.files() {
+                if files.length() > 0 {
+                    attach_files(files);
+                }
+            }
+        }
     };
 
     let fmt = move |cmd: &'static str| {
         move |ev: leptos::ev::MouseEvent| {
             ev.prevent_default();
             if cmd == "createLink" {
-                let url = web_sys::window().and_then(|w| w.prompt_with_message("Link URL").ok().flatten()).unwrap_or_default();
-                if !url.trim().is_empty() {
-                    let u = if url.contains("://") || url.starts_with("mailto:") { url } else { format!("https://{url}") };
-                    js::exec_format("createLink", Some(u));
-                }
+                link_url.set(String::new());
+                link_open.update(|o| *o = !*o);
+                return;
             } else if cmd == "blockquote" {
                 js::exec_format("formatBlock", Some("blockquote".into()));
             } else {
@@ -456,27 +710,98 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         }
     };
 
+    let insert_link = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let raw = link_url.get_untracked().trim().to_string();
+        link_open.set(false);
+        if raw.is_empty() {
+            return;
+        }
+        let u = if raw.contains("://") || raw.starts_with("mailto:") {
+            raw
+        } else {
+            format!("https://{raw}")
+        };
+        if let Some(el) = editor.get_untracked() {
+            let _ = el.focus();
+            js::exec_format("createLink", Some(u.clone()));
+            // If there was no selection, insert clickable anchor text.
+            if !el.inner_html().contains(&u) {
+                let a_html = format!("<a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a>", sync::html_escape(&u), sync::html_escape(&u));
+                js::exec_format("insertHTML", Some(a_html));
+            }
+        }
+        touch();
+    };
+
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
         if (ev.meta_key() || ev.ctrl_key()) && ev.key() == "Enter" {
             ev.prevent_default();
             do_send(None);
         } else if ev.key() == "Escape" {
             ev.prevent_default();
-            close(true);
+            if link_open.get_untracked() {
+                link_open.set(false);
+            } else if sig_menu_open.get_untracked() {
+                sig_menu_open.set(false);
+            } else if schedule_open.get_untracked() {
+                schedule_open.set(false);
+            } else {
+                close(true);
+            }
         }
     };
 
     let total_size = Memo::new(move |_| attachments.with(|a| a.iter().map(|x| x.data.len() * 3 / 4).sum::<usize>()));
     let multi = accounts.len() > 1;
+    let minimized = app.compose_minimized;
 
     view! {
-        <div class="compose-layer" on:keydown=on_key>
-            <div class="compose" role="dialog" aria-modal="true" aria-label=title>
+        <div class="compose-layer" class:minimized=move || minimized.get() on:keydown=on_key>
+            <Show when=move || minimized.get()>
+                <div class="compose-dock" role="region" aria-label="Minimized draft">
+                    <button class="compose-dock-open" on:click=move |_| minimized.set(false)>
+                        {icon("pencil")}
+                        <span class="compose-dock-title">
+                            {move || {
+                                let s = subject.get();
+                                if s.trim().is_empty() { title.to_string() } else { s }
+                            }}
+                        </span>
+                        <span class="compose-dock-status">
+                            {move || match status.get() {
+                                DraftStatus::Saving => "Saving…",
+                                DraftStatus::Synced => "Synced",
+                                DraftStatus::SavedLocal => "Draft",
+                                DraftStatus::Idle => "",
+                            }}
+                        </span>
+                    </button>
+                    <button class="icon-btn sm" aria-label="Expand draft" title="Expand" on:click=move |_| minimized.set(false)>{icon("maximize")}</button>
+                    <button class="icon-btn sm" aria-label="Close and save draft" title="Close" on:click=move |_| close(true)>{icon("x")}</button>
+                </div>
+            </Show>
+            <div class="compose" class:hidden=move || minimized.get() class:dragging=move || dragging.get()
+                 role="dialog" aria-modal="true" aria-label=title
+                 on:dragover=on_dragover on:dragleave=on_dragleave on:drop=on_drop>
+                <Show when=move || dragging.get()>
+                    <div class="compose-dropzone" aria-hidden="true">
+                        {icon("upload")}<span>"Drop files to attach"</span>
+                    </div>
+                </Show>
                 <header class="compose-head">
                     <button class="btn ghost only-mobile" on:click=move |_| close(true)>"Cancel"</button>
                     <h2>{title}</h2>
-                    <span class="saved" aria-live="polite">{move || if saved.get() { "Saved" } else { "" }}</span>
-                    <button class="icon-btn hide-mobile" aria-label="Close and keep draft" title="Close (Esc)" on:click=move |_| close(true)>{icon("x")}</button>
+                    <span class="saved" aria-live="polite">
+                        {move || match status.get() {
+                            DraftStatus::Idle => "",
+                            DraftStatus::Saving => "Saving…",
+                            DraftStatus::SavedLocal => "Saved on device",
+                            DraftStatus::Synced => "Draft synced",
+                        }}
+                    </span>
+                    <button class="icon-btn sm hide-mobile" aria-label="Minimize draft" title="Minimize" on:click=move |_| minimized.set(true)>{icon("minimize")}</button>
+                    <button class="icon-btn sm hide-mobile" aria-label="Close and keep draft" title="Close & save draft (Esc)" on:click=move |_| close(true)>{icon("x")}</button>
                     <button class="btn primary sm only-mobile" on:click=move |_| do_send(None)>{icon("send")}"Send"</button>
                 </header>
                 <div class="compose-fields">
@@ -485,16 +810,12 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             <label for="compose-from">"From"</label>
                             <span class="from-dot">{move || dot(app.account(&from.get()).map(|a| a.color).unwrap_or_default())}</span>
                             <select id="compose-from" class="from-select" on:change=move |ev| {
-                                let old = from.get_untracked();
                                 let new = event_target_value(&ev);
-                                // Swap signature if it's still the untouched default.
-                                let (o, n) = (signature_html(&old), signature_html(&new));
+                                let next_sig = account_sig(&new);
                                 if let Some(el) = editor.get_untracked() {
-                                    if !o.is_empty() {
-                                        let h = el.inner_html();
-                                        if h.contains(&o) { el.set_inner_html(&h.replacen(&o, &n, 1)); }
-                                    }
+                                    apply_signature_to_editor(&el, next_sig.as_deref());
                                 }
+                                active_sig_acc.set(next_sig.map(|_| new.clone()));
                                 from.set(new);
                             }>
                                 {accounts.iter().map(|a| {
@@ -504,14 +825,14 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             </select>
                         </div>
                     })}
-                    <AddrField label="To" list=to book autofocus=true trailing=view! {
+                    <AddrField label="To" list=to text=to_text book autofocus=true trailing=view! {
                         <Show when=move || !show_cc.get()>
                             <button type="button" class="link sm cc-toggle" on:click=move |ev| { ev.stop_propagation(); show_cc.set(true); }>"Cc/Bcc"</button>
                         </Show>
                     }.into_any() />
                     <Show when=move || show_cc.get()>
-                        <AddrField label="Cc" list=cc book />
-                        <AddrField label="Bcc" list=bcc book />
+                        <AddrField label="Cc" list=cc text=cc_text book />
+                        <AddrField label="Bcc" list=bcc text=bcc_text book />
                     </Show>
                     <div class="field-row">
                         <label for="compose-subject" class="sr-only">"Subject"</label>
@@ -526,7 +847,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                         {move || attachments.get().into_iter().enumerate().map(|(i, a)| view! {
                             <li class="chip att-chip">
                                 {icon("paperclip")}<span>{a.filename.clone()}</span><span class="muted">{fmt_size((a.data.len() * 3 / 4) as u32)}</span>
-                                <button type="button" aria-label=format!("Remove {}", a.filename) on:click=move |_| attachments.update(|l| { l.remove(i); })>{icon("x")}</button>
+                                <button type="button" aria-label=format!("Remove {}", a.filename) on:click=move |_| attachments.update(|l| { if i < l.len() { l.remove(i); } })>{icon("x")}</button>
                             </li>
                         }).collect_view()}
                         <Show when={move || attaching.get() > 0}><li class="chip muted">"Attaching…"</li></Show>
@@ -537,18 +858,81 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <div class="fmt" role="toolbar" aria-label="Formatting">
                         <button type="button" class="icon-btn sm" aria-label="Bold" title="Bold (Ctrl+B)" on:mousedown=fmt("bold")>{icon("bold")}</button>
                         <button type="button" class="icon-btn sm" aria-label="Italic" title="Italic (Ctrl+I)" on:mousedown=fmt("italic")>{icon("italic")}</button>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Underline" on:mousedown=fmt("underline")>{icon("underline")}</button>
-                        <button type="button" class="icon-btn sm" aria-label="Bulleted list" on:mousedown=fmt("insertUnorderedList")>{icon("list")}</button>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Quote" on:mousedown=fmt("blockquote")>{icon("quote")}</button>
-                        <button type="button" class="icon-btn sm" aria-label="Insert link" on:mousedown=fmt("createLink")>{icon("link")}</button>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Clear formatting" on:mousedown=fmt("removeFormat")>{icon("eraser")}</button>
-                        <label class="icon-btn sm" aria-label="Attach files" title="Attach files">
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Underline" title="Underline (Ctrl+U)" on:mousedown=fmt("underline")>{icon("underline")}</button>
+                        <button type="button" class="icon-btn sm" aria-label="Bulleted list" title="Bulleted list" on:mousedown=fmt("insertUnorderedList")>{icon("list")}</button>
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Quote" title="Quote" on:mousedown=fmt("blockquote")>{icon("quote")}</button>
+                        <div class="pop-anchor">
+                            <button type="button" class="icon-btn sm" class:active=move || link_open.get() aria-label="Insert link" title="Insert link" on:mousedown=fmt("createLink")>{icon("link")}</button>
+                            <Show when=move || link_open.get()>
+                                <form class="menu link-pop" on:submit=insert_link>
+                                    <input type="text" placeholder="https://example.com" aria-label="Link URL" autofocus
+                                        prop:value=move || link_url.get()
+                                        on:input=move |ev| link_url.set(event_target_value(&ev)) />
+                                    <button type="submit" class="btn primary sm">"Insert"</button>
+                                </form>
+                            </Show>
+                        </div>
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Clear formatting" title="Clear formatting" on:mousedown=fmt("removeFormat")>{icon("eraser")}</button>
+                        <label class="icon-btn sm" aria-label="Attach files" title="Attach files (or drag & drop)">
                             {icon("paperclip")}
                             <input type="file" multiple class="sr-only" on:change=on_files />
                         </label>
+                        <div class="pop-anchor">
+                            <button type="button" class="icon-btn sm" class:active=move || active_sig_acc.get().is_some()
+                                aria-label="Signature" title="Insert or switch signature" aria-haspopup="menu"
+                                aria-expanded=move || sig_menu_open.get().to_string()
+                                on:click=move |_| sig_menu_open.update(|o| *o = !*o)>{icon("signature")}</button>
+                            <Show when=move || sig_menu_open.get()>
+                                <div class="menu sig-menu" role="menu">
+                                    <div class="menu-title">"Signature"</div>
+                                    <button type="button" role="menuitem" class:on=move || active_sig_acc.get().is_none()
+                                        on:click=move |_| {
+                                            if let Some(el) = editor.get_untracked() {
+                                                apply_signature_to_editor(&el, None);
+                                            }
+                                            active_sig_acc.set(None);
+                                            sig_menu_open.set(false);
+                                            touch();
+                                        }>
+                                        <span>"No signature"</span>
+                                    </button>
+                                    {move || app.accounts.get().into_iter().filter(|a| a.signature.as_ref().is_some_and(|s| !s.trim().is_empty())).map(|a| {
+                                        let aid = a.id.clone();
+                                        let aid2 = aid.clone();
+                                        let sig = a.signature.clone().unwrap_or_default();
+                                        let preview = sig.lines().next().unwrap_or("").chars().take(28).collect::<String>();
+                                        view! {
+                                            <button type="button" role="menuitem" class:on=move || active_sig_acc.get().as_deref() == Some(aid2.as_str())
+                                                on:click=move |_| {
+                                                    if let Some(el) = editor.get_untracked() {
+                                                        apply_signature_to_editor(&el, Some(&sig));
+                                                    }
+                                                    active_sig_acc.set(Some(aid.clone()));
+                                                    sig_menu_open.set(false);
+                                                    touch();
+                                                }>
+                                                {dot(a.color.clone())}
+                                                <span class="sig-menu-txt">
+                                                    <span>{a.email.clone()}</span>
+                                                    <span class="muted">{preview}</span>
+                                                </span>
+                                            </button>
+                                        }
+                                    }).collect_view()}
+                                    <div class="ctx-sep" role="separator"></div>
+                                    <button type="button" role="menuitem" on:click=move |_| {
+                                        sig_menu_open.set(false);
+                                        minimized.set(true);
+                                        app.navigate(Route::Settings("signatures".into()));
+                                    }>
+                                        {icon("settings")}<span>"Manage signatures…"</span>
+                                    </button>
+                                </div>
+                            </Show>
+                        </div>
                     </div>
                     <div class="send-group">
-                        <button type="button" class="icon-btn sm" aria-label="Discard draft" title="Discard" on:click=move |_| close(false)>{icon("trash")}</button>
+                        <button type="button" class="icon-btn sm" aria-label="Discard draft" title="Discard draft" on:click=move |_| close(false)>{icon("trash")}</button>
                         <div class="split">
                             <button class="btn primary send-btn hide-mobile" on:click=move |_| do_send(None) title="Send (Ctrl+Enter)">{icon("send")}"Send"</button>
                             <button class="btn primary split-more" aria-label="Schedule send" aria-haspopup="menu" aria-expanded=move || schedule_open.get().to_string()

@@ -385,7 +385,119 @@ impl Store {
     }
 
     pub fn set_settings(&self, s: &Settings) -> SqlResult<()> {
-        self.meta_set("settings", &serde_json::to_string(s).unwrap_or_default())
+        let seq = self.next_seq()?;
+        self.meta_set("settings", &serde_json::to_string(s).unwrap_or_default())?;
+        self.meta_set("settings_seq", &seq.to_string())
+    }
+
+    // -- sender category rules ------------------------------------------------
+
+    pub fn sender_categories(&self) -> SqlResult<std::collections::HashMap<String, Category>> {
+        Ok(self
+            .meta_get("sender_categories")?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn sender_category(&self, email: &str) -> SqlResult<Option<Category>> {
+        let key = email.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.sender_categories()?.get(&key).copied())
+    }
+
+    pub fn set_sender_category(&self, email: &str, cat: Category) -> SqlResult<()> {
+        let key = email.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let mut map = self.sender_categories()?;
+        map.insert(key, cat);
+        self.meta_set("sender_categories", &serde_json::to_string(&map).unwrap_or_default())
+    }
+
+    pub fn set_category(&self, id: i64, cat: Category) -> SqlResult<bool> {
+        let Some(m) = self.message(id)? else {
+            return Ok(false);
+        };
+        let s = category_str(cat);
+        if m.category == s {
+            return Ok(false);
+        }
+        let seq = self.next_seq()?;
+        self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![s, seq, id])?;
+        Ok(true)
+    }
+
+    /// Update the category of all cached messages sent by `email`.
+    pub fn set_sender_messages_category(&self, email: &str, cat: Category) -> SqlResult<u32> {
+        let target = email.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return Ok(0);
+        }
+        let cat_s = category_str(cat);
+        #[derive(Deserialize)]
+        struct R {
+            id: i64,
+            from_json: String,
+            category: String,
+        }
+        let rows = self.rows::<R>("SELECT id, from_json, category FROM messages", p![])?;
+        let mut updated = 0u32;
+        for r in rows {
+            if r.category == cat_s {
+                continue;
+            }
+            let Ok(from) = serde_json::from_str::<Address>(&r.from_json) else { continue };
+            if from.email.trim().eq_ignore_ascii_case(&target) {
+                let seq = self.next_seq()?;
+                self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![cat_s, seq, r.id])?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Re-classify cached messages using user sender overrides + updated heuristics.
+    pub fn recategorize_all(&self) -> SqlResult<u32> {
+        let overrides = self.sender_categories()?;
+        #[derive(Deserialize)]
+        struct R {
+            id: i64,
+            from_json: String,
+            subject: String,
+            category: String,
+            detail: Option<String>,
+        }
+        let rows = self.rows::<R>(
+            "SELECT m.id, m.from_json, m.subject, m.category, b.detail
+             FROM messages m LEFT JOIN bodies b ON b.message_id = m.id
+             WHERE m.on_demand < 2",
+            p![],
+        )?;
+        let mut updated = 0u32;
+        for r in rows {
+            let Ok(from) = serde_json::from_str::<Address>(&r.from_json) else { continue };
+            let key = from.email.trim().to_ascii_lowercase();
+            let next = if let Some(&ov) = overrides.get(&key) {
+                ov
+            } else {
+                let unsub = r
+                    .detail
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<MessageDetail>(j).ok())
+                    .and_then(|d| d.list_unsubscribe);
+                wireshock_mail::mime::categorize_summary(&from, &r.subject, unsub.as_deref())
+            };
+            let next_s = category_str(next);
+            if r.category != next_s {
+                let seq = self.next_seq()?;
+                self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![next_s, seq, r.id])?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     // -- ops (idempotency) ----------------------------------------------------
@@ -1014,6 +1126,12 @@ impl Store {
     pub fn changes(&self, since: i64, limit: usize) -> SqlResult<Changes> {
         let current = self.current_seq()?;
         let floor = self.meta_i64("tombstone_floor")?;
+        let settings_seq = self.meta_i64("settings_seq")?;
+        let settings = if since > 0 && settings_seq > since {
+            Some(self.settings()?)
+        } else {
+            None
+        };
         let mut out = Changes {
             cursor: current,
             more: false,
@@ -1024,6 +1142,7 @@ impl Store {
             deleted_accounts: vec![],
             deleted_folders: vec![],
             deleted_messages: vec![],
+            settings,
         };
         if since < 0 || since > current || (since > 0 && since < floor) {
             out.reset = true;

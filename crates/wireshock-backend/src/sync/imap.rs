@@ -338,7 +338,7 @@ pub fn to_new_msg(account: &Account, folder: &FolderRow, m: &FetchedMessage, pre
         date: m.internal_date.or(h.date).unwrap_or_else(now_ms),
         flags: flags_from(&m.flags),
         has_attachments: m.has_attachments,
-        category: mime::categorize(&h),
+        category: mime::categorize_raw(&m.header),
         size: m.size,
         modseq: m.modseq,
         on_demand,
@@ -361,6 +361,7 @@ pub async fn fetch_insert(
 ) -> Result<usize, MailError> {
     let mut done = 0;
     let recent = now_ms() - 48 * 3600 * 1000;
+    let sender_rules = ctx.store.sender_categories().unwrap_or_default();
     for batch in uids.chunks(FETCH_BATCH) {
         if now_ms() > deadline {
             break;
@@ -368,7 +369,10 @@ pub async fn fetch_insert(
         let fetched = c.fetch_summaries(&UidSet(batch.to_vec())).await?;
         let previews = fetch_previews(c, &fetched).await;
         for m in &fetched {
-            let row = to_new_msg(account, folder, m, previews.get(&m.uid), on_demand);
+            let mut row = to_new_msg(account, folder, m, previews.get(&m.uid), on_demand);
+            if let Some(&cat) = sender_rules.get(&row.from.email.trim().to_ascii_lowercase()) {
+                row.category = cat;
+            }
             let (id, created) = ctx.store.insert_message(&row).map_err(io)?;
             if created {
                 report.inserted += 1;

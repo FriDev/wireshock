@@ -66,6 +66,7 @@ pub async fn sync_account(
     let mut report = SyncReport::default();
     let mut next_uid = folder.uid_next.unwrap_or(1).max(1);
     let recent = now_ms() - 48 * 3600 * 1000;
+    let sender_rules = store.sender_categories().unwrap_or_default();
     let mut complete = true;
     for (num, uid) in fresh {
         if now_ms() > deadline {
@@ -75,6 +76,11 @@ pub async fn sync_account(
         let top = c.top(*num, TOP_LINES).await?;
         let parsed = mime::parse_message(&top);
         let h = &parsed.headers;
+        let from = h.from.clone().or_else(|| h.sender.clone()).unwrap_or(Address { name: None, email: String::new() });
+        let category = sender_rules
+            .get(&from.email.trim().to_ascii_lowercase())
+            .copied()
+            .unwrap_or_else(|| mime::categorize_raw(&top));
         let row = NewMsg {
             account_id: account.id.clone(),
             folder_id,
@@ -82,7 +88,7 @@ pub async fn sync_account(
             pop_uidl: Some(uid.clone()),
             thread_id: mime::thread_key(h, None),
             message_id_hdr: h.message_id.clone(),
-            from: h.from.clone().or_else(|| h.sender.clone()).unwrap_or(Address { name: None, email: String::new() }),
+            from,
             to: h.to.clone(),
             cc: h.cc.clone(),
             subject: h.subject.clone(),
@@ -90,7 +96,7 @@ pub async fn sync_account(
             date: h.date.unwrap_or_else(now_ms),
             flags: Flags::default(),
             has_attachments: !parsed.attachments.is_empty(),
-            category: mime::categorize(h),
+            category,
             size: sizes.get(num).copied().unwrap_or(top.len() as u32),
             modseq: None,
             on_demand: false,

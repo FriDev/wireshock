@@ -136,7 +136,7 @@ fn build_account(id: &str, na: &NewAccount, sort_order: i32, color: String) -> A
             AccountStatus::Syncing
         },
         notify: na.notify.unwrap_or_default(),
-        signature: None,
+        signature: na.signature.clone().filter(|s| !s.trim().is_empty()),
         sort_order,
         last_sync_at: None,
         created_at: now_ms(),
@@ -699,6 +699,7 @@ pub fn export(ctx: &TenantCtx) -> ApiResult<AccountsExport> {
             username: a.username,
             credentials: creds,
             notify: Some(a.notify),
+            signature: a.signature,
         });
     }
     Ok(AccountsExport {
@@ -745,6 +746,50 @@ pub async fn import(ctx: &Rc<TenantCtx>, data: AccountsExport) -> ApiResult<Vec<
     Ok(created)
 }
 
+/// Best-effort signature detection from an account's recent Sent messages.
+pub async fn detect_signature(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<DetectedSignature> {
+    let (account, _) = load(ctx, id)?;
+    let Some(sent) = ctx.store.folder_by_role(&account.id, FolderRole::Sent)? else {
+        return Ok(DetectedSignature { signature: None, source: None });
+    };
+    let rows = ctx.store.page("folder_id = ?", crate::p![sent.id], None, 8)?;
+    // 1. Check already-cached Sent bodies first (instant, zero network).
+    for row in &rows {
+        if let Some(json) = ctx.store.body(row.id)? {
+            if let Ok(detail) = serde_json::from_str::<MessageDetail>(&json) {
+                if let Some(sig) = wireshock_mail::mime::extract_signature(detail.html.as_deref(), detail.text.as_deref()) {
+                    return Ok(DetectedSignature {
+                        signature: Some(sig),
+                        source: Some("sent_mail".into()),
+                    });
+                }
+            }
+        }
+    }
+    // 2. Fetch up to 2 most recent uncached Sent messages on demand.
+    let mut fetched = 0;
+    for row in rows.iter().filter(|r| r.uid > 0) {
+        if fetched >= 2 {
+            break;
+        }
+        if ctx.store.body(row.id)?.is_some() {
+            continue;
+        }
+        fetched += 1;
+        if let Ok(raw) = super::messages::fetch_raw(ctx, row).await {
+            if let Ok(detail) = super::messages::store_detail(ctx, row, &raw) {
+                if let Some(sig) = wireshock_mail::mime::extract_signature(detail.html.as_deref(), detail.text.as_deref()) {
+                    return Ok(DetectedSignature {
+                        signature: Some(sig),
+                        source: Some("sent_mail".into()),
+                    });
+                }
+            }
+        }
+    }
+    Ok(DetectedSignature { signature: None, source: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +815,7 @@ mod tests {
                 refresh_token: None,
             },
             notify: None,
+            signature: None,
         });
         assert_eq!(gmail.incoming.host, "imap.gmail.com");
         assert_eq!(gmail.incoming.port, 993);
@@ -793,6 +839,7 @@ mod tests {
                 refresh_token: None,
             },
             notify: None,
+            signature: None,
         });
         assert_eq!(ms.incoming.host, "outlook.office365.com");
         assert_eq!(ms.outgoing.host, "smtp.office365.com");
