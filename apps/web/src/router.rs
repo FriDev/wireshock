@@ -3,14 +3,60 @@
 use crate::api::enc;
 use wireshock_types::{AccountId, FolderId, FolderRole, MessageId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboxCategory {
+    Pinned,
+    Notification,
+    Newsletter,
+}
+
+impl InboxCategory {
+    pub fn slug(self) -> &'static str {
+        match self {
+            InboxCategory::Pinned => "pinned",
+            InboxCategory::Notification => "notifications",
+            InboxCategory::Newsletter => "newsletters",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s {
+            "pinned" => Some(InboxCategory::Pinned),
+            "notifications" | "notification" => Some(InboxCategory::Notification),
+            "newsletters" | "newsletter" => Some(InboxCategory::Newsletter),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InboxCategory::Pinned => "Pinned",
+            InboxCategory::Notification => "Notifications",
+            InboxCategory::Newsletter => "Newsletters",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mailbox {
     All,
     Pinned,
+    Category { account: Option<AccountId>, category: InboxCategory },
     Role(FolderRole),
     Account(AccountId),
     Folder(FolderId),
     Search(String),
+}
+
+impl Mailbox {
+    /// For category sub-pages, returns the parent inbox (`All` or `Account`).
+    pub fn parent_inbox(&self) -> Option<Mailbox> {
+        match self {
+            Mailbox::Category { account: None, .. } => Some(Mailbox::All),
+            Mailbox::Category { account: Some(id), .. } => Some(Mailbox::Account(id.clone())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +97,7 @@ pub fn parse(hash: &str) -> Route {
     let mailbox = |p: &[&str]| -> Option<Mailbox> {
         Some(match p {
             [] | ["all"] => Mailbox::All,
+            ["all", "cat", c] => Mailbox::Category { account: None, category: InboxCategory::from_slug(c)? },
             ["pinned"] => Mailbox::Pinned,
             ["sent"] => Mailbox::Role(FolderRole::Sent),
             ["drafts"] => Mailbox::Role(FolderRole::Drafts),
@@ -58,6 +105,7 @@ pub fn parse(hash: &str) -> Route {
             ["trash"] => Mailbox::Role(FolderRole::Trash),
             ["spam"] => Mailbox::Role(FolderRole::Spam),
             ["acc", id] => Mailbox::Account(dec(id)),
+            ["acc", id, "cat", c] => Mailbox::Category { account: Some(dec(id)), category: InboxCategory::from_slug(c)? },
             ["folder", id] => Mailbox::Folder(id.parse().ok()?),
             ["search", q] => Mailbox::Search(dec(q)),
             _ => return None,
@@ -84,6 +132,8 @@ pub fn mailbox_path(m: &Mailbox) -> String {
     match m {
         Mailbox::All => "all".into(),
         Mailbox::Pinned => "pinned".into(),
+        Mailbox::Category { account: None, category } => format!("all/cat/{}", category.slug()),
+        Mailbox::Category { account: Some(a), category } => format!("acc/{}/cat/{}", enc(a), category.slug()),
         Mailbox::Role(r) => match r {
             FolderRole::Sent => "sent",
             FolderRole::Drafts => "drafts",

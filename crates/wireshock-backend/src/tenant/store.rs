@@ -1124,9 +1124,10 @@ impl Store {
     // -- changes feed -----------------------------------------------------------
 
     /// Lightweight initial bootstrap (`GET /api/changes?since=0&bootstrap=1`):
-    /// returns all accounts, folders, settings, the current cursor, and only
-    /// the newest `limit` inbox messages (plus up to 20 pinned messages).
-    /// Older messages and other folders load incrementally via `/api/messages`.
+    /// returns all accounts, folders, settings, the current cursor, and a
+    /// category-balanced initial window: newest `limit` People inbox messages,
+    /// newest `bundle_cap` Notifications & Newsletters for category previews,
+    /// and up to 20 pinned messages. Older mail loads incrementally via `/api/messages`.
     pub fn bootstrap_changes(&self, limit: usize) -> SqlResult<Changes> {
         let current = self.current_seq()?;
         let accounts = self.accounts()?;
@@ -1135,11 +1136,27 @@ impl Store {
             .into_iter()
             .map(|f| f.to_api())
             .collect();
-        let inbox_msgs = self.rows::<MsgRow>(
+        let bundle_cap = (limit / 2).clamp(6, 12) as i64;
+        let people_msgs = self.rows::<MsgRow>(
             "SELECT * FROM messages
-             WHERE on_demand < 2 AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             WHERE on_demand < 2 AND category = 'people'
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
              ORDER BY date DESC, id DESC LIMIT ?",
             p![limit as i64],
+        )?;
+        let notif_msgs = self.rows::<MsgRow>(
+            "SELECT * FROM messages
+             WHERE on_demand < 2 AND category = 'notification'
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             ORDER BY date DESC, id DESC LIMIT ?",
+            p![bundle_cap],
+        )?;
+        let news_msgs = self.rows::<MsgRow>(
+            "SELECT * FROM messages
+             WHERE on_demand < 2 AND category = 'newsletter'
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             ORDER BY date DESC, id DESC LIMIT ?",
+            p![bundle_cap],
         )?;
         let pinned_msgs = self.rows::<MsgRow>(
             "SELECT * FROM messages
@@ -1148,9 +1165,15 @@ impl Store {
              ORDER BY date DESC, id DESC LIMIT 20",
             p![],
         )?;
-        let mut seen = std::collections::HashSet::with_capacity(inbox_msgs.len() + pinned_msgs.len());
-        let mut messages = Vec::with_capacity(inbox_msgs.len() + pinned_msgs.len());
-        for m in inbox_msgs.into_iter().chain(pinned_msgs) {
+        let cap = people_msgs.len() + notif_msgs.len() + news_msgs.len() + pinned_msgs.len();
+        let mut seen = std::collections::HashSet::with_capacity(cap);
+        let mut messages = Vec::with_capacity(cap);
+        for m in people_msgs
+            .into_iter()
+            .chain(notif_msgs)
+            .chain(news_msgs)
+            .chain(pinned_msgs)
+        {
             if seen.insert(m.id) {
                 messages.push(m.summary());
             }

@@ -3,7 +3,7 @@
 //! quick filters, swipe actions and pull-to-refresh.
 use super::compose::open_compose_draft;
 use super::{dot, icon, Avatar};
-use crate::router::{self, Mailbox, Route};
+use crate::router::{self, InboxCategory, Mailbox, Route};
 use crate::search;
 use crate::state::*;
 use crate::sync;
@@ -21,12 +21,12 @@ pub const SEC_PEOPLE: u8 = 1;
 pub const SEC_NOTIF: u8 = 2;
 pub const SEC_NEWS: u8 = 3;
 
-/// Stable copyable identity key for virtualized `<For>` rows/headers.
+/// Stable copyable identity key for virtualized `<For>` rows and category bundles.
 /// Excluding `top` prevents tearing down and remounting surviving rows
-/// whenever an item above is archived or a section is toggled.
+/// whenever an item above is archived.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ItemKey {
-    Header(u8),
+    Bundle(u8),
     Row(MessageId),
 }
 
@@ -53,14 +53,22 @@ pub struct Row {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
-    Header { sec: u8, count: usize, unread: usize, collapsed: bool, preview: String, ids: Vec<MessageId> },
+    Bundle {
+        sec: u8,
+        category: InboxCategory,
+        count: usize,
+        unread: usize,
+        preview: String,
+        latest_date: i64,
+        ids: Vec<MessageId>,
+    },
     Row(Row),
 }
 
 impl Item {
     pub fn item_key(&self) -> ItemKey {
         match self {
-            Item::Header { sec, .. } => ItemKey::Header(*sec),
+            Item::Bundle { sec, .. } => ItemKey::Bundle(*sec),
             Item::Row(r) => ItemKey::Row(r.id),
         }
     }
@@ -314,7 +322,6 @@ fn section_of(m: &MessageSummary) -> u8 {
 
 fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit: usize) -> (Vec<Item>, bool) {
     let settings = app.settings.get();
-    let collapsed = app.collapsed.get();
     let pending = app.pending.get();
     let filter = app.list_filter.get();
     let colors: HashMap<AccountId, String> = app.accounts.with(|a| a.iter().map(|x| (x.id.clone(), x.color.clone())).collect());
@@ -356,6 +363,17 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         match mailbox {
             Mailbox::All => role == FolderRole::Inbox,
             Mailbox::Pinned => m.flags.flagged && !matches!(role, FolderRole::Trash | FolderRole::Spam),
+            Mailbox::Category { account, category } => {
+                if account.as_ref().is_some_and(|a| &m.account_id != a) {
+                    return false;
+                }
+                match category {
+                    InboxCategory::Pinned => {
+                        m.flags.flagged && !matches!(role, FolderRole::Trash | FolderRole::Spam)
+                    }
+                    InboxCategory::Notification | InboxCategory::Newsletter => role == FolderRole::Inbox,
+                }
+            }
             Mailbox::Role(r) => {
                 role == *r || (*r == FolderRole::Archive && role == FolderRole::All)
             }
@@ -439,6 +457,17 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         .collect();
     drop(msgs);
     if !searching {
+        if let Mailbox::Category { category, .. } = mailbox {
+            match category {
+                InboxCategory::Pinned => {}
+                InboxCategory::Notification => {
+                    rows.retain(|(_, r)| !r.flagged && r.category == Category::Notification);
+                }
+                InboxCategory::Newsletter => {
+                    rows.retain(|(_, r)| !r.flagged && r.category == Category::Newsletter);
+                }
+            }
+        }
         match filter {
             ListFilter::All => {}
             ListFilter::Unread => rows.retain(|(_, r)| r.unread),
@@ -453,78 +482,124 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         && filter == ListFilter::All
         && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
 
-    // Progressive infinite-loading window: only materialize the newest `limit`
-    // conversations by default (always keeping pinned conversations in Smart Inbox).
-    let has_more_local = if searching {
-        false
-    } else if smart {
-        let mut unpinned_seen = 0usize;
-        let mut truncated = false;
-        rows.retain(|(_, r)| {
-            if r.flagged {
-                true
-            } else if unpinned_seen < limit {
-                unpinned_seen += 1;
-                true
-            } else {
-                truncated = true;
-                false
-            }
-        });
-        truncated
-    } else if rows.len() > limit {
-        rows.truncate(limit);
-        true
-    } else {
-        false
-    };
-
     if !smart {
+        let has_more_local = if !searching && rows.len() > limit {
+            rows.truncate(limit);
+            true
+        } else {
+            false
+        };
         return (rows.into_iter().map(|(_, r)| Item::Row(r)).collect(), has_more_local);
     }
-    let mut out = Vec::with_capacity(rows.len() + 4);
-    let mut buckets: [Vec<Row>; 4] = Default::default();
+
+    // Smart Inbox: show compact Category bundle cards (Pinned, Notifications,
+    // Newsletters) as the first few items with previews, followed by the rest
+    // of the inbox (People) as a single chronological stream. Clicking any
+    // category card navigates to its dedicated category page so archiving never
+    // causes items to pop up in a section above.
+    let mut pinned: Vec<Row> = Vec::new();
+    let mut people: Vec<Row> = Vec::new();
+    let mut notifications: Vec<Row> = Vec::new();
+    let mut newsletters: Vec<Row> = Vec::new();
     for (sec, r) in rows {
-        let s = if r.flagged { SEC_PINNED } else { sec };
-        buckets[s as usize].push(r);
-    }
-    for (sec, rows) in buckets.into_iter().enumerate() {
-        if rows.is_empty() {
-            continue;
-        }
-        let sec = sec as u8;
-        let is_collapsed = collapsed.contains(&sec);
-        let unread = rows.iter().filter(|r| r.unread).count();
-        let preview = if is_collapsed {
-            let mut names: Vec<String> = Vec::with_capacity(4);
-            for r in rows.iter() {
-                let n = display_name(&r.from);
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-                if names.len() >= 4 {
-                    break;
-                }
-            }
-            names.join(", ")
+        if r.flagged {
+            pinned.push(r);
         } else {
-            String::new()
-        };
-        let ids: Vec<MessageId> = rows.iter().flat_map(|r| r.ids.iter().copied()).collect();
-        out.push(Item::Header { sec, count: rows.len(), unread, collapsed: is_collapsed, preview, ids });
-        if !is_collapsed {
-            out.extend(rows.into_iter().map(Item::Row));
+            match sec {
+                SEC_PEOPLE => people.push(r),
+                SEC_NOTIF => notifications.push(r),
+                _ => newsletters.push(r),
+            }
         }
     }
+
+    let make_bundle = |sec: u8, category: InboxCategory, list: &[Row]| -> Option<Item> {
+        if list.is_empty() {
+            return None;
+        }
+        let unread = list.iter().filter(|r| r.unread).count();
+        let latest_date = list.first().map(|r| r.date).unwrap_or(0);
+        let mut names: Vec<String> = Vec::with_capacity(4);
+        for r in list.iter() {
+            let n = display_name(&r.from);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+            if names.len() >= 4 {
+                break;
+            }
+        }
+        let latest_subj = list.first().map(|r| r.subject.as_str()).unwrap_or("");
+        let preview = if names.len() == 1 && !latest_subj.is_empty() {
+            format!("{} — {}", names[0], latest_subj)
+        } else if !latest_subj.is_empty() {
+            format!("{} · {}", names.join(", "), latest_subj)
+        } else {
+            names.join(", ")
+        };
+        let ids: Vec<MessageId> = list.iter().flat_map(|r| r.ids.iter().copied()).collect();
+        Some(Item::Bundle {
+            sec,
+            category,
+            count: list.len(),
+            unread,
+            preview,
+            latest_date,
+            ids,
+        })
+    };
+
+    let has_more_local = people.len() > limit;
+    if has_more_local {
+        people.truncate(limit);
+    }
+
+    let mut out = Vec::with_capacity(people.len() + 3);
+    if let Some(b) = make_bundle(SEC_PINNED, InboxCategory::Pinned, &pinned) {
+        out.push(b);
+    }
+    if let Some(b) = make_bundle(SEC_NOTIF, InboxCategory::Notification, &notifications) {
+        out.push(b);
+    }
+    if let Some(b) = make_bundle(SEC_NEWS, InboxCategory::Newsletter, &newsletters) {
+        out.push(b);
+    }
+    out.extend(people.into_iter().map(Item::Row));
     (out, has_more_local)
 }
 
 fn mailbox_page_query(app: App, mb: &Mailbox) -> Option<String> {
+    let smart = app.settings.with_untracked(|s| s.smart_inbox)
+        && app.list_filter.get_untracked() == ListFilter::All;
     match mb {
-        Mailbox::All => Some("view=unified_inbox".to_string()),
+        Mailbox::All => Some(if smart {
+            "view=unified_inbox&category=people".to_string()
+        } else {
+            "view=unified_inbox".to_string()
+        }),
         Mailbox::Pinned => Some("view=pinned".to_string()),
+        Mailbox::Category { account: None, category } => Some(match category {
+            InboxCategory::Pinned => "view=pinned".to_string(),
+            InboxCategory::Notification => "view=unified_inbox&category=notification".to_string(),
+            InboxCategory::Newsletter => "view=unified_inbox&category=newsletter".to_string(),
+        }),
+        Mailbox::Category { account: Some(a), category } => match category {
+            InboxCategory::Pinned => Some(format!("view=pinned&account_id={}", crate::api::enc(a))),
+            InboxCategory::Notification => {
+                app.role_folder(a, FolderRole::Inbox).map(|f| format!("folder_id={f}&category=notification"))
+            }
+            InboxCategory::Newsletter => {
+                app.role_folder(a, FolderRole::Inbox).map(|f| format!("folder_id={f}&category=newsletter"))
+            }
+        },
         Mailbox::Folder(f) => Some(format!("folder_id={f}")),
-        Mailbox::Account(a) => app.role_folder(a, FolderRole::Inbox).map(|f| format!("folder_id={f}")),
+        Mailbox::Account(a) => app.role_folder(a, FolderRole::Inbox).map(|f| {
+            if smart {
+                format!("folder_id={f}&category=people")
+            } else {
+                format!("folder_id={f}")
+            }
+        }),
         Mailbox::Role(FolderRole::Inbox) => Some("view=unified_inbox".to_string()),
         Mailbox::Role(FolderRole::Sent) => Some("role=sent".to_string()),
         Mailbox::Role(FolderRole::Drafts) => Some("role=drafts".to_string()),
@@ -539,6 +614,7 @@ pub fn mailbox_title(app: App, m: &Mailbox) -> String {
     match m {
         Mailbox::All => "All inboxes".into(),
         Mailbox::Pinned => "Pinned".into(),
+        Mailbox::Category { category, .. } => category.label().into(),
         Mailbox::Role(r) => role_label(*r).into(),
         Mailbox::Account(a) => app
             .accounts
@@ -546,6 +622,14 @@ pub fn mailbox_title(app: App, m: &Mailbox) -> String {
             .unwrap_or_else(|| "Inbox".into()),
         Mailbox::Folder(f) => app.folders.with(|l| l.get(f).map(|x| x.name.clone())).unwrap_or_else(|| "Folder".into()),
         Mailbox::Search(_) => "Search".into(),
+    }
+}
+
+fn cat_sec(c: InboxCategory) -> u8 {
+    match c {
+        InboxCategory::Pinned => SEC_PINNED,
+        InboxCategory::Notification => SEC_NOTIF,
+        InboxCategory::Newsletter => SEC_NEWS,
     }
 }
 
@@ -634,15 +718,41 @@ pub fn MailList() -> impl IntoView {
         Mailbox::Role(FolderRole::Spam) => Some((FolderRole::Spam, "Spam")),
         _ => None,
     });
+    let active_category = Memo::new(move |_| match ctx.mailbox.get() {
+        Mailbox::Category { account, category } => Some((account, category)),
+        _ => None,
+    });
+    let has_rows = Memo::new(move |_| ctx.items.with(|it| it.iter().any(|i| matches!(i, Item::Row(_)))));
 
     view! {
         <section class="pane list-pane" class:selecting=move || app.selected.with(|s| !s.is_empty()) aria-label="Messages">
             <header class="list-head">
                 <div class="list-head-row">
-                    <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>
-                        {icon("menu")}
-                    </button>
+                    {move || match active_category.get() {
+                        Some((acc, _)) => {
+                            let parent = match acc {
+                                Some(id) => Mailbox::Account(id),
+                                None => Mailbox::All,
+                            };
+                            let back_href = router::to_hash(&Route::Mail { mailbox: parent, open: None });
+                            view! {
+                                <a class="icon-btn list-back" href=back_href aria-label="Back to inbox" title="Back to inbox (Esc)">
+                                    {icon("chevron-left")}
+                                </a>
+                            }.into_any()
+                        }
+                        None => view! {
+                            <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>
+                                {icon("menu")}
+                            </button>
+                        }.into_any(),
+                    }}
                     <div class="list-title">
+                        {move || active_category.get().map(|(_, cat)| {
+                            let sec = cat_sec(cat);
+                            let (_, ic) = sec_label(sec);
+                            view! { <span class=format!("sec-ic cat-head-ic sec-{sec}")>{icon(ic)}</span> }
+                        })}
                         <h1>{move || title.get()}</h1>
                         <span class="list-sub">
                             {move || {
@@ -653,6 +763,40 @@ pub fn MailList() -> impl IntoView {
                             }}
                         </span>
                     </div>
+                    {move || {
+                        let Some((_, cat)) = active_category.get() else { return ().into_any() };
+                        if !has_rows.get() {
+                            return ().into_any();
+                        }
+                        let can_arch = matches!(cat, InboxCategory::Notification | InboxCategory::Newsletter);
+                        view! {
+                            <div class="cat-head-actions">
+                                <Show when=move || { unread.get() > 0 }>
+                                    <button class="sec-markall" title="Mark all as read" on:click=move |_| {
+                                        let unread_ids: Vec<MessageId> = ctx
+                                            .rows()
+                                            .into_iter()
+                                            .flat_map(|r| r.ids)
+                                            .filter(|id| app.messages.with_untracked(|m| m.get(id).is_some_and(|x| !x.flags.seen)))
+                                            .collect();
+                                        sync::act(app, unread_ids, MessageAction::MarkRead);
+                                    }>
+                                        {icon("check-all")}<span>{move || format!("Read {}", unread.get())}</span>
+                                    </button>
+                                </Show>
+                                {can_arch.then(|| view! {
+                                    <button class="icon-btn sm" title=format!("Archive all {}", cat.label())
+                                        aria-label=format!("Archive all {}", cat.label())
+                                        on:click=move |_| {
+                                            let ids: Vec<MessageId> = ctx.rows().into_iter().flat_map(|r| r.ids).collect();
+                                            sync::act(app, ids, MessageAction::Archive);
+                                        }>
+                                        {icon("archive")}
+                                    </button>
+                                })}
+                            </div>
+                        }.into_any()
+                    }}
                     <button class="icon-btn only-mobile" aria-label="Search" on:click=move |_| {
                         search_open.set(true);
                         if let Some(el) = search_ref.get() { let _ = el.focus(); }
@@ -996,16 +1140,17 @@ fn VirtualList() -> impl IntoView {
     let refreshing = RwSignal::new(false);
 
     let row_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 64.0 } else { 92.0 });
-    const HEAD_H: f64 = 48.0;
+    let bundle_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 60.0 } else { 68.0 });
     let offsets = Memo::new(move |_| {
         let rh = row_h.get();
+        let bh = bundle_h.get();
         ctx.items.with(|it| {
             let mut o = Vec::with_capacity(it.len() + 1);
             let mut y = 0.0;
             o.push(0.0);
             for i in it {
                 y += match i {
-                    Item::Header { .. } => HEAD_H,
+                    Item::Bundle { .. } => bh,
                     Item::Row(_) => rh,
                 };
                 o.push(y);
@@ -1191,16 +1336,18 @@ fn VirtualList() -> impl IntoView {
         mb
     });
 
-    // Fetch the initial small page when opening a mailbox whose messages
-    // haven't been loaded from the server yet (e.g. Sent, Archive, Folder, Account).
+    // Fetch the initial small page when opening a mailbox or category page whose
+    // messages haven't been loaded from the server yet.
     Effect::new(move |_| {
         let mb = ctx.mailbox.get();
         let _folders_ready = app.folders.with(|f| f.len());
+        let _filter = app.list_filter.get();
+        let _smart = app.settings.with(|s| s.smart_inbox);
         if !ctx.query.get().is_empty() || !app.online.get() || app.loading_older.get_untracked() {
             return;
         }
         let Some(q) = mailbox_page_query(app, &mb) else { return };
-        let key = router::mailbox_path(&mb);
+        let key = format!("{}:{q}", router::mailbox_path(&mb));
         let already_paged = app.older.with_untracked(|o| o.contains_key(&key));
         let local_count = ctx.items.with_untracked(|it| {
             it.iter().filter(|i| matches!(i, Item::Row(_))).count()
@@ -1259,7 +1406,7 @@ fn VirtualList() -> impl IntoView {
         }
         let mb = ctx.mailbox.get_untracked();
         let Some(q) = mailbox_page_query(app, &mb) else { return };
-        let key = router::mailbox_path(&mb);
+        let key = format!("{}:{q}", router::mailbox_path(&mb));
         let exhausted = app.older.with_untracked(|o| matches!(o.get(&key), Some(None)));
         if exhausted {
             return;
@@ -1296,7 +1443,7 @@ fn VirtualList() -> impl IntoView {
             <div class="vlist" style:height=move || format!("{}px", total.get())>
                 <For each=move || visible_keys.get() key=|k| *k let:k>
                     {match k {
-                        ItemKey::Header(sec) => view! { <SectionHeader sec pos_map offsets /> }.into_any(),
+                        ItemKey::Bundle(sec) => view! { <CategoryBundle sec pos_map offsets /> }.into_any(),
                         ItemKey::Row(id) => view! { <MessageRow id pos_map offsets multi_account account_emails open_id /> }.into_any(),
                     }}
                 </For>
@@ -1361,6 +1508,20 @@ fn EmptyState() -> impl IntoView {
                         <p>"Nothing in this view matches the active filter."</p>
                         <button class="btn sm" on:click=move |_| app.list_filter.set(ListFilter::All)>"Show all"</button>
                     }.into_any()
+                } else if let Mailbox::Category { account, category } = ctx.mailbox.get() {
+                    let parent = match account {
+                        Some(id) => Mailbox::Account(id),
+                        None => Mailbox::All,
+                    };
+                    let back_href = router::to_hash(&Route::Mail { mailbox: parent, open: None });
+                    let sec = cat_sec(category);
+                    let (label, ic) = sec_label(sec);
+                    view! {
+                        <div class="empty-mark">{icon(ic)}</div>
+                        <h2>{format!("No {label}")}</h2>
+                        <p>"You're all caught up in this category."</p>
+                        <a class="btn sm" href=back_href>{icon("chevron-left")}"Back to inbox"</a>
+                    }.into_any()
                 } else {
                     let all_caught_up = matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_));
                     if all_caught_up {
@@ -1383,7 +1544,7 @@ fn EmptyState() -> impl IntoView {
 }
 
 #[component]
-fn SectionHeader(
+fn CategoryBundle(
     sec: u8,
     pos_map: Memo<HashMap<ItemKey, usize>>,
     offsets: Memo<Vec<f64>>,
@@ -1391,7 +1552,7 @@ fn SectionHeader(
     let app = app();
     let ctx = expect_context::<ListCtx>();
     let (label, ic) = sec_label(sec);
-    let idx = Memo::new(move |_| pos_map.with(|p| p.get(&ItemKey::Header(sec)).copied()));
+    let idx = Memo::new(move |_| pos_map.with(|p| p.get(&ItemKey::Bundle(sec)).copied()));
     let top = Memo::new(move |_| {
         idx.get()
             .and_then(|i| offsets.with(|o| o.get(i).copied()))
@@ -1400,24 +1561,33 @@ fn SectionHeader(
     let data = Memo::new(move |_| {
         idx.get().and_then(|i| {
             ctx.items.with(|it| match it.get(i) {
-                Some(Item::Header { count, unread, collapsed, preview, ids, .. }) => {
-                    Some((*count, *unread, *collapsed, preview.clone(), ids.clone()))
+                Some(Item::Bundle { category, count, unread, preview, latest_date, ids, .. }) => {
+                    Some((*category, *count, *unread, preview.clone(), *latest_date, ids.clone()))
                 }
                 _ => None,
             })
         })
     });
-    let toggle = move |_| {
-        app.collapsed.update(|c| {
-            if !c.remove(&sec) {
-                c.insert(sec);
-            }
-            persist_collapsed_sections(c);
+    let href = Memo::new(move |_| {
+        let Some(cat) = data.with(|d| d.as_ref().map(|x| x.0)) else {
+            return "#/all".to_string();
+        };
+        let account = match ctx.mailbox.get() {
+            Mailbox::Account(id) => Some(id),
+            _ => None,
+        };
+        router::to_hash(&Route::Mail {
+            mailbox: Mailbox::Category { account, category: cat },
+            open: None,
         })
-    };
+    });
+    let date_text = Memo::new(move |_| {
+        data.with(|d| d.as_ref().map(|x| if x.4 > 0 { short_time(x.4) } else { String::new() }).unwrap_or_default())
+    });
     let mark_all = move |ev: leptos::ev::MouseEvent| {
+        ev.prevent_default();
         ev.stop_propagation();
-        let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) else { return };
+        let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.5.clone())) else { return };
         let unread_ids: Vec<MessageId> = app.messages.with_untracked(|m| {
             ids.iter().filter(|i| m.get(i).is_some_and(|x| !x.flags.seen)).copied().collect()
         });
@@ -1425,39 +1595,48 @@ fn SectionHeader(
     };
     let can_archive_all = matches!(sec, SEC_NOTIF | SEC_NEWS);
     let archive_all = move |ev: leptos::ev::MouseEvent| {
+        ev.prevent_default();
         ev.stop_propagation();
-        if let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) {
+        if let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.5.clone())) {
             sync::act(app, ids, MessageAction::Archive);
         }
     };
+    let has_unread = move || data.with(|d| d.as_ref().is_some_and(|x| x.2 > 0));
     view! {
-        <div class="sec-head"
-             class:collapsed=move || data.with(|d| d.as_ref().is_some_and(|x| x.2))
+        <div class="cat-bundle-wrap"
              style:transform=move || format!("translate3d(0,{}px,0)", top.get())
-             role="presentation">
-            <button class="sec-toggle"
-                    aria-expanded=move || (!data.with(|d| d.as_ref().is_some_and(|x| x.2))).to_string()
-                    on:click=toggle>
-                <span class=format!("sec-ic sec-{sec}")>{icon(ic)}</span>
-                <span class="sec-label">{label}</span>
-                <span class="sec-count">{move || data.with(|d| d.as_ref().map(|x| x.0).unwrap_or(0))}</span>
-                <Show when=move || data.with(|d| d.as_ref().is_some_and(|x| x.2 && !x.3.is_empty()))>
-                    <span class="sec-preview">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
-                </Show>
-                <span class="sec-chev">{icon("chevron-down")}</span>
-            </button>
-            <div class="sec-actions">
-                <Show when=move || data.with(|d| d.as_ref().is_some_and(|x| x.1 > 0))>
-                    <button class="sec-markall" on:click=mark_all title="Mark all as read">
-                        {icon("check-all")}<span>{move || format!("Read {}", data.with(|d| d.as_ref().map(|x| x.1).unwrap_or(0)))}</span>
-                    </button>
-                </Show>
-                {can_archive_all.then(|| view! {
-                    <button class="sec-markall sec-arch" on:click=archive_all title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
-                        {icon("archive")}
-                    </button>
-                })}
-            </div>
+             role="listitem">
+            <a class="cat-bundle" class:unread=has_unread href=move || href.get()>
+                <span class=format!("sec-ic cat-bundle-ic sec-{sec}")>{icon(ic)}</span>
+                <span class="cat-bundle-main">
+                    <span class="cat-bundle-top">
+                        <span class="cat-bundle-name">{label}</span>
+                        <Show when=has_unread fallback=move || view! {
+                            <span class="cat-bundle-count">{move || data.with(|d| d.as_ref().map(|x| x.1).unwrap_or(0))}</span>
+                        }>
+                            <span class="cat-bundle-badge">{move || format!("{} new", data.with(|d| d.as_ref().map(|x| x.2).unwrap_or(0)))}</span>
+                        </Show>
+                        <span class="cat-bundle-meta">
+                            <time>{move || date_text.get()}</time>
+                            <span class="cat-bundle-chev">{icon("chevron-right")}</span>
+                        </span>
+                    </span>
+                    <span class="cat-bundle-preview">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
+                </span>
+                <div class="cat-bundle-actions" role="group" aria-label=format!("{label} quick actions")>
+                    <Show when=has_unread>
+                        <button type="button" class="icon-btn sm" on:click=mark_all title="Mark all as read" aria-label="Mark all as read">
+                            {icon("check-all")}
+                        </button>
+                    </Show>
+                    {can_archive_all.then(|| view! {
+                        <button type="button" class="icon-btn sm" on:click=archive_all
+                            title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
+                            {icon("archive")}
+                        </button>
+                    })}
+                </div>
+            </a>
         </div>
     }
 }

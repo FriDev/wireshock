@@ -31,7 +31,11 @@ pub fn Sidebar() -> impl IntoView {
     let item = move |mb: Mailbox, label: &'static str, ic: &'static str, count: Signal<u32>, muted_count: bool| {
         let mb2 = mb.clone();
         let mb_ctx = mb.clone();
-        let active = Memo::new(move |_| current.get().as_ref() == Some(&mb2));
+        let active = Memo::new(move |_| {
+            let cur = current.get();
+            cur.as_ref() == Some(&mb2)
+                || (mb2 == Mailbox::All && matches!(cur, Some(Mailbox::Category { account: None, .. })))
+        });
         let href = router::to_hash(&Route::Mail { mailbox: mb, open: None });
         let on_ctx = move |ev: leptos::ev::MouseEvent| {
             ev.prevent_default();
@@ -146,7 +150,12 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
     });
     let mb = Mailbox::Account(id.clone());
     let mb2 = mb.clone();
-    let active = Memo::new(move |_| current.get().as_ref() == Some(&mb2));
+    let id_active = id.clone();
+    let active = Memo::new(move |_| {
+        let cur = current.get();
+        cur.as_ref() == Some(&mb2)
+            || matches!(cur, Some(Mailbox::Category { account: Some(ref a), .. }) if a == &id_active)
+    });
     let label = acc.email.clone();
     let auth_err = matches!(acc.status, AccountStatus::AuthError { .. });
     let toggle = move |ev: leptos::ev::MouseEvent| {

@@ -271,6 +271,23 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                         match &mb {
                                             Mailbox::All => r == FolderRole::Inbox,
                                             Mailbox::Pinned => x.flags.flagged && !matches!(r, FolderRole::Trash | FolderRole::Spam),
+                                            Mailbox::Category { account, category } => {
+                                                if account.as_ref().is_some_and(|aid| &x.account_id != aid) {
+                                                    false
+                                                } else {
+                                                    match category {
+                                                        crate::router::InboxCategory::Pinned => {
+                                                            x.flags.flagged && !matches!(r, FolderRole::Trash | FolderRole::Spam)
+                                                        }
+                                                        crate::router::InboxCategory::Notification => {
+                                                            r == FolderRole::Inbox && !x.flags.flagged && x.category == Category::Notification
+                                                        }
+                                                        crate::router::InboxCategory::Newsletter => {
+                                                            r == FolderRole::Inbox && !x.flags.flagged && x.category == Category::Newsletter
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             Mailbox::Role(role) => r == *role,
                                             Mailbox::Account(aid) => r == FolderRole::Inbox && &x.account_id == aid,
                                             Mailbox::Folder(fid) => x.folder_id == *fid,

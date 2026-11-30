@@ -146,7 +146,6 @@ pub struct App {
     pub last_selected: StoredValue<Option<MessageId>>,
     pub context_menu: RwSignal<Option<ContextMenu>>,
     pub local_drafts_count: RwSignal<usize>,
-    pub collapsed: RwSignal<HashSet<u8>>,
     pub sidebar_collapsed: RwSignal<bool>,
     pub reader_fullscreen: RwSignal<bool>,
     pub list_width: RwSignal<Option<u32>>,
@@ -165,29 +164,6 @@ pub struct App {
     /// `GET /api/info` (instance name, signup policy, public URL).
     pub server_info: RwSignal<Option<ServerInfo>>,
     pub usage: RwSignal<Option<Usage>>,
-}
-
-fn load_collapsed_sections() -> HashSet<u8> {
-    let mut set = HashSet::new();
-    if let Ok(Some(ls)) = web_sys::window().and_then(|w| w.local_storage().ok()).ok_or(()) {
-        if let Ok(Some(raw)) = ls.get_item("wsCollapsed") {
-            for part in raw.split(',') {
-                if let Ok(n) = part.trim().parse::<u8>() {
-                    set.insert(n);
-                }
-            }
-        }
-    }
-    set
-}
-
-pub fn persist_collapsed_sections(set: &HashSet<u8>) {
-    if let Some(Ok(Some(ls))) = web_sys::window().map(|w| w.local_storage()) {
-        let mut v: Vec<u8> = set.iter().copied().collect();
-        v.sort_unstable();
-        let s: Vec<String> = v.into_iter().map(|x| x.to_string()).collect();
-        let _ = ls.set_item("wsCollapsed", &s.join(","));
-    }
 }
 
 fn load_sidebar_collapsed() -> bool {
@@ -229,7 +205,6 @@ impl App {
             last_selected: StoredValue::new(None),
             context_menu: RwSignal::new(None),
             local_drafts_count: RwSignal::new(0),
-            collapsed: RwSignal::new(load_collapsed_sections()),
             sidebar_collapsed: RwSignal::new(load_sidebar_collapsed()),
             reader_fullscreen: RwSignal::new(false),
             list_width: RwSignal::new(load_list_width()),

@@ -174,30 +174,46 @@ fn folder_needs_refresh(ctx: &TenantCtx, f: &FolderRow) -> bool {
 pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult<MessagePage> {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(30).clamp(1, 200);
     let before = q.get("before").and_then(|b| b.parse::<i64>().ok());
+    let category_filter: Option<&'static str> = match q.get("category").map(String::as_str) {
+        None | Some("") => None,
+        Some("people") => Some("people"),
+        Some("notification") | Some("notifications") => Some("notification"),
+        Some("newsletter") | Some("newsletters") => Some("newsletter"),
+        Some(_) => return Err(ApiErr::bad_request("Unknown category")),
+    };
     let mut rows;
     if let Some(fid) = q.get("folder_id") {
         let fid: i64 = fid.parse().map_err(|_| ApiErr::bad_request("folder_id must be an integer"))?;
         let folder = ctx.store.folder(fid)?.ok_or_else(|| ApiErr::not_found("Folder"))?;
-        rows = ctx.store.page("folder_id = ?", crate::p![fid], before, limit + 1)?;
+        let (cond, params) = match category_filter {
+            Some(cat) => ("folder_id = ? AND category = ?", crate::p![fid, cat]),
+            None => ("folder_id = ?", crate::p![fid]),
+        };
+        rows = ctx.store.page(cond, params.clone(), before, limit + 1)?;
 
         let account = ctx.store.account_row(&folder.account_id)?.and_then(|r| r.account());
         let supports_older = account
             .as_ref()
             .is_some_and(|a| providers::for_account(a).capabilities().fetch_older);
-        if rows.len() <= limit && before.is_some() && supports_older && folder.initial_done != 0 && folder.oldest_reached == 0 {
+        let should_fetch_older = rows.len() <= limit
+            && (before.is_some() || category_filter.is_some())
+            && supports_older
+            && folder.initial_done != 0
+            && folder.oldest_reached == 0;
+        if should_fetch_older {
             if let (Some(account), Some(arow)) = (account, ctx.store.account_row(&folder.account_id)?) {
                 let creds = session::load_creds(ctx, &arow)?;
-                let want = limit + 1 - rows.len();
+                let want = (limit + 1 - rows.len()).max(if category_filter.is_some() { 50 } else { 25 });
                 let deadline = now_ms() + 12_000;
                 let provider = providers::for_account(&account);
                 match ctx.env.with_timeout(
                     15_000,
-                    provider.fetch_older(ctx, &account, &creds, &folder, want.max(25), deadline),
+                    provider.fetch_older(ctx, &account, &creds, &folder, want, deadline),
                 )
                 .await
                 {
                     Some(Ok(n)) if n > 0 => {
-                        rows = ctx.store.page("folder_id = ?", crate::p![fid], before, limit + 1)?;
+                        rows = ctx.store.page(cond, params, before, limit + 1)?;
                         ctx.broadcast_changed();
                     }
                     Some(Err(e)) => log::warn!("older page fetch failed: {e}"),
@@ -226,6 +242,10 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
         }
+        if let Some(cat) = category_filter {
+            cond.push_str(" AND category = ?");
+            params.push(V::Text(cat.to_string()));
+        }
         rows = ctx.store.page(&cond, params, before, limit + 1)?;
         if needs_dedupe {
             rows = dedupe(ctx, rows);
@@ -243,8 +263,12 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
         }
+        if let Some(cat) = category_filter {
+            cond.push_str(" AND category = ?");
+            params.push(V::Text(cat.to_string()));
+        }
         rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
-        if view == "unified_inbox" && rows.len() <= limit && before.is_some() {
+        if view == "unified_inbox" && rows.len() <= limit && (before.is_some() || category_filter.is_some()) {
             // Pull the next page from remote inboxes that haven't reached their oldest message.
             let inboxes: Vec<FolderRow> = ctx
                 .store
@@ -253,7 +277,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
                     crate::p![],
                 )
                 .unwrap_or_default();
-            let want = (limit + 1 - rows.len()).max(25);
+            let want = (limit + 1 - rows.len()).max(if category_filter.is_some() { 50 } else { 25 });
             let deadline = now_ms() + 12_000;
             let mut fetched_any = false;
             for folder in inboxes {

@@ -510,16 +510,65 @@ mod tests {
             }).unwrap();
         }
 
+        // Also insert 20 newer newsletters and 10 older notifications to verify
+        // newsletters cannot crowd out People or Notifications during bootstrap.
+        for i in 1..=20i64 {
+            store.insert_message(&NewMsg {
+                account_id: "acc_1".into(),
+                folder_id: inbox,
+                uid: 100 + i,
+                pop_uidl: None,
+                thread_id: format!("n:{i}"),
+                message_id_hdr: Some(format!("n{i}@ex")),
+                from: Address { name: None, email: "news@b.c".into() },
+                to: vec![],
+                cc: vec![],
+                subject: format!("News {i}"),
+                snippet: String::new(),
+                date: (200 + i) * 1000,
+                flags: Flags::default(),
+                has_attachments: false,
+                category: Category::Newsletter,
+                size: 100,
+                modseq: None,
+                on_demand: false,
+            }).unwrap();
+        }
+        for i in 1..=10i64 {
+            store.insert_message(&NewMsg {
+                account_id: "acc_1".into(),
+                folder_id: inbox,
+                uid: 200 + i,
+                pop_uidl: None,
+                thread_id: format!("nt:{i}"),
+                message_id_hdr: Some(format!("nt{i}@ex")),
+                from: Address { name: None, email: "notif@b.c".into() },
+                to: vec![],
+                cc: vec![],
+                subject: format!("Notif {i}"),
+                snippet: String::new(),
+                date: (50 + i) * 1000,
+                flags: Flags::default(),
+                has_attachments: false,
+                category: Category::Notification,
+                size: 100,
+                modseq: None,
+                on_demand: false,
+            }).unwrap();
+        }
+
         let boot = store.bootstrap_changes(10).unwrap();
         assert!(!boot.more);
         assert!(!boot.reset);
         assert_eq!(boot.cursor, store.current_seq().unwrap());
         assert_eq!(boot.folders.len(), 2);
-        // 10 newest inbox (dates 31..=40) + 1 older pinned inbox message (date 1); Sent messages excluded.
-        assert_eq!(boot.messages.len(), 11);
+        // 10 newest People + 6 newest Newsletters + 6 newest Notifications + 1 older pinned People; Sent excluded.
+        assert_eq!(boot.messages.len(), 23);
         assert!(boot.messages.iter().all(|m| m.folder_id == inbox));
         assert!(boot.messages.iter().any(|m| m.subject == "Inbox 40"));
         assert!(boot.messages.iter().any(|m| m.subject == "Inbox 1" && m.flags.flagged));
+        assert!(boot.messages.iter().any(|m| m.subject == "News 20"));
+        assert!(boot.messages.iter().any(|m| m.subject == "Notif 10"));
         assert!(!boot.messages.iter().any(|m| m.subject == "Inbox 15"));
     }
 }

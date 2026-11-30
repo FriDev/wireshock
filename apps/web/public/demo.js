@@ -1308,11 +1308,15 @@ function changesSince(since, limit, bootstrap = false) {
   if (bootstrap) {
     const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
     const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
-    const inboxMsgs = [...msgs.values()].filter((m) => inboxes.has(m.folder_id)).sort((a, b) => b.date - a.date).slice(0, limit);
+    const bundleCap = Math.max(6, Math.min(12, Math.floor(limit / 2)));
+    const byCat = (cat, cap) => [...msgs.values()].filter((m) => inboxes.has(m.folder_id) && m.category === cat).sort((a, b) => b.date - a.date).slice(0, cap);
+    const peopleMsgs = byCat("people", limit);
+    const notifMsgs = byCat("notification", bundleCap);
+    const newsMsgs = byCat("newsletter", bundleCap);
     const pinnedMsgs = [...msgs.values()].filter((m) => m.flags.flagged && !hidden.has(m.folder_id)).sort((a, b) => b.date - a.date).slice(0, 20);
     const seen = new Set();
     const out = [];
-    for (const m of [...inboxMsgs, ...pinnedMsgs]) if (!seen.has(m.id)) { seen.add(m.id); out.push(sum(m)); }
+    for (const m of [...peopleMsgs, ...notifMsgs, ...newsMsgs, ...pinnedMsgs]) if (!seen.has(m.id)) { seen.add(m.id); out.push(sum(m)); }
     return {
       cursor: cur, more: false, reset: false,
       accounts: [...accounts.values()].map(accOut),
@@ -1356,7 +1360,12 @@ function messagePage(q) {
     const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
     pred = (m) => m.flags.flagged && !hidden.has(m.folder_id);
   } else fail(400, "bad_request", "Pass folder_id, role or view=unified_inbox|pinned");
-  const list = [...msgs.values()].filter((m) => pred(m) && m.date < before).sort((a, b) => b.date - a.date);
+  const accountId = q.get("account_id");
+  const catRaw = q.get("category");
+  const cat = catRaw === "notifications" ? "notification" : catRaw === "newsletters" ? "newsletter" : catRaw;
+  const list = [...msgs.values()]
+    .filter((m) => pred(m) && (!accountId || m.account_id === accountId) && (!cat || m.category === cat) && m.date < before)
+    .sort((a, b) => b.date - a.date);
   const page = list.slice(0, limit);
   return { messages: page.map(sum), next_before: list.length > limit ? page[page.length - 1].date : null };
 }

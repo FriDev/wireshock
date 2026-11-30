@@ -202,6 +202,8 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     app.drawer.set(false);
                 } else if open.is_some() {
                     app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+                } else if let Some(parent) = mailbox.parent_inbox() {
+                    app.navigate(Route::Mail { mailbox: parent, open: None });
                 } else if !app.search.get_untracked().is_empty() {
                     app.clear_search();
                 } else {
