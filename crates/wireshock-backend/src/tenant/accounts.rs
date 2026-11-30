@@ -158,9 +158,34 @@ fn load(ctx: &TenantCtx, id: &str) -> ApiResult<(Account, AccountCredentials)> {
     Ok((account, creds))
 }
 
+fn normalize_oauth_servers(na: &NewAccount) -> NewAccount {
+    let mut out = na.clone();
+    match &out.credentials {
+        AccountCredentials::GmailOauth { .. } => {
+            if out.incoming.host.trim().is_empty() {
+                out.incoming = ServerConfig { host: "imap.gmail.com".into(), port: 993, security: Security::Tls };
+            }
+            if out.outgoing.host.trim().is_empty() {
+                out.outgoing = ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: Security::Tls };
+            }
+        }
+        AccountCredentials::MicrosoftOauth { .. } => {
+            if out.incoming.host.trim().is_empty() {
+                out.incoming = ServerConfig { host: "outlook.office365.com".into(), port: 993, security: Security::Tls };
+            }
+            if out.outgoing.host.trim().is_empty() {
+                out.outgoing = ServerConfig { host: "smtp.office365.com".into(), port: 587, security: Security::Starttls };
+            }
+        }
+        AccountCredentials::Password { .. } => {}
+    }
+    out
+}
+
 /// Insert without side effects; returns the account and whether OAuth is pending.
 fn insert(ctx: &TenantCtx, na: &NewAccount) -> ApiResult<Account> {
-    validate(na)?;
+    let na = normalize_oauth_servers(na);
+    validate(&na)?;
     let existing = ctx.store.account_rows()?;
     let max = ctx.plan().1.max_accounts as usize;
     if existing.len() >= max {
@@ -174,7 +199,7 @@ fn insert(ctx: &TenantCtx, na: &NewAccount) -> ApiResult<Account> {
         .clone()
         .unwrap_or_else(|| PALETTE[existing.len() % PALETTE.len()].to_string());
     let sort_order = existing.iter().map(|r| r.sort_order as i32 + 1).max().unwrap_or(0);
-    let account = build_account(&id, na, sort_order, color);
+    let account = build_account(&id, &na, sort_order, color);
     let blob = encrypt_creds(ctx, &id, &na.credentials)?;
     ctx.store.insert_account(&account, &blob)?;
     Ok(account)
@@ -550,4 +575,60 @@ pub async fn import(ctx: &Rc<TenantCtx>, data: AccountsExport) -> ApiResult<Vec<
         ctx.broadcast_changed();
     }
     Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_server() -> ServerConfig {
+        ServerConfig { host: String::new(), port: 993, security: Security::Tls }
+    }
+
+    #[test]
+    fn oauth_defaults_empty_servers_for_gmail_and_microsoft() {
+        let gmail = normalize_oauth_servers(&NewAccount {
+            email: "user@gmail.com".into(),
+            display_name: "User".into(),
+            color: None,
+            provider: Provider::Gmail,
+            protocol: Protocol::Imap,
+            incoming: empty_server(),
+            outgoing: empty_server(),
+            username: "user@gmail.com".into(),
+            credentials: AccountCredentials::GmailOauth {
+                client_id: "123.apps.googleusercontent.com".into(),
+                client_secret: "GOCSPX-secret".into(),
+                refresh_token: None,
+            },
+            notify: None,
+        });
+        assert_eq!(gmail.incoming.host, "imap.gmail.com");
+        assert_eq!(gmail.incoming.port, 993);
+        assert_eq!(gmail.outgoing.host, "smtp.gmail.com");
+        assert_eq!(gmail.outgoing.port, 465);
+        assert!(validate(&gmail).is_ok());
+
+        let ms = normalize_oauth_servers(&NewAccount {
+            email: "user@outlook.com".into(),
+            display_name: "User".into(),
+            color: None,
+            provider: Provider::Outlook,
+            protocol: Protocol::Imap,
+            incoming: empty_server(),
+            outgoing: empty_server(),
+            username: "user@outlook.com".into(),
+            credentials: AccountCredentials::MicrosoftOauth {
+                client_id: "11111111-1111-1111-1111-111111111111".into(),
+                tenant: "common".into(),
+                client_secret: Some("secret".into()),
+                refresh_token: None,
+            },
+            notify: None,
+        });
+        assert_eq!(ms.incoming.host, "outlook.office365.com");
+        assert_eq!(ms.outgoing.host, "smtp.office365.com");
+        assert_eq!(ms.outgoing.port, 587);
+        assert!(validate(&ms).is_ok());
+    }
 }

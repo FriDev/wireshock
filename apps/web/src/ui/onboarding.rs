@@ -215,7 +215,17 @@ pub fn Onboarding() -> impl IntoView {
             _ => auto.get_untracked().map(|a| a.provider).unwrap_or(Provider::Other),
         };
         let n = app.accounts.with_untracked(|a| a.len());
-        let ms = matches!(creds, AccountCredentials::MicrosoftOauth { .. });
+        let (inc, out) = match &creds {
+            AccountCredentials::GmailOauth { .. } => (
+                ServerConfig { host: "imap.gmail.com".into(), port: 993, security: Security::Tls },
+                ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: Security::Tls },
+            ),
+            AccountCredentials::MicrosoftOauth { .. } => (
+                ServerConfig { host: "outlook.office365.com".into(), port: 993, security: Security::Tls },
+                ServerConfig { host: "smtp.office365.com".into(), port: 587, security: Security::Starttls },
+            ),
+            _ => (incoming.get(), outgoing.get()),
+        };
         NewAccount {
             email: em.clone(),
             display_name: {
@@ -225,8 +235,8 @@ pub fn Onboarding() -> impl IntoView {
             color: Some(ACCOUNT_COLORS[n % ACCOUNT_COLORS.len()].to_string()),
             provider,
             protocol: if matches!(creds, AccountCredentials::GmailOauth { .. } | AccountCredentials::MicrosoftOauth { .. }) { Protocol::Imap } else { protocol.get_untracked() },
-            incoming: if ms { ServerConfig { host: "outlook.office365.com".into(), port: 993, security: Security::Tls } } else { incoming.get() },
-            outgoing: if ms { ServerConfig { host: "smtp.office365.com".into(), port: 587, security: Security::Starttls } } else { outgoing.get() },
+            incoming: inc,
+            outgoing: out,
             username: {
                 let u = username.get_untracked().trim().to_string();
                 if u.is_empty() { em } else { u }
