@@ -143,36 +143,56 @@ pub async fn attachment(ctx: &TenantCtx, id: i64, part_id: &str, inline: bool) -
     Ok(resp)
 }
 
-/// Gmail exposes one message in several folders (INBOX + All Mail …):
-/// collapse duplicates by Message-ID, preferring non-"All" folders.
+/// Collapse duplicate copies of the same message across folders (e.g. Gmail
+/// exposes every message in `[Gmail]/All Mail` as well as `INBOX`, `Sent`, or
+/// custom label folders), preferring primary folders (`Inbox` > `Sent`/`Drafts`
+/// > `Archive`/`Other` > `All` > `Trash`/`Spam`).
 fn dedupe(ctx: &TenantCtx, rows: Vec<MsgRow>) -> Vec<MsgRow> {
+    if rows.len() <= 1 {
+        return rows;
+    }
     #[derive(Deserialize)]
     struct R {
         id: i64,
+        role: String,
     }
-    let all_folders: HashSet<i64> = ctx
+    let roles: HashMap<i64, String> = ctx
         .store
-        .rows::<R>("SELECT id FROM folders WHERE role = 'all'", crate::p![])
+        .rows::<R>("SELECT id, role FROM folders", crate::p![])
         .unwrap_or_default()
         .into_iter()
-        .map(|r| r.id)
+        .map(|r| (r.id, r.role))
         .collect();
-    if all_folders.is_empty() {
-        return rows;
-    }
+    let rank = |fid: i64| -> u8 {
+        match roles.get(&fid).map(String::as_str) {
+            Some("inbox") => 5,
+            Some("sent") | Some("drafts") => 4,
+            Some("archive") | Some("other") => 3,
+            Some("all") => 2,
+            Some("trash") | Some("spam") => 1,
+            _ => 0,
+        }
+    };
     let mut best: HashMap<(String, String), usize> = HashMap::new();
     let mut keep = vec![true; rows.len()];
     for (i, r) in rows.iter().enumerate() {
-        let Some(mid) = &r.message_id_hdr else { continue };
-        let key = (r.account_id.clone(), mid.clone());
+        let dedupe_id = match r.message_id_hdr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mid) => format!("m:{}", mid.to_ascii_lowercase()),
+            None => format!(
+                "f:{}:{}:{}:{}",
+                r.date,
+                r.from_addr().email.trim().to_ascii_lowercase(),
+                r.size,
+                r.subject.trim()
+            ),
+        };
+        let key = (r.account_id.clone(), dedupe_id);
         match best.get(&key) {
             None => {
                 best.insert(key, i);
             }
             Some(&j) => {
-                let i_all = all_folders.contains(&r.folder_id);
-                let j_all = all_folders.contains(&rows[j].folder_id);
-                if j_all && !i_all {
+                if rank(r.folder_id) > rank(rows[j].folder_id) {
                     keep[j] = false;
                     best.insert(key, i);
                 } else {

@@ -172,14 +172,56 @@ fn Conversation(id: MessageId) -> impl IntoView {
         let Some(h) = head.get() else { return vec![] };
         let roles = app.folders.with(|f| f.iter().map(|(k, v)| (*k, v.role)).collect::<std::collections::HashMap<_, _>>());
         let role = |f: FolderId| roles.get(&f).copied().unwrap_or(FolderRole::Other);
+        let role_rank = |f: FolderId| -> u8 {
+            match role(f) {
+                FolderRole::Inbox => 5,
+                FolderRole::Sent | FolderRole::Drafts => 4,
+                FolderRole::Archive | FolderRole::Other => 3,
+                FolderRole::All => 2,
+                FolderRole::Trash | FolderRole::Spam => 1,
+            }
+        };
         let head_bad = matches!(role(h.folder_id), FolderRole::Trash | FolderRole::Spam);
-        let mut v: Vec<MessageSummary> = app.messages.with(|m| {
+        let raw: Vec<MessageSummary> = app.messages.with(|m| {
             m.values()
                 .filter(|x| x.account_id == h.account_id && x.thread_id == h.thread_id)
                 .filter(|x| head_bad || !matches!(role(x.folder_id), FolderRole::Trash | FolderRole::Spam))
                 .cloned()
                 .collect()
         });
+        // Collapse Gmail / multi-label folder duplicates (e.g. INBOX + [Gmail]/All Mail)
+        // keeping the highest-priority folder copy of each distinct message.
+        let mut best: std::collections::HashMap<(i64, String, u32, String), usize> =
+            std::collections::HashMap::with_capacity(raw.len());
+        let mut keep = vec![true; raw.len()];
+        for (i, x) in raw.iter().enumerate() {
+            let key = (
+                x.date,
+                x.from.email.trim().to_ascii_lowercase(),
+                x.size,
+                x.subject.trim().to_string(),
+            );
+            match best.get(&key) {
+                None => {
+                    best.insert(key, i);
+                }
+                Some(&j) => {
+                    let ri = (role_rank(x.folder_id), x.id == id, x.folder_id == h.folder_id);
+                    let rj = (role_rank(raw[j].folder_id), raw[j].id == id, raw[j].folder_id == h.folder_id);
+                    if ri > rj {
+                        keep[j] = false;
+                        best.insert(key, i);
+                    } else {
+                        keep[i] = false;
+                    }
+                }
+            }
+        }
+        let mut v: Vec<MessageSummary> = raw
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(m, k)| k.then_some(m))
+            .collect();
         v.sort_by_key(|x| x.date);
         v
     });

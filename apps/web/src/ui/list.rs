@@ -406,7 +406,20 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         .into_iter()
         .map(|mut v| {
             if v.len() > 1 {
-                v.sort_by_key(|m| std::cmp::Reverse(m.date));
+                // Collapse Gmail / multi-label folder duplicates (e.g. Pinned showing
+                // both INBOX and [Gmail]/All Mail copies of the same message).
+                let rank = |fid: FolderId| -> u8 {
+                    match role_of(fid) {
+                        FolderRole::Inbox => 5,
+                        FolderRole::Sent | FolderRole::Drafts => 4,
+                        FolderRole::Archive | FolderRole::Other => 3,
+                        FolderRole::All => 2,
+                        FolderRole::Trash | FolderRole::Spam => 1,
+                    }
+                };
+                v.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| rank(b.folder_id).cmp(&rank(a.folder_id))));
+                let mut seen: HashSet<(i64, String, u32, &str)> = HashSet::with_capacity(v.len());
+                v.retain(|m| seen.insert((m.date, m.from.email.trim().to_ascii_lowercase(), m.size, m.subject.trim())));
             }
             let latest = v[0];
             let who = if v.len() > 1 {
