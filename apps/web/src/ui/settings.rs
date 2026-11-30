@@ -479,7 +479,7 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
             if rendered.is_empty() {
                 el.set_inner_html("<span class=\"muted\">No signature — outgoing mail won't append one.</span>");
             } else {
-                el.set_inner_html(&format!("<div class=\"ws-sig\">-- <br>{rendered}</div>"));
+                el.set_inner_html(&format!("<div class=\"ws-sig\">{rendered}</div>"));
             }
         }
     });

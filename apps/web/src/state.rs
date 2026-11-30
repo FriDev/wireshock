@@ -549,7 +549,7 @@ pub fn signature_block_html(raw: &str) -> String {
     if inner.is_empty() {
         String::new()
     } else {
-        format!("<div class=\"ws-sig\">-- <br>{inner}</div>")
+        format!("<div class=\"ws-sig\">{inner}</div>")
     }
 }
 

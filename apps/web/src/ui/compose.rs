@@ -265,15 +265,14 @@ fn apply_signature_to_editor(el: &web_sys::HtmlDivElement, sig_raw: Option<&str>
         }
         return;
     }
-    let content = format!("-- <br>{inner}");
     if let Some(node) = existing {
-        node.set_inner_html(&content);
+        node.set_inner_html(&inner);
         return;
     }
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return };
     let Ok(div) = doc.create_element("div") else { return };
     let _ = div.set_attribute("class", "ws-sig");
-    div.set_inner_html(&content);
+    div.set_inner_html(&inner);
     let spacer = doc.create_element("div").ok();
     if let Some(sp) = &spacer {
         sp.set_inner_html("<br>");
