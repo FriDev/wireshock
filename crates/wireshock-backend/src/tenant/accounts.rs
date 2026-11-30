@@ -10,7 +10,9 @@ use super::TenantCtx;
 use crate::auth::google::{pkce_challenge, token_request};
 use crate::db::OAuthStateRow;
 use crate::error::{ApiErr, ApiResult};
-use crate::providers::{self, StoredOauthClient};
+use crate::providers::{
+    self, ProviderSignatureResult, PushSignatureOutcome, StoredOauthClient,
+};
 use crate::sync::{self, session, SyncRequest};
 use crate::util::{is_plausible_email, new_id, now_ms, random_token};
 
@@ -90,6 +92,13 @@ fn trim_server(s: &ServerConfig) -> ServerConfig {
 }
 
 fn build_account(id: &str, na: &NewAccount, sort_order: i32, color: String) -> Account {
+    let auth = auth_kind(&na.credentials);
+    let sig = na.signature.clone().filter(|s| !s.trim().is_empty());
+    let sig_sync = na
+        .signature_sync
+        .unwrap_or(auth == AuthKind::GmailOauth && sig.is_none())
+        && auth == AuthKind::GmailOauth;
+    let sig_source = sig.as_ref().map(|_| "manual".to_string());
     Account {
         id: id.to_string(),
         email: na.email.trim().to_string(),
@@ -97,7 +106,7 @@ fn build_account(id: &str, na: &NewAccount, sort_order: i32, color: String) -> A
         color,
         provider: na.provider,
         protocol: na.protocol,
-        auth_kind: auth_kind(&na.credentials),
+        auth_kind: auth,
         incoming: trim_server(&na.incoming),
         outgoing: trim_server(&na.outgoing),
         username: na.username.trim().to_string(),
@@ -107,7 +116,9 @@ fn build_account(id: &str, na: &NewAccount, sort_order: i32, color: String) -> A
             AccountStatus::Syncing
         },
         notify: na.notify.unwrap_or_default(),
-        signature: na.signature.clone().filter(|s| !s.trim().is_empty()),
+        signature: sig,
+        signature_sync: sig_sync,
+        signature_source: sig_source,
         sort_order,
         last_sync_at: None,
         created_at: now_ms(),
@@ -382,6 +393,11 @@ pub async fn update(ctx: &Rc<TenantCtx>, id: &str, u: UpdateAccount) -> ApiResul
     }
     if let Some(sig) = u.signature {
         account.signature = sig.filter(|s| !s.trim().is_empty());
+        account.signature_source = account.signature.as_ref().map(|_| "manual".into());
+        let _ = ctx.store.meta_set(&format!("sig_user_set:{id}"), "1");
+    }
+    if let Some(ss) = u.signature_sync {
+        account.signature_sync = ss && account.supports_provider_signature_sync();
     }
     if let Some(o) = u.sort_order {
         account.sort_order = o;
@@ -489,6 +505,7 @@ pub fn export(ctx: &TenantCtx) -> ApiResult<AccountsExport> {
             credentials: creds,
             notify: Some(a.notify),
             signature: a.signature,
+            signature_sync: Some(a.signature_sync),
         });
     }
     Ok(AccountsExport {
@@ -535,30 +552,50 @@ pub async fn import(ctx: &Rc<TenantCtx>, data: AccountsExport) -> ApiResult<Vec<
     Ok(created)
 }
 
-/// Best-effort signature detection from an account's recent Sent messages.
-pub async fn detect_signature(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<DetectedSignature> {
-    let (account, _) = load(ctx, id)?;
-    let Some(sent) = ctx.store.folder_by_role(&account.id, FolderRole::Sent)? else {
-        return Ok(DetectedSignature { signature: None, source: None });
+const SIG_SYNC_COOLDOWN_MS: i64 = 15 * 60 * 1000;
+const SIG_AUTO_API_COOLDOWN_MS: i64 = 6 * 3600 * 1000;
+const SIG_AUTO_SENT_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+
+fn meta_i64(ctx: &TenantCtx, key: &str) -> i64 {
+    ctx.store
+        .meta_get(key)
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// Extract a signature from an account's recent Sent messages (checking already-cached
+/// bodies first, then fetching up to `max_fetch` uncached recent messages on demand).
+async fn extract_signature_from_sent(
+    ctx: &Rc<TenantCtx>,
+    account_id: &str,
+    scan_limit: usize,
+    max_fetch: usize,
+) -> ApiResult<Option<String>> {
+    let Some(sent) = ctx.store.folder_by_role(account_id, FolderRole::Sent)? else {
+        return Ok(None);
     };
-    let rows = ctx.store.page("folder_id = ?", crate::p![sent.id], None, 8)?;
+    let rows = ctx
+        .store
+        .page("folder_id = ?", crate::p![sent.id], None, scan_limit)?;
     // 1. Check already-cached Sent bodies first (instant, zero network).
     for row in &rows {
         if let Some(json) = ctx.store.body(row.id)? {
             if let Ok(detail) = serde_json::from_str::<MessageDetail>(&json) {
-                if let Some(sig) = wireshock_mail::mime::extract_signature(detail.html.as_deref(), detail.text.as_deref()) {
-                    return Ok(DetectedSignature {
-                        signature: Some(sig),
-                        source: Some("sent_mail".into()),
-                    });
+                if let Some(sig) = wireshock_mail::mime::extract_signature(
+                    detail.html.as_deref(),
+                    detail.text.as_deref(),
+                ) {
+                    return Ok(Some(sig));
                 }
             }
         }
     }
-    // 2. Fetch up to 2 most recent uncached Sent messages on demand.
+    // 2. Fetch up to `max_fetch` most recent uncached Sent messages on demand.
     let mut fetched = 0;
     for row in rows.iter().filter(|r| r.uid > 0) {
-        if fetched >= 2 {
+        if fetched >= max_fetch {
             break;
         }
         if ctx.store.body(row.id)?.is_some() {
@@ -567,16 +604,345 @@ pub async fn detect_signature(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<Detect
         fetched += 1;
         if let Ok(raw) = super::messages::fetch_raw(ctx, row).await {
             if let Ok(detail) = super::messages::store_detail(ctx, row, &raw) {
-                if let Some(sig) = wireshock_mail::mime::extract_signature(detail.html.as_deref(), detail.text.as_deref()) {
-                    return Ok(DetectedSignature {
-                        signature: Some(sig),
-                        source: Some("sent_mail".into()),
-                    });
+                if let Some(sig) = wireshock_mail::mime::extract_signature(
+                    detail.html.as_deref(),
+                    detail.text.as_deref(),
+                ) {
+                    return Ok(Some(sig));
                 }
             }
         }
     }
-    Ok(DetectedSignature { signature: None, source: None })
+    Ok(None)
+}
+
+/// Best-effort signature detection: tries the native provider API first (e.g.
+/// Gmail `users.settings.sendAs`) and falls back to extracting from recent Sent
+/// messages (Outlook, iCloud, Fastmail, Yahoo, Gmail app password, IMAP, etc.).
+pub async fn detect_signature(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<DetectedSignature> {
+    let (account, creds) = load(ctx, id)?;
+    let provider = providers::for_account(&account);
+    if let Ok(ProviderSignatureResult::Found { html, source }) =
+        provider.fetch_provider_signature(ctx, &account, &creds).await
+    {
+        return Ok(DetectedSignature {
+            signature: Some(html),
+            source: Some(source.into()),
+        });
+    }
+    if let Some(sig) = extract_signature_from_sent(ctx, &account.id, 12, 3).await? {
+        return Ok(DetectedSignature {
+            signature: Some(sig),
+            source: Some("sent_mail".into()),
+        });
+    }
+    Ok(DetectedSignature {
+        signature: None,
+        source: None,
+    })
+}
+
+/// Toggle, pull, or push provider signature sync (`POST /api/accounts/:id/sync-signature`).
+pub async fn sync_signature(
+    ctx: &Rc<TenantCtx>,
+    id: &str,
+    req: SyncSignatureRequest,
+) -> ApiResult<SyncSignatureResponse> {
+    let (mut account, creds) = load(ctx, id)?;
+    let provider = providers::for_account(&account);
+    let can_sync = account.supports_provider_signature_sync();
+
+    if let Some(enabled) = req.enabled {
+        account.signature_sync = enabled && can_sync;
+        if !enabled && req.push_signature.is_none() {
+            ctx.store.update_account(&account, None)?;
+            ctx.broadcast_changed();
+            return Ok(SyncSignatureResponse {
+                account,
+                source: None,
+                pulled: false,
+                pushed: false,
+                needs_reauth: false,
+                notice: None,
+            });
+        }
+    }
+
+    // Push mode: save locally and push to provider API when sync is enabled.
+    if let Some(new_sig) = req.push_signature {
+        let cleaned = new_sig.trim().to_string();
+        account.signature = if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        };
+        let _ = ctx.store.meta_set(&format!("sig_user_set:{id}"), "1");
+
+        let mut pushed = false;
+        let mut needs_reauth = false;
+        let mut notice = None;
+        if account.signature_sync && can_sync {
+            match provider
+                .push_provider_signature(
+                    ctx,
+                    &account,
+                    &creds,
+                    account.signature.as_deref().unwrap_or(""),
+                )
+                .await
+            {
+                Ok(PushSignatureOutcome::Pushed) => {
+                    pushed = true;
+                    account.signature_source = account.signature.as_ref().map(|_| "gmail_api".into());
+                    let _ = ctx
+                        .store
+                        .meta_set(&format!("sig_sync_at:{id}"), &now_ms().to_string());
+                }
+                Ok(PushSignatureOutcome::NeedsReauth(msg)) => {
+                    needs_reauth = true;
+                    notice = Some(msg);
+                    account.signature_source = account.signature.as_ref().map(|_| "manual".into());
+                }
+                Ok(PushSignatureOutcome::Unsupported) => {
+                    account.signature_source = account.signature.as_ref().map(|_| "manual".into());
+                }
+                Err(e) => {
+                    log::warn!("signature push failed for {id}: {e}");
+                    notice = Some(format!(
+                        "Saved in WireShock, but couldn't push to provider ({e})."
+                    ));
+                    account.signature_source = account.signature.as_ref().map(|_| "manual".into());
+                }
+            }
+        } else {
+            account.signature_source = account.signature.as_ref().map(|_| "manual".into());
+        }
+
+        ctx.store.update_account(&account, None)?;
+        ctx.broadcast_changed();
+        let source = account.signature_source.clone();
+        return Ok(SyncSignatureResponse {
+            account,
+            source,
+            pulled: false,
+            pushed,
+            needs_reauth,
+            notice,
+        });
+    }
+
+    // Pull mode: fetch latest signature from provider API (falling back to Sent mail).
+    let mut pulled = false;
+    let mut source = None;
+    let mut notice = None;
+    let mut api_handled = false;
+
+    if can_sync {
+        match provider.fetch_provider_signature(ctx, &account, &creds).await {
+            Ok(ProviderSignatureResult::Found { html, source: src }) => {
+                account.signature = Some(html);
+                account.signature_source = Some(src.into());
+                pulled = true;
+                source = Some(src.into());
+                api_handled = true;
+                let _ = ctx
+                    .store
+                    .meta_set(&format!("sig_sync_at:{id}"), &now_ms().to_string());
+            }
+            Ok(ProviderSignatureResult::Empty) => {
+                api_handled = true;
+                let _ = ctx
+                    .store
+                    .meta_set(&format!("sig_sync_at:{id}"), &now_ms().to_string());
+                if req.enabled.is_none() && account.signature_source.as_deref() == Some("gmail_api")
+                {
+                    account.signature = None;
+                    account.signature_source = None;
+                    notice = Some("Your Gmail signature is currently empty.".into());
+                } else if account.signature.is_none() {
+                    // Check Sent mail as a fallback in case Gmail sendAs is blank.
+                    if let Some(sig) = extract_signature_from_sent(ctx, &account.id, 12, 3).await? {
+                        account.signature = Some(sig);
+                        account.signature_source = Some("sent_mail".into());
+                        pulled = true;
+                        source = Some("sent_mail".into());
+                    } else {
+                        notice = Some("No signature is set in Gmail yet.".into());
+                    }
+                } else {
+                    notice = Some("Sync enabled. No signature is set in Gmail yet — click Save to push yours.".into());
+                }
+            }
+            Ok(ProviderSignatureResult::Unavailable) => {}
+            Err(e) => {
+                log::warn!("provider signature pull failed for {id}: {e}");
+                notice = Some(format!("Couldn't reach provider ({e})."));
+            }
+        }
+    }
+
+    if !api_handled {
+        if let Some(sig) = extract_signature_from_sent(ctx, &account.id, 12, 3).await? {
+            account.signature = Some(sig);
+            account.signature_source = Some("sent_mail".into());
+            pulled = true;
+            source = Some("sent_mail".into());
+        } else if notice.is_none() {
+            notice = Some("No signature found on provider or in recent Sent mail.".into());
+        }
+    }
+
+    ctx.store.update_account(&account, None)?;
+    ctx.broadcast_changed();
+    Ok(SyncSignatureResponse {
+        account,
+        source,
+        pulled,
+        pushed: false,
+        needs_reauth: false,
+        notice,
+    })
+}
+
+/// Background automatic signature pull run after account sync passes.
+///
+/// 1. When `account.signature_sync` is enabled on a supported provider (Gmail OAuth),
+///    periodically refreshes the signature from the provider API.
+/// 2. For ANY account (Gmail, Outlook, iCloud, Fastmail, Yahoo, IMAP, etc.) whose
+///    signature is still unset and was never manually edited/cleared by the user,
+///    automatically pulls the signature via provider API or recent Sent mail.
+pub async fn auto_pull_signature(ctx: &Rc<TenantCtx>, id: &str) {
+    let Ok((mut account, creds)) = load(ctx, id) else {
+        return;
+    };
+    let now = now_ms();
+    let provider = providers::for_account(&account);
+
+    // Path A: Ongoing provider API sync (e.g. Gmail OAuth with signature_sync = true).
+    if account.signature_sync && account.supports_provider_signature_sync() {
+        let key = format!("sig_sync_at:{id}");
+        if now - meta_i64(ctx, &key) < SIG_SYNC_COOLDOWN_MS {
+            return;
+        }
+        let _ = ctx.store.meta_set(&key, &now.to_string());
+        match provider.fetch_provider_signature(ctx, &account, &creds).await {
+            Ok(ProviderSignatureResult::Found { html, source }) => {
+                let Ok((mut fresh, _)) = load(ctx, id) else {
+                    return;
+                };
+                if fresh.signature_sync && fresh.signature.as_deref() != Some(html.as_str()) {
+                    fresh.signature = Some(html);
+                    fresh.signature_source = Some(source.into());
+                    if ctx.store.update_account(&fresh, None).is_ok() {
+                        ctx.broadcast_changed();
+                    }
+                }
+            }
+            Ok(ProviderSignatureResult::Empty) => {
+                let Ok((mut fresh, _)) = load(ctx, id) else {
+                    return;
+                };
+                if fresh.signature_sync
+                    && fresh.signature_source.as_deref() == Some("gmail_api")
+                    && fresh.signature.is_some()
+                {
+                    fresh.signature = None;
+                    fresh.signature_source = None;
+                    if ctx.store.update_account(&fresh, None).is_ok() {
+                        ctx.broadcast_changed();
+                    }
+                }
+            }
+            Ok(ProviderSignatureResult::Unavailable) => {}
+            Err(e) => {
+                log::debug!("auto provider signature sync skipped for {id}: {e}");
+            }
+        }
+        return;
+    }
+
+    // Path B: One-time automatic pull for accounts without a signature yet.
+    if account.signature.is_some() {
+        return;
+    }
+    if ctx
+        .store
+        .meta_get(&format!("sig_user_set:{id}"))
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return;
+    }
+
+    // B1. Try native provider API first (covers existing Gmail OAuth accounts seamlessly).
+    if account.supports_provider_signature_sync() {
+        let api_key = format!("sig_auto_api_at:{id}");
+        if now - meta_i64(ctx, &api_key) >= SIG_AUTO_API_COOLDOWN_MS {
+            let _ = ctx.store.meta_set(&api_key, &now.to_string());
+            if let Ok(ProviderSignatureResult::Found { html, source }) =
+                provider.fetch_provider_signature(ctx, &account, &creds).await
+            {
+                let Ok((mut fresh, _)) = load(ctx, id) else {
+                    return;
+                };
+                if fresh.signature.is_none() {
+                    fresh.signature = Some(html);
+                    fresh.signature_source = Some(source.into());
+                    fresh.signature_sync = true;
+                    let _ = ctx
+                        .store
+                        .meta_set(&format!("sig_sync_at:{id}"), &now.to_string());
+                    if ctx.store.update_account(&fresh, None).is_ok() {
+                        ctx.broadcast_changed();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // B2. Fallback: extract from Sent folder (Outlook, iCloud, Fastmail, Yahoo, IMAP, Gmail fallback).
+    let Ok(Some(sent)) = ctx.store.folder_by_role(&account.id, FolderRole::Sent) else {
+        return;
+    };
+    let Ok(latest_rows) = ctx.store.page("folder_id = ?", crate::p![sent.id], None, 1) else {
+        return;
+    };
+    let Some(latest) = latest_rows.first() else {
+        return;
+    };
+    let sent_id_key = format!("sig_auto_sent_id:{id}");
+    let sent_at_key = format!("sig_auto_sent_at:{id}");
+    if meta_i64(ctx, &sent_id_key) == latest.id {
+        return;
+    }
+    if now - meta_i64(ctx, &sent_at_key) < SIG_AUTO_SENT_COOLDOWN_MS {
+        return;
+    }
+    let _ = ctx.store.meta_set(&sent_id_key, &latest.id.to_string());
+    let _ = ctx.store.meta_set(&sent_at_key, &now.to_string());
+
+    if let Ok(Some(sig)) = extract_signature_from_sent(ctx, &account.id, 10, 2).await {
+        let Ok((mut fresh, _)) = load(ctx, id) else {
+            return;
+        };
+        if fresh.signature.is_none()
+            && ctx
+                .store
+                .meta_get(&format!("sig_user_set:{id}"))
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            fresh.signature = Some(sig);
+            fresh.signature_source = Some("sent_mail".into());
+            account = fresh;
+            if ctx.store.update_account(&account, None).is_ok() {
+                ctx.broadcast_changed();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +971,7 @@ mod tests {
             },
             notify: None,
             signature: None,
+            signature_sync: None,
         });
         assert_eq!(gmail.incoming.host, "imap.gmail.com");
         assert_eq!(gmail.incoming.port, 993);
@@ -629,6 +996,7 @@ mod tests {
             },
             notify: None,
             signature: None,
+            signature_sync: None,
         });
         assert_eq!(ms.incoming.host, "outlook.office365.com");
         assert_eq!(ms.outgoing.host, "smtp.office365.com");

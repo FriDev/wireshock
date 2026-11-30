@@ -5135,6 +5135,50 @@ textarea {
   align-items: center;
   gap: 10px;
 }
+.sig-provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+}
+.sig-provider-row .set-text {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.sig-provider-row .set-label {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+.sig-provider-row p {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.sig-provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.sig-reauth-callout {
+  margin: 0;
+}
+.sig-reauth-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex: 1;
+}
 .sig-toolbar {
   display: flex;
   align-items: center;

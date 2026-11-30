@@ -37,6 +37,7 @@ pub const STANDARD_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     auto_saves_sent: false,
     deduplicates_all_mail: false,
     supports_gmail_raw_search: false,
+    native_signature_api: false,
 };
 
 pub static STANDARD_IMAP: ImapProvider = ImapProvider {

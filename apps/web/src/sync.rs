@@ -186,6 +186,28 @@ pub async fn detect_signature(account_id: &str) -> Result<DetectedSignature, Str
     .map_err(|e| e.message())
 }
 
+pub async fn sync_signature(
+    app: App,
+    account_id: &str,
+    req: SyncSignatureRequest,
+) -> Result<SyncSignatureResponse, String> {
+    let resp = api::post::<_, SyncSignatureResponse>(
+        &format!("/api/accounts/{}/sync-signature", api::enc(account_id)),
+        &req,
+    )
+    .await
+    .map_err(|e| e.message())?;
+    let acc = resp.account.clone();
+    app.accounts.update(|l| {
+        if let Some(x) = l.iter_mut().find(|x| x.id == acc.id) {
+            *x = acc.clone();
+        }
+        l.sort_by_key(|a| a.sort_order);
+    });
+    idb_put("accounts", std::slice::from_ref(&acc)).await;
+    Ok(resp)
+}
+
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------

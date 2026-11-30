@@ -81,7 +81,7 @@ function usage() {
 }
 const COLORS = ["#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6", "#8B5CF6"];
 
-const ACC_F = ["id", "email", "display_name", "color", "provider", "protocol", "auth_kind", "incoming", "outgoing", "username", "status", "notify", "signature", "sort_order", "last_sync_at", "created_at"];
+const ACC_F = ["id", "email", "display_name", "color", "provider", "protocol", "auth_kind", "incoming", "outgoing", "username", "status", "notify", "signature", "signature_sync", "signature_source", "sort_order", "last_sync_at", "created_at"];
 const FOL_F = ["id", "account_id", "path", "name", "delimiter", "role", "unread", "total", "selectable"];
 const SUM_F = ["id", "account_id", "folder_id", "thread_id", "from", "to", "cc", "subject", "snippet", "date", "flags", "has_attachments", "category", "size"];
 const pickF = (o, f) => { const r = {}; for (const k of f) r[k] = clone(o[k] === undefined ? null : o[k]); return r; };
@@ -117,13 +117,13 @@ function recount(fid) {
 const ACCS = {
   work: { id: "acc_demo_work", email: "alex.rivera@kestrelworks.example", display_name: "Alex Rivera", color: "#1D6BF3", provider: "other", protocol: "imap", auth_kind: "password",
     incoming: { host: "imap.kestrelworks.example", port: 993, security: "tls" }, outgoing: { host: "smtp.kestrelworks.example", port: 465, security: "tls" },
-    notify: "people", signature: "Alex Rivera\nSenior Product Designer · Kestrel Works", custom: ["Clients"] },
+    notify: "people", signature: "Alex Rivera\nSenior Product Designer · Kestrel Works", signature_sync: false, signature_source: "sent_mail", custom: ["Clients"] },
   personal: { id: "acc_demo_personal", email: "alex.rivera.demo@gmail.com", display_name: "Alex Rivera", color: "#06B6D4", provider: "gmail", protocol: "imap", auth_kind: "gmail_oauth",
     incoming: { host: "imap.gmail.com", port: 993, security: "tls" }, outgoing: { host: "smtp.gmail.com", port: 465, security: "tls" },
-    notify: "all", signature: null, custom: ["Receipts", "Travel"] },
+    notify: "all", signature: "<b>Alex Rivera</b><br>alex.rivera.demo@gmail.com", signature_sync: true, signature_source: "gmail_api", custom: ["Receipts", "Travel"] },
   studio: { id: "acc_demo_studio", email: "alex@fernhillstudio.example", display_name: "Alex · Fernhill Studio", color: "#F59E0B", provider: "other", protocol: "imap", auth_kind: "password",
     incoming: { host: "mail.fernhillstudio.example", port: 993, security: "tls" }, outgoing: { host: "mail.fernhillstudio.example", port: 587, security: "starttls" },
-    notify: "people", signature: "Alex Rivera\nFernhill Studio — brand & product design\nfernhillstudio.example", custom: ["Clients", "Invoices"] },
+    notify: "people", signature: "Alex Rivera\nFernhill Studio — brand & product design\nfernhillstudio.example", signature_sync: false, signature_source: "sent_mail", custom: ["Clients", "Invoices"] },
 };
 Object.values(ACCS).forEach((a, i) => {
   const { custom, ...rest } = a;
@@ -1141,8 +1141,34 @@ function route(method, path, rawBody) {
   }
   if ((m = p.match(/^\/api\/accounts\/([^/]+)\/detect-signature$/)) && method === "POST") {
     const acc = accounts.get(decodeURIComponent(m[1])) || fail(404, "not_found", "Account not found");
-    const sig = acc.signature || `${acc.display_name || "Alex Rivera"}\nSent from ${acc.email}`;
-    return ok({ signature: sig, source: "sent_mail" });
+    const isGmail = acc.auth_kind === "gmail_oauth";
+    const sig = acc.signature || (isGmail ? `<b>${acc.display_name || "Alex Rivera"}</b><br>${acc.email}` : `${acc.display_name || "Alex Rivera"}\nSent from ${acc.email}`);
+    return ok({ signature: sig, source: isGmail ? "gmail_api" : "sent_mail" });
+  }
+  if ((m = p.match(/^\/api\/accounts\/([^/]+)\/sync-signature$/)) && method === "POST") {
+    const acc = accounts.get(decodeURIComponent(m[1])) || fail(404, "not_found", "Account not found");
+    const req = parseBody(rawBody) || {};
+    const canSync = acc.auth_kind === "gmail_oauth";
+    if (typeof req.enabled === "boolean") {
+      acc.signature_sync = req.enabled && canSync;
+      if (!req.enabled && req.push_signature === undefined) {
+        acc.$seq = ++seq; changed();
+        return ok({ account: accOut(acc), source: null, pulled: false, pushed: false, needs_reauth: false, notice: null });
+      }
+    }
+    if (typeof req.push_signature === "string") {
+      const val = req.push_signature.trim();
+      acc.signature = val || null;
+      const pushed = Boolean(acc.signature_sync && canSync);
+      acc.signature_source = acc.signature ? (pushed ? "gmail_api" : "manual") : null;
+      acc.$seq = ++seq; changed();
+      return ok({ account: accOut(acc), source: acc.signature_source, pulled: false, pushed, needs_reauth: false, notice: null });
+    }
+    const pulledSig = acc.signature || (canSync ? `<b>${acc.display_name || "Alex Rivera"}</b><br>${acc.email}` : `${acc.display_name || "Alex Rivera"}\n${acc.email}`);
+    acc.signature = pulledSig;
+    acc.signature_source = canSync ? "gmail_api" : "sent_mail";
+    acc.$seq = ++seq; changed();
+    return ok({ account: accOut(acc), source: acc.signature_source, pulled: true, pushed: false, needs_reauth: false, notice: null });
   }
   if ((m = p.match(/^\/api\/messages\/(\d+)$/)) && method === "GET") return ok(detail(Number(m[1])));
   if ((m = p.match(/^\/api\/messages\/(\d+)\/invite$/)) && method === "GET") return ok(demoInvite(Number(m[1])));
@@ -1262,7 +1288,7 @@ function createAccount(b, welcome) {
   const acc = {
     id, email: String(b.email).trim(), display_name: b.display_name || String(b.email).split("@")[0], color: b.color || nextColor(), provider: b.provider || "other",
     protocol: b.protocol || "imap", auth_kind: ["gmail_oauth", "microsoft_oauth"].includes(b.credentials.type) ? b.credentials.type : "password", incoming: clone(b.incoming), outgoing: clone(b.outgoing),
-    username: b.username || b.email, status: { type: "ok" }, notify: b.notify || "people", signature: null, sort_order: sort, last_sync_at: Date.now(), created_at: Date.now(), $seq: ++seq,
+    username: b.username || b.email, status: { type: "ok" }, notify: b.notify || "people", signature: null, signature_sync: b.credentials.type === "gmail_oauth", signature_source: null, sort_order: sort, last_sync_at: Date.now(), created_at: Date.now(), $seq: ++seq,
   };
   accounts.set(id, acc);
   makeFolders(id, acc.provider);
@@ -1293,7 +1319,11 @@ function setStatus(acc, status) {
 
 function updateAccount(acc, b) {
   for (const k of ["display_name", "color", "notify", "sort_order", "incoming", "outgoing", "username"]) if (b[k] !== undefined && b[k] !== null) acc[k] = clone(b[k]);
-  if ("signature" in b) acc.signature = typeof b.signature === "string" && b.signature.trim() ? b.signature : null;
+  if ("signature" in b) {
+    acc.signature = typeof b.signature === "string" && b.signature.trim() ? b.signature : null;
+    acc.signature_source = acc.signature ? "manual" : null;
+  }
+  if (typeof b.signature_sync === "boolean") acc.signature_sync = b.signature_sync && acc.auth_kind === "gmail_oauth";
   acc.$seq = ++seq;
   if (b.credentials && acc.status.type !== "ok") setStatus(acc, { type: "ok" });
 }

@@ -231,9 +231,24 @@ pub struct Account {
     pub status: AccountStatus,
     pub notify: NotifyMode,
     pub signature: Option<String>,
+    /// Keep this account's signature in sync with the mail provider when
+    /// supported (e.g. Gmail SendAs API).
+    #[serde(default)]
+    pub signature_sync: bool,
+    /// Origin of the stored signature (`"gmail_api"`, `"sent_mail"`, `"manual"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_source: Option<String>,
     pub sort_order: i32,
     pub last_sync_at: Option<UnixMs>,
     pub created_at: UnixMs,
+}
+
+impl Account {
+    /// True when the provider exposes a native API to sync signatures
+    /// (currently Gmail OAuth via Gmail `users.settings.sendAs`).
+    pub fn supports_provider_signature_sync(&self) -> bool {
+        self.auth_kind == AuthKind::GmailOauth
+    }
 }
 
 /// Credentials as entered by the user. Never returned by the API except in
@@ -278,6 +293,8 @@ pub struct NewAccount {
     pub notify: Option<NotifyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sync: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -337,6 +354,8 @@ pub struct UpdateAccount {
     pub notify: Option<NotifyMode>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option::deserialize")]
     pub signature: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sync: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort_order: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -814,6 +833,37 @@ pub struct DetectedSignature {
     pub source: Option<String>,
 }
 
+/// `POST /api/accounts/:id/sync-signature`
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SyncSignatureRequest {
+    /// When set, enables or disables ongoing provider signature sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// When set, saves this signature locally and pushes it to the provider if supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SyncSignatureResponse {
+    pub account: Account,
+    /// Where the synced signature came from (`"gmail_api"`, `"sent_mail"`, `"manual"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// True if a signature was pulled from the provider or Sent mail.
+    #[serde(default)]
+    pub pulled: bool,
+    /// True if the signature was pushed to the provider API.
+    #[serde(default)]
+    pub pushed: bool,
+    /// True if pushing failed due to missing OAuth write scope (user should reconnect).
+    #[serde(default)]
+    pub needs_reauth: bool,
+    /// Optional human-readable note for the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 /// `POST /api/messages/recategorize`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecategorizeResponse {
@@ -1032,5 +1082,31 @@ mod tests {
         let j = serde_json::to_string(&req).unwrap();
         let back: BatchActionRequest = serde_json::from_str(&j).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn account_signature_sync_backwards_compat() {
+        let legacy_json = r##"{
+            "id": "acc_1",
+            "email": "user@gmail.com",
+            "display_name": "Alex",
+            "color": "#1D6BF3",
+            "provider": "gmail",
+            "protocol": "imap",
+            "auth_kind": "gmail_oauth",
+            "incoming": {"host": "imap.gmail.com", "port": 993, "security": "tls"},
+            "outgoing": {"host": "smtp.gmail.com", "port": 465, "security": "tls"},
+            "username": "user@gmail.com",
+            "status": {"type": "ok"},
+            "notify": "people",
+            "signature": null,
+            "sort_order": 0,
+            "last_sync_at": null,
+            "created_at": 100
+        }"##;
+        let acc: Account = serde_json::from_str(legacy_json).unwrap();
+        assert!(!acc.signature_sync);
+        assert_eq!(acc.signature_source, None);
+        assert!(acc.supports_provider_signature_sync());
     }
 }

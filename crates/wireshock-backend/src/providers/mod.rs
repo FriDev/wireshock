@@ -57,6 +57,30 @@ pub struct ProviderCapabilities {
     pub deduplicates_all_mail: bool,
     /// Supports native Gmail `X-GM-RAW` search queries when advertised.
     pub supports_gmail_raw_search: bool,
+    /// Supports reading/writing signatures via a native provider API (when OAuth is used).
+    pub native_signature_api: bool,
+}
+
+/// Result of pulling a signature from a native provider API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderSignatureResult {
+    /// Provider API returned a non-empty signature.
+    Found { html: String, source: &'static str },
+    /// Provider API succeeded and reported an empty/unset signature.
+    Empty,
+    /// Provider does not expose a signature API, or credentials don't support it.
+    Unavailable,
+}
+
+/// Result of pushing a signature update back to a native provider API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushSignatureOutcome {
+    /// Signature updated on the provider.
+    Pushed,
+    /// Provider does not expose a signature write API.
+    Unsupported,
+    /// Provider rejected write due to missing OAuth scope; user should reconnect.
+    NeedsReauth(String),
 }
 
 /// Remote mutation executed by [`MailProvider::execute_actions`].
@@ -282,6 +306,27 @@ pub trait MailProvider: Sync {
         criteria: &ProviderSearch<'_>,
         results: &RefCell<&mut Vec<MsgRow>>,
     ) -> Result<bool, SyncError>;
+
+    /// Pull the account's signature from a native provider API when available.
+    async fn fetch_provider_signature(
+        &self,
+        _ctx: &TenantCtx,
+        _account: &Account,
+        _creds: &AccountCredentials,
+    ) -> Result<ProviderSignatureResult, SyncError> {
+        Ok(ProviderSignatureResult::Unavailable)
+    }
+
+    /// Push a signature update back to a native provider API when available.
+    async fn push_provider_signature(
+        &self,
+        _ctx: &TenantCtx,
+        _account: &Account,
+        _creds: &AccountCredentials,
+        _signature_html: &str,
+    ) -> Result<PushSignatureOutcome, SyncError> {
+        Ok(PushSignatureOutcome::Unsupported)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +434,8 @@ mod tests {
             status: AccountStatus::Ok,
             notify: NotifyMode::People,
             signature: None,
+            signature_sync: false,
+            signature_source: None,
             sort_order: 0,
             last_sync_at: None,
             created_at: 0,

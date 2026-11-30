@@ -515,7 +515,8 @@ pub fn signature_body_html(raw: &str) -> String {
         || trimmed.contains("<u")
         || trimmed.contains("<a ")
         || trimmed.contains("<span")
-        || trimmed.contains("<table");
+        || trimmed.contains("<table")
+        || trimmed.contains("<img");
     if looks_html {
         sanitize_rich_html(trimmed)
     } else {

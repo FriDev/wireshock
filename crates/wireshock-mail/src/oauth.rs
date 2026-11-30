@@ -10,6 +10,13 @@ use base64::Engine;
 pub const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GMAIL_SCOPE: &str = "https://mail.google.com/";
+/// Scope required by Gmail API `users.settings.sendAs.patch` to push signature
+/// edits back to Gmail (`get`/`list` already work with `GMAIL_SCOPE`).
+pub const GMAIL_SETTINGS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
+/// Combined scope requested during Gmail OAuth consent so new and re-authorized
+/// accounts can both read mail/signatures and push signature updates.
+pub const GMAIL_AUTH_SCOPES: &str =
+    "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic";
 
 /// SASL XOAUTH2 initial client response, base64 encoded:
 /// `base64("user=" + user + "\x01auth=Bearer " + token + "\x01\x01")`.
@@ -18,7 +25,7 @@ pub fn xoauth2(user: &str, access_token: &str) -> String {
         .encode(format!("user={user}\x01auth=Bearer {access_token}\x01\x01"))
 }
 
-fn enc(s: &str) -> String {
+pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -33,7 +40,7 @@ fn enc(s: &str) -> String {
 pub fn form_encode(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -108,7 +115,7 @@ pub const MICROSOFT_MAIL_SCOPES: &str =
 
 /// `tenant` is "common", "consumers", "organizations" or a tenant id/domain.
 pub fn microsoft_authority(tenant: &str) -> String {
-    format!("https://login.microsoftonline.com/{}/oauth2/v2.0", enc(tenant))
+    format!("https://login.microsoftonline.com/{}/oauth2/v2.0", url_encode(tenant))
 }
 
 pub fn microsoft_token_url(tenant: &str) -> String {

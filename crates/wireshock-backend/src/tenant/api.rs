@@ -94,6 +94,10 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         }
         (Method::POST, ["accounts", id, "reauth"]) => json(&accounts::reauth(&ctx, id).await?),
         (Method::POST, ["accounts", id, "detect-signature"]) => json(&accounts::detect_signature(&ctx, id).await?),
+        (Method::POST, ["accounts", id, "sync-signature"]) => {
+            let r: SyncSignatureRequest = req.json().unwrap_or_default();
+            json(&accounts::sync_signature(&ctx, id, r).await?)
+        }
 
         // -- sync / changes ----------------------------------------------------------
         (Method::GET, ["changes"]) => {

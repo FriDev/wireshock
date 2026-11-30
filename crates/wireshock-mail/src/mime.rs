@@ -1333,69 +1333,298 @@ pub fn categorize_summary(from: &Address, subject: &str, list_unsubscribe: Optio
     categorize(&h)
 }
 
+/// Convert a stored signature (plain text or rich HTML) into HTML suitable for
+/// provider APIs (such as Gmail `users.settings.sendAs`) that expect HTML.
+pub fn signature_to_html(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let looks_html = ["<br", "<p", "<div", "<b", "<strong", "<i", "<em", "<u", "<a ", "<span", "<table", "<img"]
+        .iter()
+        .any(|t| lower.contains(t));
+    if looks_html {
+        trimmed.to_string()
+    } else {
+        let mut out = String::with_capacity(trimmed.len() + 16);
+        for ch in trimmed.replace("\r\n", "\n").replace('\r', "\n").chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\n' => out.push_str("<br>"),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+}
+
+/// True when `plain` is only a default mobile/client promo footer (e.g.
+/// "Sent from my iPhone", "Get Outlook for iOS") rather than a user's real
+/// signature, so Sent-folder scanning keeps looking for an actual signature.
+fn is_boilerplate_signature(plain: &str) -> bool {
+    let norm: String = plain
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let stripped = norm.trim_end_matches(['.', '!', ' ']);
+    const BOILERPLATE: &[&str] = &[
+        "sent from my iphone",
+        "sent from my ipad",
+        "sent from my ipod",
+        "sent from my apple watch",
+        "sent from my galaxy",
+        "sent from my android",
+        "sent from my mobile",
+        "sent from mail for windows",
+        "sent from mail for windows 10",
+        "sent from outlook for ios",
+        "sent from outlook for android",
+        "get outlook for ios",
+        "get outlook for android",
+        "sent with proton mail secure email",
+        "sent with protonmail secure email",
+        "sent with proton mail",
+        "sent with protonmail",
+        "sent from yahoo mail on android",
+        "sent from yahoo mail for iphone",
+        "sent from yahoo mail on ios",
+        "sent from aol mobile mail",
+    ];
+    if BOILERPLATE.contains(&stripped) {
+        return true;
+    }
+    // Mobile footers sometimes include a trailing URL like "Get Outlook for iOS <https://aka.ms/...>"
+    for prefix in [
+        "get outlook for ios",
+        "get outlook for android",
+        "sent from outlook for ios",
+        "sent from outlook for android",
+        "sent with proton mail",
+        "sent with protonmail",
+    ] {
+        if let Some(rest) = stripped.strip_prefix(prefix) {
+            let r = rest.trim();
+            if r.is_empty()
+                || r.starts_with("http://")
+                || r.starts_with("https://")
+                || r.starts_with("<http://")
+                || r.starts_with("<https://")
+                || r.starts_with("(http://")
+                || r.starts_with("(https://")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Slice an HTML body to the sender's own written portion, excluding quoted
+/// reply/forward containers so we never extract another person's signature.
+fn strip_quoted_html(html: &str) -> &str {
+    let b = html.as_bytes();
+    let mut cutoff = html.len();
+    for marker in [
+        b"gmail_quote".as_slice(),
+        b"divrplyfwdmsg",
+        b"appendonsend",
+        b"yahoo_quoted",
+        b"protonmail_quote",
+        b"<blockquote",
+    ] {
+        if let Some(pos) = find_ci(b, 0, marker) {
+            let start = if marker.starts_with(b"<") {
+                pos
+            } else {
+                html[..pos].rfind('<').unwrap_or(pos)
+            };
+            cutoff = cutoff.min(start);
+        }
+    }
+    &html[..cutoff]
+}
+
+/// Check whether an opening HTML tag's attribute slice contains `attr="...val..."`
+/// (exact value for `id`/`data-*`, whitespace-delimited token for `class`).
+fn tag_has_attr(tag_slice: &str, attr: &str, val: &str, is_class: bool) -> bool {
+    let b = tag_slice.as_bytes();
+    let needle = attr.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = find_ci(b, i, needle) {
+        // Must be preceded by whitespace (not part of another attribute name).
+        let prev_ok = pos > 0 && b[pos - 1].is_ascii_whitespace();
+        let after = pos + needle.len();
+        if prev_ok {
+            let mut k = after;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < b.len() && b[k] == b'=' {
+                k += 1;
+                while k < b.len() && b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < b.len() {
+                    let (v_start, v_end) = if b[k] == b'"' || b[k] == b'\'' {
+                        let q = b[k];
+                        let s = k + 1;
+                        let e = b[s..].iter().position(|&c| c == q).map(|p| s + p).unwrap_or(b.len());
+                        (s, e)
+                    } else {
+                        let s = k;
+                        let e = b[s..]
+                            .iter()
+                            .position(|&c| c.is_ascii_whitespace() || c == b'>' || c == b'/')
+                            .map(|p| s + p)
+                            .unwrap_or(b.len());
+                        (s, e)
+                    };
+                    let raw_val = &tag_slice[v_start..v_end];
+                    if is_class {
+                        if raw_val.split_whitespace().any(|tok| tok.eq_ignore_ascii_case(val)) {
+                            return true;
+                        }
+                    } else if raw_val.trim().eq_ignore_ascii_case(val) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = after;
+    }
+    false
+}
+
+/// Extract inner HTML of the balanced element starting at `<` byte offset `open`.
+fn extract_element_inner(html: &str, open: usize) -> Option<&str> {
+    let b = html.as_bytes();
+    let (tag, self_close, content_start) = parse_tag(b, open);
+    if tag.is_empty() || self_close || content_start > b.len() {
+        return None;
+    }
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}");
+    let mut depth = 1usize;
+    let mut k = content_start;
+    while k < b.len() {
+        let next_close = find_ci(b, k, close_pat.as_bytes());
+        let next_open = find_ci(b, k, open_pat.as_bytes()).filter(|&o| {
+            b.get(o + open_pat.len())
+                .is_some_and(|ch| !ch.is_ascii_alphanumeric())
+        });
+        match (next_open, next_close) {
+            (Some(o), Some(cl)) if o < cl => {
+                let (_, sc, after) = parse_tag(b, o);
+                if !sc {
+                    depth += 1;
+                }
+                k = after.max(o + open_pat.len());
+            }
+            (_, Some(cl)) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&html[content_start..cl]);
+                }
+                let (_, _, after) = parse_tag(b, cl);
+                k = after.max(cl + close_pat.len());
+            }
+            (_, None) => break,
+        }
+    }
+    None
+}
+
+fn clean_extracted_html_sig(inner: &str) -> Option<String> {
+    let mut s = inner.trim();
+    // Strip leading Gmail/RFC/WireShock "-- " prefix wrappers.
+    for prefix in [
+        "-- <br>",
+        "-- <br/>",
+        "-- <br />",
+        "--<br>",
+        "--<br/>",
+        "--<br />",
+        "-- \n",
+        "--\n",
+    ] {
+        if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = s[prefix.len()..].trim();
+        }
+    }
+    if s.is_empty() || s.len() > 12_000 {
+        return None;
+    }
+    let plain = html_to_plain(s).trim().to_string();
+    if plain.is_empty() || plain.len() > 1000 || is_boilerplate_signature(&plain) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 /// Best-effort signature extraction from a user's sent message (HTML or plain text).
-/// Recognizes Gmail (`.gmail_signature`), Outlook (`#Signature`), WireShock (`.ws-sig`),
-/// Apple Mail, and RFC 3676 `-- \n` signature delimiters.
+/// Recognizes Gmail (`.gmail_signature`), Outlook (`#Signature`, `#x_Signature`,
+/// `#owa-signature`, `#ms-outlook-mobile-signature`), Apple Mail / iCloud
+/// (`.AppleMailSignature`), Proton Mail (`.protonmail_signature_block-user`),
+/// Thunderbird (`.moz-signature`), Zoho, Spark, Superhuman, Yahoo, Fastmail,
+/// WireShock (`.ws-sig`), and RFC 3676 `-- \n` delimiters while ignoring quoted
+/// reply blocks and default mobile boilerplate footers.
 pub fn extract_signature(html: Option<&str>, text: Option<&str>) -> Option<String> {
     if let Some(h) = html {
-        for marker in [
-            "class=\"gmail_signature\"",
-            "class='gmail_signature'",
-            "data-smartmail=\"gmail_signature\"",
-            "class=\"ws-sig\"",
-            "class='ws-sig'",
-            "id=\"Signature\"",
-            "id=\"signature\"",
-            "class=\"AppleMailSignature\"",
-        ] {
-            if let Some(pos) = h.find(marker) {
-                // Walk back to the opening `<` of that element.
-                if let Some(open) = h[..pos].rfind('<') {
-                    let b = h.as_bytes();
-                    let (tag, _, content_start) = parse_tag(b, open);
-                    if !tag.is_empty() && content_start <= b.len() {
-                        let open_pat = format!("<{tag}");
-                        let close_pat = format!("</{tag}");
-                        let mut depth = 1usize;
-                        let mut k = content_start;
-                        let mut end = None;
-                        while k < b.len() {
-                            let next_close = find_ci(b, k, close_pat.as_bytes());
-                            let next_open = find_ci(b, k, open_pat.as_bytes()).filter(|&o| {
-                                b.get(o + open_pat.len()).is_some_and(|ch| !ch.is_ascii_alphanumeric())
-                            });
-                            match (next_open, next_close) {
-                                (Some(o), Some(cl)) if o < cl => {
-                                    depth += 1;
-                                    k = o + open_pat.len();
-                                }
-                                (_, Some(cl)) => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        end = Some(cl);
-                                        break;
-                                    }
-                                    let (_, _, after) = parse_tag(b, cl);
-                                    k = after;
-                                }
-                                (_, None) => break,
-                            }
-                        }
-                        if let Some(cl) = end {
-                            let inner = h[content_start..cl].trim();
-                            let plain = html_to_plain(inner).trim().to_string();
-                            if !plain.is_empty() && plain.len() <= 1000 && inner.len() <= 8000 {
-                                // Strip leading "-- <br>" if WireShock's own wrapper was matched.
-                                let cleaned = inner
-                                    .strip_prefix("-- <br>")
-                                    .or_else(|| inner.strip_prefix("--<br>"))
-                                    .unwrap_or(inner)
-                                    .trim();
-                                if !cleaned.is_empty() {
-                                    return Some(cleaned.to_string());
-                                }
-                            }
-                        }
+        let own = strip_quoted_html(h);
+        let b = own.as_bytes();
+        // Ordered from most specific provider markers to generic class/id names.
+        const RULES: &[(&str, &str, bool)] = &[
+            ("class", "gmail_signature", true),
+            ("data-smartmail", "gmail_signature", false),
+            ("class", "ws-sig", true),
+            ("id", "Signature", false),
+            ("id", "x_Signature", false),
+            ("id", "owa-signature", false),
+            ("id", "ms-outlook-mobile-signature", false),
+            ("class", "ms-outlook-mobile-signature", true),
+            ("class", "AppleMailSignature", true),
+            ("id", "AppleMailSignature", false),
+            ("data-smartmail", "apple_mail_signature", false),
+            ("class", "protonmail_signature_block-user", true),
+            ("class", "moz-signature", true),
+            ("class", "zmail_signature", true),
+            ("id", "zoho_signature", false),
+            ("class", "spark-signature", true),
+            ("id", "spark-signature", false),
+            ("class", "sh-sig", true),
+            ("class", "yahoo_signature", true),
+            ("data-smartmail", "signature", false),
+            ("data-test-id", "signature", false),
+            ("class", "signature", true),
+        ];
+        for &(attr, val, is_class) in RULES {
+            let mut search_from = 0;
+            while let Some(pos) = find_ci(b, search_from, val.as_bytes()) {
+                search_from = pos + val.len();
+                let Some(open) = own[..pos].rfind('<') else {
+                    continue;
+                };
+                // Make sure `pos` is inside the opening tag (before its `>`).
+                let Some(tag_end_rel) = own[open..].find('>') else {
+                    continue;
+                };
+                let tag_end = open + tag_end_rel + 1;
+                if pos >= tag_end {
+                    continue;
+                }
+                let tag_slice = &own[open..tag_end];
+                if !tag_has_attr(tag_slice, attr, val, is_class) {
+                    continue;
+                }
+                if let Some(inner) = extract_element_inner(own, open) {
+                    if let Some(cleaned) = clean_extracted_html_sig(inner) {
+                        return Some(cleaned);
                     }
                 }
             }
@@ -1405,6 +1634,13 @@ pub fn extract_signature(html: Option<&str>, text: Option<&str>) -> Option<Strin
         let normalized = t.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<&str> = normalized.lines().collect();
         for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('>')
+                || SEPARATOR_LINES.iter().any(|s| trimmed.to_lowercase().starts_with(s))
+                || is_reply_header_line(trimmed, lines.get(i + 1).copied())
+            {
+                break;
+            }
             if *line == "-- " || *line == "--" {
                 let mut sig_lines = Vec::new();
                 for (j, next) in lines.iter().enumerate().skip(i + 1) {
@@ -1418,7 +1654,7 @@ pub fn extract_signature(html: Option<&str>, text: Option<&str>) -> Option<Strin
                     sig_lines.push(*next);
                 }
                 let sig = sig_lines.join("\n").trim().to_string();
-                if !sig.is_empty() && sig.len() <= 1000 {
+                if !sig.is_empty() && sig.len() <= 1000 && !is_boilerplate_signature(&sig) {
                     return Some(sig);
                 }
             }
@@ -2297,5 +2533,56 @@ List-Unsubscribe: <https://lists.example.org/unsub>\r\nX-Mailman-Version: 2.1.29
     #[test]
     fn crlf_normalization() {
         assert_eq!(crlf("a\nb\r\nc\rd\r"), "a\r\nb\r\nc\r\nd\r\n");
+    }
+
+    #[test]
+    fn extract_signature_providers_and_isolation() {
+        // Gmail multi-class & data-smartmail
+        let gmail = r#"<div>Hi there</div><div dir="ltr" class="foo gmail_signature" data-smartmail="gmail_signature"><b>Alex Rivera</b><br>Acme Corp</div>"#;
+        assert_eq!(
+            extract_signature(Some(gmail), None).as_deref(),
+            Some("<b>Alex Rivera</b><br>Acme Corp")
+        );
+
+        // Outlook Web / New Outlook with quoted reply below (#divRplyFwdMsg)
+        let outlook = r#"<div>Sounds good!</div><div id="Signature"><div>Jordan Lee</div><div>VP Engineering</div></div><div id="divRplyFwdMsg"><div class="gmail_signature">Other Person</div></div>"#;
+        assert_eq!(
+            extract_signature(Some(outlook), None).as_deref(),
+            Some("<div>Jordan Lee</div><div>VP Engineering</div>")
+        );
+
+        // Must NOT steal another sender's signature from inside a quoted reply!
+        let reply_no_own_sig = r#"<div>Thanks!</div><div class="gmail_quote"><div class="gmail_signature">Colleague Name</div></div>"#;
+        assert_eq!(extract_signature(Some(reply_no_own_sig), None), None);
+
+        // Proton Mail user signature (ignoring promo block)
+        let proton = r#"<div>Hello</div><div class="protonmail_signature_block"><div class="protonmail_signature_block-user">Sam Patel<br>Design</div><div class="protonmail_signature_block-proton">Sent with Proton Mail secure email.</div></div>"#;
+        assert_eq!(
+            extract_signature(Some(proton), None).as_deref(),
+            Some("Sam Patel<br>Design")
+        );
+
+        // Thunderbird moz-signature with leading "-- <br>"
+        let tb = r#"<p>Hi</p><div class="moz-signature">-- <br>Chris<br>Ops</div>"#;
+        assert_eq!(extract_signature(Some(tb), None).as_deref(), Some("Chris<br>Ops"));
+
+        // Skip default mobile boilerplate so scanning keeps looking
+        let iphone = r#"<div>On my way</div><div id="ms-outlook-mobile-signature">Get Outlook for iOS</div>"#;
+        assert_eq!(extract_signature(Some(iphone), None), None);
+        assert_eq!(
+            extract_signature(None, Some("Quick note\n\n-- \nSent from my iPhone\n")),
+            None
+        );
+
+        // Plain-text RFC 3676 signature stops before quoted text
+        let plain = "Hey,\nSounds great.\n\n-- \nTaylor\nCEO\n\n> -- \n> Someone Else\n";
+        assert_eq!(extract_signature(None, Some(plain)).as_deref(), Some("Taylor\nCEO"));
+    }
+
+    #[test]
+    fn signature_to_html_preserves_html_and_escapes_plain() {
+        assert_eq!(signature_to_html("<b>Alex</b><br>Co"), "<b>Alex</b><br>Co");
+        assert_eq!(signature_to_html("Alex & Co\n<Founder>"), "Alex &amp; Co<br>&lt;Founder&gt;");
+        assert_eq!(signature_to_html("   "), "");
     }
 }

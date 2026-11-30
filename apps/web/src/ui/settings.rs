@@ -412,7 +412,7 @@ fn SignaturesSection() -> impl IntoView {
                 <h2>"Signatures"</h2>
                 <span class="sig-sync-pill">{icon("check")}"Synced across devices"</span>
             </div>
-            <p class="set-intro">"Create a rich or plain-text signature for each account, preview how it appears in outgoing mail, or import your existing signature from Sent mail."</p>
+            <p class="set-intro">"WireShock automatically pulls existing signatures from Gmail, Outlook, and your Sent mail whenever possible. Edit or preview each account's signature below, or sync directly with your provider when available."</p>
             <Show when=move || app.accounts.with(|a| a.is_empty())>
                 <div class="set-card empty-card"><p>"Add an account first to configure its signature."</p></div>
             </Show>
@@ -438,10 +438,12 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
     let html_mode = RwSignal::new(false);
     let saving = RwSignal::new(false);
     let detecting = RwSignal::new(false);
+    let provider_syncing = RwSignal::new(false);
+    let reauth_notice = RwSignal::new(None::<String>);
     let rich_ref = NodeRef::<html::Div>::new();
     let preview_ref = NodeRef::<html::Div>::new();
 
-    // Live remote sync: update editor if another device changes this account's signature while untouched.
+    // Live remote sync: update editor if another device or provider sync changes this account's signature while untouched.
     Effect::new(move |_| {
         if let Some(acc) = acc_memo.get() {
             let remote = acc.signature.unwrap_or_default();
@@ -506,19 +508,131 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
 
     let save = move || {
         saving.set(true);
+        reauth_notice.set(None);
         let id = id_sv.get_value();
         let val = draft_val.get_untracked().trim().to_string();
+        let should_push = acc_memo
+            .get_untracked()
+            .is_some_and(|a| a.signature_sync && a.supports_provider_signature_sync());
         spawn_local(async move {
-            match sync::update_account(app, &id, UpdateAccount { signature: Some(Some(val.clone())), ..Default::default() }).await {
-                Ok(updated) => {
-                    let s = updated.signature.unwrap_or_default();
-                    saved_val.set(s.clone());
-                    draft_val.set(s);
-                    app.toast_ok("Signature saved & synced");
+            if should_push {
+                match sync::sync_signature(
+                    app,
+                    &id,
+                    SyncSignatureRequest {
+                        enabled: None,
+                        push_signature: Some(val),
+                    },
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let s = resp.account.signature.unwrap_or_default();
+                        saved_val.set(s.clone());
+                        draft_val.set(s.clone());
+                        if let Some(el) = rich_ref.get_untracked() {
+                            el.set_inner_html(&signature_body_html(&s));
+                        }
+                        if resp.pushed {
+                            app.toast_ok("Signature saved & synced with Gmail");
+                        } else if resp.needs_reauth {
+                            reauth_notice.set(resp.notice.clone());
+                            app.toast("Saved in WireShock — reconnect Google to also update Gmail.");
+                        } else if let Some(msg) = resp.notice {
+                            app.toast(msg);
+                        } else {
+                            app.toast_ok("Signature saved & synced");
+                        }
+                    }
+                    Err(e) => app.toast_err(format!("Couldn't save signature: {e}")),
                 }
-                Err(e) => app.toast_err(format!("Couldn't save signature: {e}")),
+            } else {
+                match sync::update_account(app, &id, UpdateAccount { signature: Some(Some(val)), ..Default::default() }).await {
+                    Ok(updated) => {
+                        let s = updated.signature.unwrap_or_default();
+                        saved_val.set(s.clone());
+                        draft_val.set(s);
+                        app.toast_ok("Signature saved & synced");
+                    }
+                    Err(e) => app.toast_err(format!("Couldn't save signature: {e}")),
+                }
             }
             saving.set(false);
+        });
+    };
+
+    let toggle_provider_sync = move |enabled: bool| {
+        provider_syncing.set(true);
+        reauth_notice.set(None);
+        let id = id_sv.get_value();
+        spawn_local(async move {
+            match sync::sync_signature(
+                app,
+                &id,
+                SyncSignatureRequest {
+                    enabled: Some(enabled),
+                    push_signature: None,
+                },
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let s = resp.account.signature.unwrap_or_default();
+                    saved_val.set(s.clone());
+                    draft_val.set(s.clone());
+                    if let Some(el) = rich_ref.get_untracked() {
+                        el.set_inner_html(&signature_body_html(&s));
+                    }
+                    if !enabled {
+                        app.toast("Provider signature sync turned off");
+                    } else if resp.pulled {
+                        let via = if resp.source.as_deref() == Some("gmail_api") {
+                            "Gmail"
+                        } else {
+                            "Sent mail"
+                        };
+                        app.toast_ok(format!("Synced signature from {via}"));
+                    } else if let Some(msg) = resp.notice {
+                        app.toast(msg);
+                    } else {
+                        app.toast_ok("Provider signature sync turned on");
+                    }
+                }
+                Err(e) => app.toast_err(format!("Couldn't update signature sync: {e}")),
+            }
+            provider_syncing.set(false);
+        });
+    };
+
+    let sync_now = move |_| {
+        provider_syncing.set(true);
+        reauth_notice.set(None);
+        let id = id_sv.get_value();
+        spawn_local(async move {
+            match sync::sync_signature(app, &id, SyncSignatureRequest::default()).await {
+                Ok(resp) => {
+                    let s = resp.account.signature.unwrap_or_default();
+                    saved_val.set(s.clone());
+                    draft_val.set(s.clone());
+                    if let Some(el) = rich_ref.get_untracked() {
+                        el.set_inner_html(&signature_body_html(&s));
+                    }
+                    if resp.pulled {
+                        let via = if resp.source.as_deref() == Some("gmail_api") {
+                            "Gmail"
+                        } else {
+                            "Sent mail"
+                        };
+                        app.toast_ok(format!("Signature pulled from {via}"));
+                    } else if let Some(msg) = resp.notice {
+                        app.toast(msg);
+                    } else {
+                        app.toast("Signature is up to date");
+                    }
+                }
+                Err(e) => app.toast_err(format!("Couldn't sync signature: {e}")),
+            }
+            provider_syncing.set(false);
         });
     };
 
@@ -533,11 +647,18 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
                         if let Some(el) = rich_ref.get_untracked() {
                             el.set_inner_html(&signature_body_html(&sig));
                         }
-                        app.toast_ok("Signature imported from Sent mail — review the preview and click Save.");
+                        let from = if res.source.as_deref() == Some("gmail_api") {
+                            "Gmail"
+                        } else {
+                            "Sent mail"
+                        };
+                        app.toast_ok(format!(
+                            "Signature pulled from {from} — review the preview and click Save."
+                        ));
                     }
                     None => app.toast("No signature found in recent Sent messages."),
                 },
-                Err(e) => app.toast_err(format!("Couldn't import signature: {e}")),
+                Err(e) => app.toast_err(format!("Couldn't pull signature: {e}")),
             }
             detecting.set(false);
         });
@@ -547,19 +668,77 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
         {move || {
             let Some(acc) = acc_memo.get() else { return ().into_any() };
             let from_line = if acc.display_name.is_empty() { acc.email.clone() } else { format!("{} <{}>", acc.display_name, acc.email) };
+            let can_provider_sync = acc.supports_provider_signature_sync();
+            let sig_sync_on = acc.signature_sync;
+            let sig_source = acc.signature_source.clone();
+            let has_sent = acc.protocol != Protocol::Pop3;
+            let provider_name = provider_label(acc.provider);
+            let switch_id = format!("sig-sync-{}", acc.id);
+            let status_text = move || {
+                if dirty.get() {
+                    "Unsaved"
+                } else if saved_val.get().trim().is_empty() {
+                    "None"
+                } else if can_provider_sync && sig_sync_on {
+                    "Synced with Gmail"
+                } else {
+                    match sig_source.as_deref() {
+                        Some("gmail_api") => "From Gmail",
+                        Some("sent_mail") => "From Sent mail",
+                        _ => "Synced",
+                    }
+                }
+            };
             view! {
                 <div class="set-card sig-card">
                     <div class="sig-card-head">
                         {dot(acc.color.clone())}
                         <div class="acc-id">
                             <strong>{if acc.display_name.is_empty() { acc.email.clone() } else { acc.display_name.clone() }}</strong>
-                            <span class="muted">{acc.email.clone()}</span>
+                            <span class="muted">{acc.email.clone()}" · "{provider_name}</span>
                         </div>
                         <span class="status" class:ok=move || !dirty.get() && !saved_val.get().trim().is_empty()
                               class:warn=move || dirty.get()>
-                            {move || if dirty.get() { "Unsaved" } else if saved_val.get().trim().is_empty() { "None" } else { "Synced" }}
+                            {status_text}
                         </span>
                     </div>
+
+                    {can_provider_sync.then(|| view! {
+                        <div class="sig-provider-row">
+                            <div class="set-text">
+                                <label class="set-label" for=switch_id.clone()>"Sync with Gmail"</label>
+                                <p>"Automatically pull your Gmail signature and push edits back to Gmail."</p>
+                            </div>
+                            <div class="sig-provider-actions">
+                                <button type="button" class="btn ghost sm"
+                                    disabled=move || provider_syncing.get() || saving.get()
+                                    on:click=sync_now>
+                                    {icon("refresh")}{move || if provider_syncing.get() { "Syncing…" } else { "Sync now" }}
+                                </button>
+                                <input id=switch_id type="checkbox" role="switch" class="switch"
+                                    disabled=move || provider_syncing.get()
+                                    prop:checked=sig_sync_on
+                                    on:change=move |ev| toggle_provider_sync(event_target_checked(&ev)) />
+                            </div>
+                        </div>
+                    })}
+
+                    {move || reauth_notice.get().map(|msg| view! {
+                        <div class="callout sig-reauth-callout">
+                            {icon("alert")}
+                            <div class="sig-reauth-body">
+                                <span>{msg}</span>
+                                <button type="button" class="btn sm" on:click=move |_| {
+                                    let id = id_sv.get_value();
+                                    spawn_local(async move {
+                                        if let Err(e) = sync::reconnect(app, &id).await {
+                                            app.toast_err(e);
+                                        }
+                                    });
+                                }>{icon("refresh")}"Reconnect Google"</button>
+                            </div>
+                        </div>
+                    })}
 
                     <div class="sig-toolbar">
                         <Show when=move || !html_mode.get()>
@@ -572,9 +751,11 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
                             </div>
                         </Show>
                         <div class="sig-toolbar-right">
-                            <button type="button" class="btn ghost sm" disabled=move || detecting.get() on:click=detect>
-                                {icon("wand")}{move || if detecting.get() { "Scanning Sent…" } else { "Import from Sent" }}
-                            </button>
+                            {(!can_provider_sync && has_sent).then(|| view! {
+                                <button type="button" class="btn ghost sm" disabled=move || detecting.get() on:click=detect>
+                                    {icon("wand")}{move || if detecting.get() { "Scanning Sent…" } else { "Pull from Sent" }}
+                                </button>
+                            })}
                             <button type="button" class="btn ghost sm" on:click=move |_| html_mode.update(|m| *m = !*m)>
                                 {move || if html_mode.get() { "Visual editor" } else { "HTML / Plain" }}
                             </button>
@@ -622,7 +803,7 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
                             }
                         }>"Clear"</button>
                         <button type="button" class="btn primary sm" disabled=move || saving.get() || !dirty.get() on:click=move |_| save()>
-                            {icon("check")}{move || if saving.get() { "Saving…" } else { "Save & sync" }}
+                            {icon("check")}{move || if saving.get() { "Saving…" } else if can_provider_sync && sig_sync_on { "Save & sync with Gmail" } else { "Save & sync" }}
                         </button>
                     </div>
                 </div>
