@@ -1889,10 +1889,186 @@ textarea:focus {
 .atts {
   list-style: none;
   padding: 0;
-  margin: 16px 0 0;
+  margin: 16px 0 0 -48px;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* Calendar invitation RSVP card */
+.invite-card {
+  margin: 4px 0 14px -48px;
+  border-radius: var(--r);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+}
+.invite-card.cancelled {
+  border-color: color-mix(in srgb, var(--danger, #e11d48) 30%, var(--border));
+}
+.invite-top {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  flex-wrap: wrap;
+}
+.invite-cal {
+  flex: none;
+  width: 46px;
+  height: 48px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--raised);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  line-height: 1;
+}
+.invite-cal.ic-only {
+  color: var(--accent-text);
+}
+.invite-cal-mon {
+  width: 100%;
+  padding: 3px 0 2px;
+  text-align: center;
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  background: var(--accent);
+  color: #fff;
+}
+.invite-cal-day {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  font-weight: 750;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.invite-info {
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.invite-title {
+  font-size: 15px;
+  font-weight: 660;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+.invite-when {
+  font-size: 13.5px;
+  font-weight: 520;
+  color: var(--text);
+}
+.invite-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.invite-loc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+.invite-join {
+  flex: none;
+  text-decoration: none;
+}
+.invite-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--raised);
+}
+.invite-prompt {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.invite-rsvp {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.rsvp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+.rsvp-btn .i {
+  width: 14px;
+  height: 14px;
+}
+.rsvp-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.rsvp-btn.accept:hover,
+.rsvp-btn.accept.active {
+  background: color-mix(in srgb, #10b981 16%, transparent);
+  border-color: #10b981;
+  color: #047857;
+}
+[data-theme="dark"] .rsvp-btn.accept:hover,
+[data-theme="dark"] .rsvp-btn.accept.active {
+  color: #34d399;
+}
+.rsvp-btn.maybe:hover,
+.rsvp-btn.maybe.active {
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  border-color: #f59e0b;
+  color: #b45309;
+}
+[data-theme="dark"] .rsvp-btn.maybe:hover,
+[data-theme="dark"] .rsvp-btn.maybe.active {
+  color: #fbbf24;
+}
+.rsvp-btn.decline:hover,
+.rsvp-btn.decline.active {
+  background: color-mix(in srgb, #ef4444 15%, transparent);
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+[data-theme="dark"] .rsvp-btn.decline:hover,
+[data-theme="dark"] .rsvp-btn.decline.active {
+  color: #f87171;
+}
+.invite-cancelled-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--danger, #dc2626);
+}
+.invite-cancelled-badge .i {
+  width: 15px;
+  height: 15px;
 }
 .att {
   display: flex;
@@ -3581,7 +3757,9 @@ textarea:focus {
     display: none;
   }
   .html-wrap,
-  .images-bar {
+  .images-bar,
+  .atts,
+  .invite-card {
     margin-left: 0;
   }
   .reply-row {

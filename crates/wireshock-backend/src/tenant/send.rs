@@ -383,6 +383,131 @@ pub async fn save_draft(ctx: &Rc<TenantCtx>, req: SaveDraftRequest) -> ApiResult
     Ok(resp)
 }
 
+/// `POST /api/messages/:id/rsvp` — send an RFC 5546 / RFC 6047 iTIP `METHOD:REPLY`
+/// calendar response (`Accept`, `Maybe`/`Tentative`, or `Decline`) to the event organizer.
+pub async fn rsvp(ctx: &Rc<TenantCtx>, id: i64, req: RsvpRequest) -> ApiResult<RsvpResponse> {
+    if req.status == RsvpStatus::NeedsAction {
+        return Err(ApiErr::bad_request("Choose Accept, Maybe, or Decline"));
+    }
+    let row = ctx
+        .store
+        .message(id)?
+        .ok_or_else(|| ApiErr::not_found("Message"))?;
+    let arow = ctx
+        .store
+        .account_row(&row.account_id)?
+        .ok_or_else(|| ApiErr::not_found("Account"))?;
+    let account = arow
+        .account()
+        .ok_or_else(|| ApiErr::internal("corrupt account"))?;
+    let creds = session::load_creds(ctx, &arow)?;
+
+    let raw = super::messages::fetch_raw(ctx, &row).await?;
+    let parsed = mime::parse_message(&raw);
+    let target_part = req.part_id.as_deref().or_else(|| {
+        parsed
+            .invite
+            .as_ref()
+            .map(|i| i.part_id.as_str())
+            .or_else(|| {
+                parsed
+                    .attachments
+                    .iter()
+                    .find(|a| {
+                        a.mime_type == "text/calendar"
+                            || a.mime_type == "application/ics"
+                            || a.filename.to_ascii_lowercase().ends_with(".ics")
+                    })
+                    .map(|a| a.part_id.as_str())
+            })
+    });
+    let Some(part_id) = target_part else {
+        return Err(ApiErr::bad_request("This message does not contain a calendar invitation"));
+    };
+    let (_, _, ics_bytes) = mime::extract_part(&raw, part_id)
+        .ok_or_else(|| ApiErr::not_found("Calendar attachment"))?;
+    let ics_text = String::from_utf8_lossy(&ics_bytes);
+
+    let from = Address {
+        name: (!account.display_name.trim().is_empty()).then(|| account.display_name.clone()),
+        email: account.email.clone(),
+    };
+    let fallback_org = row.from_addr();
+    let now = now_ms();
+    let built = wireshock_mail::ical::build_reply_ics(
+        &ics_text,
+        &from,
+        req.status,
+        now,
+        Some(&fallback_org),
+    )
+    .map_err(ApiErr::bad_request)?;
+
+    if !is_plausible_email(&built.organizer.email) {
+        return Err(ApiErr::bad_request("Organizer email address is invalid"));
+    }
+
+    let (in_reply_to, references) = reply_headers(ctx, &row);
+    let domain = email_domain(&account.email).unwrap_or_else(|| "wireshock.local".into());
+    let (reply_raw, _) = mime::build_calendar_reply(
+        &from,
+        &built.organizer,
+        &built.subject,
+        &built.plain_body,
+        &built.ics,
+        in_reply_to.as_deref(),
+        &references,
+        &domain,
+        now,
+    );
+
+    let rcpts = vec![built.organizer.email.clone()];
+    match ctx
+        .env
+        .with_timeout(25_000, deliver(ctx, &account, &creds, &reply_raw, &rcpts))
+        .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(e)) => return Err(e.into()),
+        None => return Err(ApiErr::connection_failed("SMTP server timed out")),
+    }
+
+    // Update cached MessageDetail's attendee status so reopening reflects the RSVP immediately.
+    if let Some(json) = ctx.store.body(id)? {
+        if let Ok(mut d) = serde_json::from_str::<MessageDetail>(&json) {
+            if let Some(inv) = d.invite.as_mut() {
+                if let Some(att) = inv
+                    .attendees
+                    .iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&account.email))
+                {
+                    att.status = req.status;
+                } else {
+                    inv.attendees.push(CalendarAttendee {
+                        email: account.email.clone(),
+                        name: from.name.clone(),
+                        status: req.status,
+                    });
+                }
+                if let Ok(updated) = serde_json::to_string(&d) {
+                    let _ = ctx.store.put_body(id, &updated, updated.len());
+                }
+            }
+        }
+    }
+
+    let c = ctx.clone();
+    ctx.spawn(async move {
+        after_send(c, account, creds, reply_raw, Some(id), None).await;
+    });
+
+    Ok(RsvpResponse {
+        ok: true,
+        status: req.status,
+        organizer: built.organizer.email,
+    })
+}
+
 /// Deliver due scheduled messages (called from the alarm).
 pub async fn run_scheduled(ctx: &Rc<TenantCtx>, deadline: i64) {
     let due = ctx.store.due_scheduled(now_ms()).unwrap_or_default();

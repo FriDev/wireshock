@@ -400,26 +400,34 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
       }
     }
   }
+  // Heuristic: emails that paint their own backgrounds keep a light "paper";
+  // simple ones adopt the app's colors so they read well in dark mode.
+  const designed = /bgcolor\s*=|background(-color)?\s*:|<table/i.test(raw);
+  const adapt = dark && !designed;
+
   doc.querySelectorAll("style").forEach((s) => {
     if (!allowRemote && /url\(\s*['"]?\s*(https?:)?\/\//i.test(s.textContent)) {
       remote++;
       s.textContent = s.textContent.replace(/url\(\s*['"]?\s*(https?:)?\/\/[^)]*\)/gi, "none");
     }
     s.textContent = s.textContent.replace(/@import[^;]+;/gi, "");
+    // When rendering on a light background (Light theme or Dark-mode paper card),
+    // disable `@media (prefers-color-scheme: dark)` rules inside the email so an
+    // OS dark theme cannot trigger light-gray/white text on a white background.
+    if (!adapt) {
+      s.textContent = s.textContent.replace(/\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi, "(max-width: 0px)");
+    }
   });
   doc.querySelectorAll("a[href]").forEach((a) => {
     a.setAttribute("target", "_blank");
     a.setAttribute("rel", "noopener noreferrer");
   });
 
-  // Heuristic: emails that paint their own backgrounds keep a light "paper";
-  // simple ones adopt the app's colors so they read well in dark mode.
-  const designed = /bgcolor\s*=|background(-color)?\s*:|<table/i.test(raw);
-  const adapt = dark && !designed;
   const img = allowRemote ? "img-src data: blob: cid: https: http: 'self'" : "img-src data: blob: cid: 'self'";
   const csp = `default-src 'none'; ${img}; style-src 'unsafe-inline'; font-src data:; media-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'`;
+  const scheme = adapt ? "dark" : "light only";
   const base = `
-    :root{color-scheme:${adapt ? "dark" : "light"}}
+    :root{color-scheme:${scheme}}
     html,body{margin:0;padding:0;overflow-y:hidden}
     body{padding:4px 2px;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI Variable","Segoe UI",Inter,Roboto,sans-serif;
       color:${adapt ? "#ECEEF5" : "#0F1222"};background:${adapt ? "transparent" : "#FFFFFF"};word-wrap:break-word;overflow-wrap:anywhere}
@@ -433,7 +441,7 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const body = doc.body ? doc.body.innerHTML : "";
   const headStyles = Array.from(doc.head ? doc.head.querySelectorAll("style") : []).map((s) => s.outerHTML).join("");
   const bodyAttrs = doc.body ? Array.from(doc.body.attributes).filter((a) => ["bgcolor", "style", "class", "text", "link"].includes(a.name)).map((a) => `${a.name}="${a.value.replace(/"/g, "&quot;")}"`).join(" ") : "";
-  const srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style>${headStyles}</head><body ${bodyAttrs}>${body}</body></html>`;
+  const srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${scheme}"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style>${headStyles}</head><body ${bodyAttrs}>${body}</body></html>`;
   const result = { srcdoc, remote, paper: dark && designed };
   if (SRCDOC_CACHE.size >= SRCDOC_CACHE_MAX) {
     SRCDOC_CACHE.delete(SRCDOC_CACHE.keys().next().value);

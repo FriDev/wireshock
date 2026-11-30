@@ -1145,6 +1145,20 @@ function route(method, path, rawBody) {
     return ok({ signature: sig, source: "sent_mail" });
   }
   if ((m = p.match(/^\/api\/messages\/(\d+)$/)) && method === "GET") return ok(detail(Number(m[1])));
+  if ((m = p.match(/^\/api\/messages\/(\d+)\/invite$/)) && method === "GET") return ok(demoInvite(Number(m[1])));
+  if ((m = p.match(/^\/api\/messages\/(\d+)\/rsvp$/)) && method === "POST") {
+    const id = Number(m[1]);
+    const req = parseBody(rawBody) || {};
+    const inv = demoInvite(id) || fail(400, "bad_request", "No calendar invitation found");
+    const msg = msgs.get(id);
+    const acc = msg && accounts.get(msg.account_id);
+    const em = acc?.email || USER.email;
+    let att = inv.attendees.find((a) => a.email.toLowerCase() === em.toLowerCase());
+    if (att) att.status = req.status;
+    else inv.attendees.push({ email: em, name: acc?.display_name || "Alex Rivera", status: req.status });
+    demoRsvps.set(id, req.status);
+    return ok({ ok: true, status: req.status, organizer: inv.organizer?.email || msg?.from?.email || "" });
+  }
   if ((m = p.match(/^\/api\/messages\/(\d+)\/attachments\/([^/]+)$/)) && method === "GET") fail(400, "bad_request", "Use demo.attachment() for downloads");
   if ((m = p.match(/^\/api\/threads\/([^/]+)$/)) && method === "GET") {
     const tid = decodeURIComponent(m[1]);
@@ -1301,6 +1315,52 @@ function syncNow(accountId) {
 // Sync / read paths
 // ---------------------------------------------------------------------------
 
+function demoInboxCounts() {
+  const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
+  const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
+  const byAcc = new Map();
+  const ensure = (aid) => {
+    if (!byAcc.has(aid)) byAcc.set(aid, {
+      account_id: aid,
+      pinned: { total: 0, unread: 0 },
+      people: { total: 0, unread: 0 },
+      notification: { total: 0, unread: 0 },
+      newsletter: { total: 0, unread: 0 },
+    });
+    return byAcc.get(aid);
+  };
+  const inboxThreads = new Map();
+  const pinnedThreads = new Map();
+  const sorted = [...msgs.values()].sort((a, b) => b.date - a.date);
+  for (const m of sorted) {
+    const k = `${m.account_id}\0${m.thread_id}`;
+    const u = !m.flags.seen;
+    if (m.flags.flagged && !hidden.has(m.folder_id)) {
+      const p = pinnedThreads.get(k);
+      if (p) p.unread ||= u;
+      else pinnedThreads.set(k, { aid: m.account_id, unread: u });
+    }
+    if (inboxes.has(m.folder_id)) {
+      const t = inboxThreads.get(k);
+      if (t) { t.unread ||= u; t.flagged ||= m.flags.flagged; }
+      else inboxThreads.set(k, { aid: m.account_id, cat: m.category || "people", unread: u, flagged: m.flags.flagged });
+    }
+  }
+  for (const t of inboxThreads.values()) {
+    if (t.flagged) continue;
+    const e = ensure(t.aid);
+    const b = t.cat === "notification" ? e.notification : t.cat === "newsletter" ? e.newsletter : e.people;
+    b.total++;
+    if (t.unread) b.unread++;
+  }
+  for (const p of pinnedThreads.values()) {
+    const e = ensure(p.aid);
+    e.pinned.total++;
+    if (p.unread) e.pinned.unread++;
+  }
+  return { accounts: [...byAcc.values()] };
+}
+
 function changesSince(since, limit, bootstrap = false) {
   const cur = cursor();
   const empty = { accounts: [], folders: [], messages: [], deleted_accounts: [], deleted_folders: [], deleted_messages: [] };
@@ -1324,6 +1384,7 @@ function changesSince(since, limit, bootstrap = false) {
       messages: out,
       deleted_accounts: [], deleted_folders: [], deleted_messages: [],
       settings: clone(settings),
+      inbox_counts: demoInboxCounts(),
     };
   }
   const s = since === 0 ? 0 : since - EPOCH;
@@ -1338,6 +1399,7 @@ function changesSince(since, limit, bootstrap = false) {
     deleted_accounts: t.filter((x) => x.kind === "account").map((x) => x.ref),
     deleted_folders: t.filter((x) => x.kind === "folder").map((x) => x.ref),
     deleted_messages: t.filter((x) => x.kind === "message").map((x) => x.ref),
+    inbox_counts: more ? undefined : demoInboxCounts(),
   };
 }
 
@@ -1370,11 +1432,40 @@ function messagePage(q) {
   return { messages: page.map(sum), next_before: list.length > limit ? page[page.length - 1].date : null };
 }
 
+const demoRsvps = new Map();
+function demoInvite(id) {
+  const m = msgs.get(id), b = m && bodies.get(m.id);
+  if (!m || !b) return null;
+  const cal = (b.attachments || []).find((a) => a.mime_type === "text/calendar" || /\.ics$/i.test(a.filename || ""));
+  if (!cal) return null;
+  const ev = icsInfo.get(m.id) || { title: m.subject.replace(/^Save the date: /, ""), start: m.date + 200 * DAY, end: m.date + 200 * DAY + 6 * HOUR, where: "Willowmere Gardens", org: [m.from.name, m.from.email] };
+  const acc = accounts.get(m.account_id);
+  const em = acc?.email || USER.email;
+  return {
+    part_id: String(cal.part_id),
+    method: "REQUEST",
+    uid: `${m.id}-${cal.part_id}@demo.wireshock`,
+    summary: ev.title,
+    start_ms: ev.start,
+    end_ms: ev.end,
+    all_day: false,
+    start_raw: null,
+    end_raw: null,
+    timezone: null,
+    location: ev.where || null,
+    meeting_url: null,
+    organizer: { name: ev.org[0] || null, email: ev.org[1] },
+    attendees: [{ email: em, name: acc?.display_name || "Alex Rivera", status: demoRsvps.get(id) || "needs_action" }],
+    sequence: 0,
+    cancelled: false,
+  };
+}
+
 function detail(id) {
   const m = msgs.get(id) || fail(404, "not_found", "Message not found");
   const b = bodies.get(id);
   return { summary: sum(m), message_id_header: b.message_id_header, in_reply_to: b.in_reply_to, references: clone(b.references), reply_to: clone(b.reply_to), bcc: clone(b.bcc),
-    text: b.text, html: b.html, attachments: b.attachments.map(({ data, ...a }) => clone(a)), list_unsubscribe: b.list_unsubscribe };
+    text: b.text, html: b.html, attachments: b.attachments.map(({ data, ...a }) => clone(a)), list_unsubscribe: b.list_unsubscribe, invite: demoInvite(id) };
 }
 
 // ---------------------------------------------------------------------------

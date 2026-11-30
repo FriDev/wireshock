@@ -17,6 +17,9 @@ pub fn Sidebar() -> impl IntoView {
     let total_unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Inbox).map(|x| x.unread).sum::<u32>()));
     let role_unread = move |r: FolderRole| app.folders.with(|f| f.values().filter(|x| x.role == r).map(|x| x.unread).sum::<u32>());
     let pinned_count = Memo::new(move |_| {
+        if let Some(c) = app.category_count(None, router::InboxCategory::Pinned) {
+            return c.total as usize;
+        }
         app.messages.with(|m| {
             let mut threads = HashSet::new();
             for x in m.values() {

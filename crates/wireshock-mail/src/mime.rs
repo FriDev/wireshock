@@ -25,7 +25,7 @@ use mail_builder::headers::message_id::MessageId as BMessageId;
 use mail_builder::mime::{BodyPart, MimePart};
 use mail_builder::MessageBuilder;
 use mail_parser::{AddressList, Charset, Headers, MessageParser, MessagePart, MessageRef, PartKind};
-use wireshock_types::{Address, Attachment, Category};
+use wireshock_types::{Address, Attachment, CalendarInvite, Category};
 
 /// Maximum snippet length in characters.
 pub const SNIPPET_CHARS: usize = 200;
@@ -60,6 +60,7 @@ pub struct ParsedMessage {
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
     pub snippet: String,
+    pub invite: Option<CalendarInvite>,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +322,7 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
     let html = if html_parts.is_empty() { None } else { Some(html_parts.join("\n")) };
 
     let mut attachments = Vec::new();
+    let mut invite = None;
     for s in sections(root) {
         if s.depth != 0 || s.part.is_multipart() || is_body_candidate(&s.part) {
             continue;
@@ -329,11 +331,22 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
         let content_id = part_content_id(&p);
         let explicit_attachment = disposition_is_attachment(&p);
         let inline = content_id.is_some() && !explicit_attachment && !p.is_message();
-        let filename = part_filename(&p).unwrap_or_else(|| default_filename(&s.id, &part_mime_type(&p)));
+        let mime_type = part_mime_type(&p);
+        let filename = part_filename(&p).unwrap_or_else(|| default_filename(&s.id, &mime_type));
+        if invite.is_none()
+            && (mime_type == "text/calendar"
+                || mime_type == "application/ics"
+                || filename.to_ascii_lowercase().ends_with(".ics"))
+        {
+            let text = p.text().map(|t| t.into_owned()).unwrap_or_else(|| {
+                String::from_utf8_lossy(&p.decoded()).into_owned()
+            });
+            invite = crate::ical::parse_invite(&text, &s.id);
+        }
         attachments.push(Attachment {
             part_id: s.id,
             filename,
-            mime_type: part_mime_type(&p),
+            mime_type,
             size: p.decoded_len().min(u32::MAX as usize) as u32,
             inline,
             content_id,
@@ -347,7 +360,7 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
         _ => String::new(),
     };
 
-    ParsedMessage { headers, text, html, attachments, snippet }
+    ParsedMessage { headers, text, html, attachments, snippet, invite }
 }
 
 fn default_filename(part_id: &str, mime: &str) -> String {
@@ -1584,6 +1597,96 @@ fn build_message_inner(msg: &OutgoingMessage<'_>, include_bcc: bool) -> (Vec<u8>
         );
     }
     b = b.body(main);
+    let raw = b.write_to_vec().unwrap_or_default();
+    (raw, message_id)
+}
+
+/// Build an RFC 6047 calendar RSVP email (`text/calendar; method=REPLY` inside
+/// `multipart/alternative` plus an `invite.ics` attachment so Google Calendar,
+/// Outlook/Microsoft 365, Apple iCloud, and Fastmail all recognize the reply).
+#[allow(clippy::too_many_arguments)]
+pub fn build_calendar_reply(
+    from: &Address,
+    organizer: &Address,
+    subject: &str,
+    plain_body: &str,
+    reply_ics: &str,
+    in_reply_to: Option<&str>,
+    references: &[String],
+    message_id_domain: &str,
+    date: i64,
+) -> (Vec<u8>, String) {
+    let counter = MESSAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h = Fnv64::new();
+    h.field(&date.to_le_bytes())
+        .field(from.email.as_bytes())
+        .field(organizer.email.as_bytes())
+        .field(subject.as_bytes())
+        .field(reply_ics.as_bytes());
+    let hash = h.finish();
+    let domain = {
+        let d = message_id_domain.trim().trim_start_matches('@');
+        if d.is_empty() || d.contains(['<', '>', ' ', '@']) {
+            "wireshock.local".to_string()
+        } else {
+            d.to_ascii_lowercase()
+        }
+    };
+    let message_id = format!("{hash:016x}.{counter:x}@{domain}");
+    let boundary = |n: u64| {
+        format!(
+            "=_ws{:016x}{n}",
+            fnv1a64(&[hash.to_le_bytes(), counter.to_le_bytes()].concat()) ^ n
+        )
+    };
+
+    let mut b = MessageBuilder::new()
+        .from(baddr(from))
+        .to(baddr(organizer))
+        .date(BDate::new(date.div_euclid(1000)))
+        .message_id(message_id.clone())
+        .subject(subject.to_string());
+
+    let irt = in_reply_to.and_then(clean_id);
+    if let Some(ref i) = irt {
+        b = b.in_reply_to(BMessageId::new(i.clone()));
+    }
+    let mut refs: Vec<String> = references.iter().filter_map(|r| clean_id(r)).collect();
+    if let Some(ref i) = irt {
+        if !refs.iter().any(|r| r == i) {
+            refs.push(i.clone());
+        }
+    }
+    if !refs.is_empty() {
+        b = b.references(BMessageId::from(refs));
+    }
+
+    let text_part = MimePart::new(
+        BContentType::new("text/plain").attribute("charset", "utf-8"),
+        BodyPart::Text(crlf(plain_body).into()),
+    );
+    let cal_part = MimePart::new(
+        BContentType::new("text/calendar")
+            .attribute("charset", "utf-8")
+            .attribute("method", "REPLY"),
+        BodyPart::Text(crlf(reply_ics).into()),
+    );
+    let alt = MimePart::new(
+        BContentType::new("multipart/alternative").attribute("boundary", boundary(1)),
+        BodyPart::Multipart(vec![text_part, cal_part]),
+    );
+    let att_part = MimePart::new(
+        BContentType::new("application/ics").attribute("name", "invite.ics"),
+        BodyPart::Text(base64_lines(crlf(reply_ics).as_bytes()).into()),
+    )
+    .transfer_encoding("base64")
+    .attachment("invite.ics");
+
+    let mixed = MimePart::new(
+        BContentType::new("multipart/mixed").attribute("boundary", boundary(2)),
+        BodyPart::Multipart(vec![alt, att_part]),
+    );
+    b = b.body(mixed);
     let raw = b.write_to_vec().unwrap_or_default();
     (raw, message_id)
 }

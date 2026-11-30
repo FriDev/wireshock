@@ -142,6 +142,15 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let id = parse_id(id)?;
             json(&messages::detail(&ctx, id).await?)
         }
+        (Method::GET, ["messages", id, "invite"]) => {
+            let id = parse_id(id)?;
+            json(&messages::invite(&ctx, id).await?)
+        }
+        (Method::POST, ["messages", id, "rsvp"]) => {
+            let id = parse_id(id)?;
+            let r: RsvpRequest = req.json()?;
+            json(&send::rsvp(&ctx, id, r).await?)
+        }
         (Method::GET, ["messages", id, "attachments", part]) => {
             let id = parse_id(id)?;
             let inline = q.get("inline").map(|v| v == "1" || v == "true").unwrap_or(false);

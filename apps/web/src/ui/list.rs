@@ -513,11 +513,21 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         }
     }
 
+    let account_scope = match mailbox {
+        Mailbox::Account(aid) => Some(aid.as_str()),
+        _ => None,
+    };
+
     let make_bundle = |sec: u8, category: InboxCategory, list: &[Row]| -> Option<Item> {
-        if list.is_empty() {
+        let srv = app.category_count(account_scope, category);
+        let local_unread = list.iter().filter(|r| r.unread).count();
+        let (count, unread) = match srv {
+            Some(c) => ((c.total as usize).max(list.len()), c.unread as usize),
+            None => (list.len(), local_unread),
+        };
+        if count == 0 {
             return None;
         }
-        let unread = list.iter().filter(|r| r.unread).count();
         let latest_date = list.first().map(|r| r.date).unwrap_or(0);
         let mut names: Vec<String> = Vec::with_capacity(4);
         for r in list.iter() {
@@ -530,7 +540,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
             }
         }
         let latest_subj = list.first().map(|r| r.subject.as_str()).unwrap_or("");
-        let preview = if names.len() == 1 && !latest_subj.is_empty() {
+        let preview = if names.is_empty() {
+            "Open to view messages".to_string()
+        } else if names.len() == 1 && !latest_subj.is_empty() {
             format!("{} — {}", names[0], latest_subj)
         } else if !latest_subj.is_empty() {
             format!("{} · {}", names.join(", "), latest_subj)
@@ -541,7 +553,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         Some(Item::Bundle {
             sec,
             category,
-            count: list.len(),
+            count,
             unread,
             preview,
             latest_date,
@@ -657,7 +669,46 @@ pub fn MailList() -> impl IntoView {
             mailbox_title(app, &ctx.mailbox.get())
         }
     });
-    let unread = Memo::new(move |_| ctx.items.with(|it| it.iter().filter(|i| matches!(i, Item::Row(r) if r.unread)).count()));
+    let loaded_unread = Memo::new(move |_| {
+        ctx.items.with(|it| it.iter().filter(|i| matches!(i, Item::Row(r) if r.unread)).count())
+    });
+    // Authoritative unread total for the active mailbox/category (from server
+    // folder counts & inbox_counts) so infinite scrolling never inflates it.
+    let unread = Memo::new(move |_| {
+        if !ctx.query.get().is_empty() || app.list_filter.get() != ListFilter::All {
+            return loaded_unread.get();
+        }
+        match ctx.mailbox.get() {
+            Mailbox::All => app.folders.with(|f| {
+                f.values()
+                    .filter(|x| x.role == FolderRole::Inbox)
+                    .map(|x| x.unread as usize)
+                    .sum()
+            }),
+            Mailbox::Account(ref aid) => app.folders.with(|f| {
+                f.values()
+                    .filter(|x| x.role == FolderRole::Inbox && &x.account_id == aid)
+                    .map(|x| x.unread as usize)
+                    .sum()
+            }),
+            Mailbox::Folder(fid) => app.folders.with(|f| f.get(&fid).map(|x| x.unread as usize).unwrap_or(0)),
+            Mailbox::Role(role) => app.folders.with(|f| {
+                f.values()
+                    .filter(|x| x.role == role || (role == FolderRole::Archive && x.role == FolderRole::All))
+                    .map(|x| x.unread as usize)
+                    .sum()
+            }),
+            Mailbox::Pinned => app
+                .category_count(None, InboxCategory::Pinned)
+                .map(|c| c.unread as usize)
+                .unwrap_or_else(|| loaded_unread.get()),
+            Mailbox::Category { ref account, category } => app
+                .category_count(account.as_deref(), category)
+                .map(|c| c.unread as usize)
+                .unwrap_or_else(|| loaded_unread.get()),
+            Mailbox::Search(_) => loaded_unread.get(),
+        }
+    });
     let search_open = RwSignal::new(false);
     let search_ref = NodeRef::<html::Input>::new();
 
@@ -771,8 +822,8 @@ pub fn MailList() -> impl IntoView {
                         let can_arch = matches!(cat, InboxCategory::Notification | InboxCategory::Newsletter);
                         view! {
                             <div class="cat-head-actions">
-                                <Show when=move || { unread.get() > 0 }>
-                                    <button class="sec-markall" title="Mark all as read" on:click=move |_| {
+                                <Show when=move || { loaded_unread.get() > 0 }>
+                                    <button class="sec-markall" title="Mark loaded messages as read" on:click=move |_| {
                                         let unread_ids: Vec<MessageId> = ctx
                                             .rows()
                                             .into_iter()
@@ -781,7 +832,11 @@ pub fn MailList() -> impl IntoView {
                                             .collect();
                                         sync::act(app, unread_ids, MessageAction::MarkRead);
                                     }>
-                                        {icon("check-all")}<span>{move || format!("Read {}", unread.get())}</span>
+                                        {icon("check-all")}<span>{move || {
+                                            let lu = loaded_unread.get();
+                                            let tu = unread.get();
+                                            if tu > lu { "Mark read".to_string() } else { format!("Read {lu}") }
+                                        }}</span>
                                     </button>
                                 </Show>
                                 {can_arch.then(|| view! {

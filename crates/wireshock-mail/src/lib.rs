@@ -19,6 +19,7 @@
 
 pub mod autoconfig;
 pub mod error;
+pub mod ical;
 pub mod imap;
 pub mod imap_proto;
 mod io;

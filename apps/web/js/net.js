@@ -146,6 +146,19 @@ export async function downloadAttachment(messageId, partId, filename) {
   a.remove();
 }
 
+export async function fetchAttachmentText(messageId, partId) {
+  if (globalThis.__wsDemo) {
+    const m = await demo();
+    const blob = await m.attachment(messageId, partId);
+    return await blob.text();
+  }
+  const res = await fetch(`/api/messages/${messageId}/attachments/${encodeURIComponent(partId)}`, {
+    credentials: "same-origin",
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return await res.text();
+}
+
 export function saveText(filename, text, mime) {
   saveBlob(new Blob([text], { type: mime || "application/octet-stream" }), filename);
 }

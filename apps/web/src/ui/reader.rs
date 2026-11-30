@@ -637,6 +637,16 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
                     return view! { <div class="skeleton-lines"><span></span><span></span><span></span><span class="short"></span></div> }.into_any();
                 };
                 let atts: Vec<Attachment> = d.attachments.iter().filter(|a| !a.inline || a.content_id.is_none()).cloned().collect();
+                let has_ics = d.invite.is_some()
+                    || d.attachments.iter().any(|a| {
+                        a.mime_type == "text/calendar"
+                            || a.mime_type == "application/ics"
+                            || a.filename.to_ascii_lowercase().ends_with(".ics")
+                    });
+                let account_email = app
+                    .account(&d.summary.account_id)
+                    .map(|a| a.email)
+                    .unwrap_or_default();
                 let body = match d.html.clone() {
                     Some(h) if !h.trim().is_empty() => view! { <HtmlBody id html=h atts=d.attachments.clone() allow_once light_email /> }.into_any(),
                     _ => {
@@ -645,6 +655,9 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
                     }
                 };
                 view! {
+                    {has_ics.then(|| view! {
+                        <CalendarInviteCard id initial=d.invite.clone() account_email=account_email.clone() />
+                    })}
                     {body}
                     {(!atts.is_empty()).then(|| view! {
                         <ul class="atts" aria-label="Attachments">
@@ -740,5 +753,326 @@ fn HtmlBody(id: MessageId, html: String, atts: Vec<Attachment>, allow_once: RwSi
                 referrerpolicy="no-referrer"
                 prop:srcdoc=move || built.with(|b| b.0.clone())></iframe>
         </div>
+    }
+}
+
+const MONTHS_UP: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+const MONTHS_SHORT: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+fn invite_date_badge(inv: &CalendarInvite) -> Option<(&'static str, String)> {
+    if let Some(ms) = inv.start_ms {
+        let p = js::local_parts(ms as f64);
+        let m = p.get(1).copied().unwrap_or(0) as usize;
+        let d = p.get(2).copied().unwrap_or(0) as u32;
+        if (1..=12).contains(&m) && d > 0 {
+            return Some((MONTHS_UP[m - 1], d.to_string()));
+        }
+    }
+    if let Some(raw) = inv.start_raw.as_deref() {
+        if raw.len() >= 8 {
+            let m = raw[4..6].parse::<usize>().ok()?;
+            let d = raw[6..8].parse::<u32>().ok()?;
+            if (1..=12).contains(&m) && d > 0 {
+                return Some((MONTHS_UP[m - 1], d.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn fmt_raw_time(raw: &str) -> Option<String> {
+    if raw.len() < 15 || raw.as_bytes()[8] != b'T' {
+        return None;
+    }
+    let hh = raw[9..11].parse::<u32>().ok()?;
+    let mm = raw[11..13].parse::<u32>().ok()?;
+    let (h12, ampm) = match hh {
+        0 => (12, "AM"),
+        1..=11 => (hh, "AM"),
+        12 => (12, "PM"),
+        _ => (hh - 12, "PM"),
+    };
+    Some(format!("{h12}:{mm:02} {ampm}"))
+}
+
+fn invite_when(inv: &CalendarInvite) -> String {
+    if inv.all_day {
+        if let Some(ms) = inv.start_ms {
+            return format!("{} · All day", js::fmt_date(ms as f64, false));
+        }
+        return "All day".to_string();
+    }
+    if let Some(s_ms) = inv.start_ms {
+        let p = js::local_parts(s_ms as f64);
+        let wd = p
+            .get(5)
+            .copied()
+            .map(|n| WEEKDAYS_SHORT[(n.rem_euclid(7)) as usize])
+            .unwrap_or("");
+        let date = js::fmt_date(s_ms as f64, false);
+        let start_t = js::fmt_time(s_ms as f64);
+        let range = match inv.end_ms {
+            Some(e_ms) if e_ms > s_ms => format!("{start_t} – {}", js::fmt_time(e_ms as f64)),
+            _ => start_t,
+        };
+        return if wd.is_empty() {
+            format!("{date} · {range}")
+        } else {
+            format!("{wd}, {date} · {range}")
+        };
+    }
+    if let Some(raw) = inv.start_raw.as_deref() {
+        let date = if raw.len() >= 8 {
+            match (raw[4..6].parse::<usize>(), raw[6..8].parse::<u32>()) {
+                (Ok(m), Ok(d)) if (1..=12).contains(&m) => format!("{} {d}", MONTHS_SHORT[m - 1]),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let time = match (fmt_raw_time(raw), inv.end_raw.as_deref().and_then(fmt_raw_time)) {
+            (Some(s), Some(e)) => format!("{s} – {e}"),
+            (Some(s), None) => s,
+            _ => String::new(),
+        };
+        let tz = inv
+            .timezone
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(|t| format!(" ({})", t.rsplit('/').next().unwrap_or(t).replace('_', " ")))
+            .unwrap_or_default();
+        return match (date.is_empty(), time.is_empty()) {
+            (false, false) => format!("{date} · {time}{tz}"),
+            (false, true) => format!("{date}{tz}"),
+            (true, false) => format!("{time}{tz}"),
+            (true, true) => String::new(),
+        };
+    }
+    String::new()
+}
+
+fn meeting_label(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("meet.google.com") {
+        "Join Google Meet"
+    } else if lower.contains("zoom.us") {
+        "Join Zoom"
+    } else if lower.contains("teams.microsoft.com") || lower.contains("teams.live.com") {
+        "Join Teams"
+    } else if lower.contains("webex.com") {
+        "Join Webex"
+    } else {
+        "Join meeting"
+    }
+}
+
+fn load_saved_rsvp(uid: &str) -> Option<RsvpStatus> {
+    if uid.is_empty() {
+        return None;
+    }
+    let raw = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|ls| ls.get_item(&format!("wsRsvp:{uid}")).ok().flatten())?;
+    match raw.as_str() {
+        "accepted" => Some(RsvpStatus::Accepted),
+        "tentative" => Some(RsvpStatus::Tentative),
+        "declined" => Some(RsvpStatus::Declined),
+        _ => None,
+    }
+}
+
+fn save_rsvp_local(uid: &str, status: RsvpStatus) {
+    if uid.is_empty() {
+        return;
+    }
+    let v = match status {
+        RsvpStatus::Accepted => "accepted",
+        RsvpStatus::Tentative => "tentative",
+        RsvpStatus::Declined => "declined",
+        RsvpStatus::NeedsAction => return,
+    };
+    if let Some(Ok(Some(ls))) = web_sys::window().map(|w| w.local_storage()) {
+        let _ = ls.set_item(&format!("wsRsvp:{uid}"), v);
+    }
+}
+
+#[component]
+fn CalendarInviteCard(
+    id: MessageId,
+    initial: Option<CalendarInvite>,
+    account_email: String,
+) -> impl IntoView {
+    let app = app();
+    let invite = RwSignal::new(initial.clone());
+    let sending = RwSignal::new(None::<RsvpStatus>);
+    let local_status = RwSignal::new(None::<RsvpStatus>);
+    let alive = StoredValue::new(true);
+    on_cleanup(move || alive.set_value(false));
+
+    if initial.is_none() {
+        spawn_local(async move {
+            if let Some(inv) = sync::load_invite(app, id).await {
+                if alive.try_get_value() == Some(true) {
+                    invite.set(Some(inv));
+                }
+            }
+        });
+    }
+
+    let acc_email = StoredValue::new(account_email);
+
+    view! {
+        {move || {
+            let Some(inv) = invite.get() else {
+                return ().into_any();
+            };
+            let current_status = local_status
+                .get()
+                .or_else(|| {
+                    let from_ics = acc_email.with_value(|em| {
+                        inv.attendees
+                            .iter()
+                            .find(|a| a.email.eq_ignore_ascii_case(em))
+                            .map(|a| a.status)
+                    });
+                    match from_ics {
+                        Some(s) if s != RsvpStatus::NeedsAction => Some(s),
+                        _ => load_saved_rsvp(&inv.uid).or(from_ics),
+                    }
+                })
+                .unwrap_or(RsvpStatus::NeedsAction);
+            let badge = invite_date_badge(&inv);
+            let when = invite_when(&inv);
+            let org = inv.organizer.as_ref().map(display_name);
+            let loc = inv.location.as_ref().filter(|l| {
+                inv.meeting_url.as_deref() != Some(l.as_str())
+            }).cloned();
+            let meet_url = inv.meeting_url.clone();
+            let uid = inv.uid.clone();
+            let part_id = inv.part_id.clone();
+            let can_rsvp = !inv.cancelled && inv.method != "REPLY";
+
+            let respond = move |status: RsvpStatus| {
+                if sending.get_untracked().is_some() {
+                    return;
+                }
+                let uid = uid.clone();
+                let part_id = part_id.clone();
+                sending.set(Some(status));
+                spawn_local(async move {
+                    match sync::send_rsvp(app, id, Some(part_id), status).await {
+                        Ok(resp) => {
+                            save_rsvp_local(&uid, resp.status);
+                            if alive.try_get_value() == Some(true) {
+                                local_status.set(Some(resp.status));
+                                sending.set(None);
+                            }
+                            let label = match resp.status {
+                                RsvpStatus::Accepted => "Accepted",
+                                RsvpStatus::Tentative => "Responded Maybe",
+                                RsvpStatus::Declined => "Declined",
+                                RsvpStatus::NeedsAction => "Updated",
+                            };
+                            app.toast_ok(format!("{label} · sent to {}", resp.organizer));
+                        }
+                        Err(e) => {
+                            if alive.try_get_value() == Some(true) {
+                                sending.set(None);
+                            }
+                            app.toast_err(format!("Couldn't send RSVP: {e}"));
+                        }
+                    }
+                });
+            };
+
+            let status_prompt = match current_status {
+                RsvpStatus::Accepted => "Going",
+                RsvpStatus::Tentative => "Maybe",
+                RsvpStatus::Declined => "Declined",
+                RsvpStatus::NeedsAction => "Going?",
+            };
+
+            view! {
+                <div class="invite-card" class:cancelled=inv.cancelled role="region" aria-label="Calendar invitation">
+                    <div class="invite-top">
+                        {match badge {
+                            Some((mon, day)) => view! {
+                                <div class="invite-cal" aria-hidden="true">
+                                    <span class="invite-cal-mon">{mon}</span>
+                                    <span class="invite-cal-day">{day}</span>
+                                </div>
+                            }.into_any(),
+                            None => view! {
+                                <div class="invite-cal ic-only" aria-hidden="true">{icon("clock")}</div>
+                            }.into_any(),
+                        }}
+                        <div class="invite-info">
+                            <div class="invite-title">{inv.summary.clone()}</div>
+                            {(!when.is_empty()).then(|| view! {
+                                <div class="invite-when">{when}</div>
+                            })}
+                            {(org.is_some() || loc.is_some()).then(|| view! {
+                                <div class="invite-meta">
+                                    {org.map(|o| view! { <span>{format!("Organizer: {o}")}</span> })}
+                                    {loc.map(|l| view! { <span class="invite-loc">{l}</span> })}
+                                </div>
+                            })}
+                        </div>
+                        {meet_url.map(|url| {
+                            let label = meeting_label(&url);
+                            view! {
+                                <a class="btn sm primary invite-join" href=url target="_blank" rel="noopener noreferrer">
+                                    {icon("external")}<span>{label}</span>
+                                </a>
+                            }
+                        })}
+                    </div>
+                    {if inv.cancelled {
+                        view! {
+                            <div class="invite-foot">
+                                <span class="invite-cancelled-badge">{icon("x")}"This event was cancelled"</span>
+                            </div>
+                        }.into_any()
+                    } else if can_rsvp {
+                        let r_acc = respond.clone();
+                        let r_may = respond.clone();
+                        let r_dec = respond;
+                        view! {
+                            <div class="invite-foot">
+                                <span class="invite-prompt">{status_prompt}</span>
+                                <div class="invite-rsvp" role="group" aria-label="Respond to invitation">
+                                    <button type="button" class="rsvp-btn accept"
+                                        class:active=current_status == RsvpStatus::Accepted
+                                        aria-pressed=(current_status == RsvpStatus::Accepted).to_string()
+                                        disabled=move || sending.get().is_some()
+                                        on:click=move |_| r_acc(RsvpStatus::Accepted)>
+                                        {icon("check")}
+                                        <span>{move || if sending.get() == Some(RsvpStatus::Accepted) { "Sending…" } else { "Accept" }}</span>
+                                    </button>
+                                    <button type="button" class="rsvp-btn maybe"
+                                        class:active=current_status == RsvpStatus::Tentative
+                                        aria-pressed=(current_status == RsvpStatus::Tentative).to_string()
+                                        disabled=move || sending.get().is_some()
+                                        on:click=move |_| r_may(RsvpStatus::Tentative)>
+                                        <span>{move || if sending.get() == Some(RsvpStatus::Tentative) { "Sending…" } else { "Maybe" }}</span>
+                                    </button>
+                                    <button type="button" class="rsvp-btn decline"
+                                        class:active=current_status == RsvpStatus::Declined
+                                        aria-pressed=(current_status == RsvpStatus::Declined).to_string()
+                                        disabled=move || sending.get().is_some()
+                                        on:click=move |_| r_dec(RsvpStatus::Declined)>
+                                        {icon("x")}
+                                        <span>{move || if sending.get() == Some(RsvpStatus::Declined) { "Sending…" } else { "Decline" }}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        }.into_any()
+                    } else {
+                        ().into_any()
+                    }}
+                </div>
+            }.into_any()
+        }}
     }
 }

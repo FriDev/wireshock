@@ -36,6 +36,7 @@ pub fn store_detail(ctx: &TenantCtx, row: &MsgRow, raw: &[u8]) -> SqlResult<Mess
         html: p.html.clone(),
         attachments: p.attachments.clone(),
         list_unsubscribe: p.headers.list_unsubscribe.clone(),
+        invite: p.invite.clone(),
     };
     let json = serde_json::to_string(&detail).unwrap_or_default();
     ctx.store.put_body(row.id, &json, raw.len())?;
@@ -85,6 +86,23 @@ pub async fn detail(ctx: &TenantCtx, id: i64) -> ApiResult<MessageDetail> {
     let d = store_detail(ctx, &row, &raw)?;
     ctx.store.evict_bodies(ctx.cache_cap())?;
     Ok(d)
+}
+
+/// Parse (and backfill into cached `MessageDetail`) a calendar invitation for
+/// messages whose cached body predates `MessageDetail.invite`.
+pub async fn invite(ctx: &TenantCtx, id: i64) -> ApiResult<Option<CalendarInvite>> {
+    let row = ctx.store.message(id)?.ok_or_else(|| ApiErr::not_found("Message"))?;
+    if let Some(json) = ctx.store.body(id)? {
+        if let Ok(d) = serde_json::from_str::<MessageDetail>(&json) {
+            if d.invite.is_some() {
+                return Ok(d.invite);
+            }
+        }
+    }
+    let raw = fetch_raw(ctx, &row).await?;
+    let row = ctx.store.message(id)?.unwrap_or(row);
+    let d = store_detail(ctx, &row, &raw)?;
+    Ok(d.invite)
 }
 
 fn content_disposition(kind: &str, filename: &str) -> String {

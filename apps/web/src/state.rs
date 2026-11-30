@@ -164,6 +164,8 @@ pub struct App {
     /// `GET /api/info` (instance name, signup policy, public URL).
     pub server_info: RwSignal<Option<ServerInfo>>,
     pub usage: RwSignal<Option<Usage>>,
+    /// Authoritative server-computed conversation counts per Smart Inbox category & Pinned.
+    pub inbox_counts: RwSignal<InboxCounts>,
 }
 
 fn load_sidebar_collapsed() -> bool {
@@ -221,6 +223,7 @@ impl App {
             toast_seq: StoredValue::new(1),
             server_info: RwSignal::new(None),
             usage: RwSignal::new(None),
+            inbox_counts: RwSignal::new(InboxCounts::default()),
         }
     }
 
@@ -310,6 +313,30 @@ impl App {
 
     pub fn instance_name(&self) -> Option<String> {
         self.server_info.with(|i| i.as_ref().and_then(|i| i.instance_name.clone()).filter(|n| !n.trim().is_empty()))
+    }
+
+    /// Authoritative conversation counts for a Smart Inbox category or Pinned,
+    /// optionally scoped to one account. Returns `None` before counts load.
+    pub fn category_count(&self, account: Option<&str>, cat: crate::router::InboxCategory) -> Option<CategoryCount> {
+        self.inbox_counts.with(|ic| {
+            if ic.accounts.is_empty() {
+                return None;
+            }
+            let mut out = CategoryCount::default();
+            for a in &ic.accounts {
+                if account.is_some_and(|aid| a.account_id != aid) {
+                    continue;
+                }
+                let c = match cat {
+                    crate::router::InboxCategory::Pinned => a.pinned,
+                    crate::router::InboxCategory::Notification => a.notification,
+                    crate::router::InboxCategory::Newsletter => a.newsletter,
+                };
+                out.total = out.total.saturating_add(c.total);
+                out.unread = out.unread.saturating_add(c.unread);
+            }
+            Some(out)
+        })
     }
 
     pub fn clear_search(&self) {

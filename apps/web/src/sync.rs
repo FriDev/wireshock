@@ -352,6 +352,9 @@ async fn load_cache(app: App) {
     if let Some(s) = meta_get::<Settings>("settings").await {
         app.settings.set(s);
     }
+    if let Some(ic) = meta_get::<InboxCounts>("inbox_counts").await {
+        app.inbox_counts.set(ic);
+    }
     let user = meta_get::<User>("user").await;
     let cursor = meta_get::<i64>("cursor").await.unwrap_or(0);
     app.cursor.set_value(cursor);
@@ -364,7 +367,6 @@ async fn load_cache(app: App) {
     app.folders.set(folders.into_iter().map(|f| (f.id, f)).collect());
     app.messages.set(messages.into_iter().map(|m| (m.id, m)).collect());
     set_pending(app, &outbox);
-    prime_unread(app);
     spawn_local(refresh_local_drafts_count(app));
     if user.is_some() {
         app.user.set(user);
@@ -538,6 +540,7 @@ pub async fn wipe_local(app: App) {
     app.cursor.set_value(0);
     app.user.set(None);
     app.usage.set(None);
+    app.inbox_counts.set(InboxCounts::default());
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +686,10 @@ async fn apply_changes(app: App, ch: &Changes, req_epoch: u64) {
         meta_set("settings", s).await;
     }
     if !has_optimistic {
-        prime_unread(app);
+        if let Some(ic) = &ch.inbox_counts {
+            app.inbox_counts.set(ic.clone());
+            meta_set("inbox_counts", ic).await;
+        }
     }
     spawn_local(refresh_local_drafts_count(app));
     idb_put("accounts", &ch.accounts).await;
@@ -764,6 +770,70 @@ pub async fn load_body(app: App, id: MessageId) -> Result<MessageDetail, ApiErr>
     }
     cache_body(app, d.clone());
     Ok(d)
+}
+
+/// Fetch parsed calendar invite metadata for a message whose cached body predates `invite`.
+pub async fn load_invite(app: App, id: MessageId) -> Option<CalendarInvite> {
+    let inv = api::get::<Option<CalendarInvite>>(&format!("/api/messages/{id}/invite"))
+        .await
+        .ok()
+        .flatten()?;
+    let mut updated: Option<MessageDetail> = None;
+    app.bodies.update(|b| {
+        if let Some(d) = b.get_mut(&id) {
+            d.invite = Some(inv.clone());
+            updated = Some(d.clone());
+        }
+    });
+    if let Some(d) = updated {
+        if let Ok(s) = serde_json::to_string(&d) {
+            let _ = js::idb_body_put(id as f64, &s, BODY_CACHE_MAX).await;
+        }
+    }
+    Some(inv)
+}
+
+/// Send a calendar RSVP (`Accept`, `Maybe`/`Tentative`, or `Decline`) for `id`.
+pub async fn send_rsvp(
+    app: App,
+    id: MessageId,
+    part_id: Option<String>,
+    status: RsvpStatus,
+) -> Result<RsvpResponse, String> {
+    let req = RsvpRequest { part_id, status };
+    let resp: RsvpResponse = api::post(&format!("/api/messages/{id}/rsvp"), &req)
+        .await
+        .map_err(|e| e.message())?;
+    let mut updated: Option<MessageDetail> = None;
+    let account_email = app
+        .messages
+        .with_untracked(|m| m.get(&id).map(|x| x.account_id.clone()))
+        .and_then(|aid| app.account(&aid))
+        .map(|a| a.email);
+    app.bodies.update(|b| {
+        if let Some(d) = b.get_mut(&id) {
+            if let Some(inv) = d.invite.as_mut() {
+                if let Some(ref em) = account_email {
+                    if let Some(att) = inv.attendees.iter_mut().find(|a| a.email.eq_ignore_ascii_case(em)) {
+                        att.status = status;
+                    } else {
+                        inv.attendees.push(CalendarAttendee {
+                            email: em.clone(),
+                            name: None,
+                            status,
+                        });
+                    }
+                }
+            }
+            updated = Some(d.clone());
+        }
+    });
+    if let Some(d) = updated {
+        if let Ok(s) = serde_json::to_string(&d) {
+            let _ = js::idb_body_put(id as f64, &s, BODY_CACHE_MAX).await;
+        }
+    }
+    Ok(resp)
 }
 
 /// Warm a message body from IndexedDB into the in-memory cache (zero network)
@@ -1380,12 +1450,18 @@ fn restore(app: App, snapshot: Vec<MessageSummary>) {
     let ids: Vec<MessageId> = snapshot.iter().map(|m| m.id).collect();
     let epoch = bump_epoch();
     record_mutated(&ids, epoch);
+    let mut touched_threads: HashSet<(AccountId, String)> = HashSet::new();
+    for m in &snapshot {
+        touched_threads.insert((m.account_id.clone(), m.thread_id.clone()));
+    }
+    let before_msgs = snapshot_msg_unread(app, &ids);
+    let before_threads = snapshot_thread_buckets(app, &touched_threads);
     app.messages.update(|map| {
         for m in &snapshot {
             map.insert(m.id, m.clone());
         }
     });
-    recount_folders(app);
+    apply_count_deltas(app, &ids, &before_msgs, &touched_threads, &before_threads);
     mark_idb_dirty(app, &ids);
 }
 
@@ -1445,6 +1521,34 @@ fn flush_idb_dirty_now(app: App) {
 fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
     let target_for = |acc: &str, role: FolderRole| app.role_folder(acc, role);
     let mut dirty_ids: Vec<MessageId> = ids.to_vec();
+    let mut touched_threads: HashSet<(AccountId, String)> = HashSet::new();
+    // Collect any extra messages affected by remember_sender before mutating so
+    // before/after deltas cover every touched conversation accurately.
+    app.messages.with_untracked(|map| {
+        for id in ids {
+            if let Some(m) = map.get(id) {
+                touched_threads.insert((m.account_id.clone(), m.thread_id.clone()));
+            }
+        }
+        if let MessageAction::SetCategory { remember_sender: true, .. } = action {
+            let senders: HashSet<String> = ids
+                .iter()
+                .filter_map(|i| map.get(i))
+                .map(|m| m.from.email.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if !senders.is_empty() {
+                for m in map.values() {
+                    if senders.contains(&m.from.email.trim().to_ascii_lowercase()) {
+                        touched_threads.insert((m.account_id.clone(), m.thread_id.clone()));
+                    }
+                }
+            }
+        }
+    });
+    let before_msgs = snapshot_msg_unread(app, ids);
+    let before_threads = snapshot_thread_buckets(app, &touched_threads);
+
     app.messages.update(|map| {
         for id in ids {
             let Some(m) = map.get_mut(id) else { continue };
@@ -1500,55 +1604,161 @@ fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
             }
         });
     }
-    recount_folders(app);
+    apply_count_deltas(app, ids, &before_msgs, &touched_threads, &before_threads);
     mark_idb_dirty(app, &dirty_ids);
 }
 
-/// Recompute unread counts for folders whose messages we hold locally.
-/// Only adjusts by the delta between cached-unread before/after so server
-/// totals for uncached mail are preserved.
-fn recount_folders(app: App) {
-    let counts: HashMap<FolderId, u32> = app.messages.with_untracked(|m| {
-        let mut c: HashMap<FolderId, u32> = HashMap::new();
-        for x in m.values() {
-            if !x.flags.seen {
-                *c.entry(x.folder_id).or_default() += 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ThreadState {
+    pinned: Option<bool>,             // Some(unread) if pinned (non-trash/spam)
+    inbox: Option<(Category, bool)>,  // Some((latest_cat, unread)) if unpinned inbox
+}
+
+fn snapshot_msg_unread(app: App, ids: &[MessageId]) -> HashMap<MessageId, (FolderId, bool)> {
+    app.messages.with_untracked(|m| {
+        let mut out = HashMap::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(x) = m.get(&id) {
+                out.insert(id, (x.folder_id, !x.flags.seen));
             }
         }
-        c
-    });
-    let prev = LOCAL_UNREAD.with(|p| p.replace(Some(counts.clone())));
-    app.folders.update(|f| {
-        for (id, folder) in f.iter_mut() {
-            let now = counts.get(id).copied().unwrap_or(0) as i64;
-            let before = match &prev {
-                Some(p) => p.get(id).copied().unwrap_or(0) as i64,
-                None => now,
+        out
+    })
+}
+
+fn snapshot_thread_buckets(
+    app: App,
+    keys: &HashSet<(AccountId, String)>,
+) -> HashMap<(AccountId, String), ThreadState> {
+    if keys.is_empty() {
+        return HashMap::new();
+    }
+    let roles: HashMap<FolderId, FolderRole> =
+        app.folders.with_untracked(|f| f.values().map(|x| (x.id, x.role)).collect());
+    app.messages.with_untracked(|m| {
+        // (account_id, thread_id) -> (pinned_unread, inbox_latest_date, inbox_cat, inbox_unread, inbox_flagged)
+        let mut acc: HashMap<(AccountId, String), (Option<bool>, i64, Option<Category>, bool, bool)> =
+            HashMap::new();
+        for x in m.values() {
+            if x.search_only {
+                continue;
+            }
+            let k = (x.account_id.clone(), x.thread_id.clone());
+            if !keys.contains(&k) {
+                continue;
+            }
+            let role = roles.get(&x.folder_id).copied().unwrap_or(FolderRole::Other);
+            let unread = !x.flags.seen;
+            let entry = acc.entry(k).or_insert((None, i64::MIN, None, false, false));
+            if x.flags.flagged && !matches!(role, FolderRole::Trash | FolderRole::Spam) {
+                entry.0 = Some(entry.0.unwrap_or(false) || unread);
+            }
+            if role == FolderRole::Inbox {
+                if x.date >= entry.1 {
+                    entry.1 = x.date;
+                    entry.2 = Some(x.category);
+                }
+                entry.3 |= unread;
+                entry.4 |= x.flags.flagged;
+            }
+        }
+        let mut out = HashMap::with_capacity(keys.len());
+        for k in keys {
+            let st = match acc.get(k) {
+                Some(&(pinned, _, cat, inbox_unread, inbox_flagged)) => ThreadState {
+                    pinned,
+                    inbox: if !inbox_flagged { cat.map(|c| (c, inbox_unread)) } else { None },
+                },
+                None => ThreadState { pinned: None, inbox: None },
             };
-            let delta = now - before;
-            if delta != 0 {
-                folder.unread = (folder.unread as i64 + delta).max(0) as u32;
-            }
+            out.insert(k.clone(), st);
         }
-    });
+        out
+    })
 }
 
-thread_local! {
-    static LOCAL_UNREAD: RefCell<Option<HashMap<FolderId, u32>>> = const { RefCell::new(None) };
-}
-
-/// Prime the local unread baseline (call after loading/pulling).
-pub fn prime_unread(app: App) {
-    let counts: HashMap<FolderId, u32> = app.messages.with_untracked(|m| {
-        let mut c: HashMap<FolderId, u32> = HashMap::new();
-        for x in m.values() {
-            if !x.flags.seen {
-                *c.entry(x.folder_id).or_default() += 1;
-            }
+/// Adjust `app.folders` unread totals and `app.inbox_counts` strictly by the
+/// before/after delta of the mutated messages/conversations. Loading older
+/// pages via infinite scroll never touches these deltas, so unread counts
+/// stay exact and never grow when scrolling.
+fn apply_count_deltas(
+    app: App,
+    ids: &[MessageId],
+    before_msgs: &HashMap<MessageId, (FolderId, bool)>,
+    touched_threads: &HashSet<(AccountId, String)>,
+    before_threads: &HashMap<(AccountId, String), ThreadState>,
+) {
+    let mut folder_deltas: HashMap<FolderId, i64> = HashMap::new();
+    let after_msgs = snapshot_msg_unread(app, ids);
+    for &id in ids {
+        if let Some(&(fid, true)) = before_msgs.get(&id) {
+            *folder_deltas.entry(fid).or_default() -= 1;
         }
-        c
-    });
-    LOCAL_UNREAD.with(|p| *p.borrow_mut() = Some(counts));
+        if let Some(&(fid, true)) = after_msgs.get(&id) {
+            *folder_deltas.entry(fid).or_default() += 1;
+        }
+    }
+    if folder_deltas.values().any(|&d| d != 0) {
+        app.folders.update(|f| {
+            for (fid, delta) in folder_deltas {
+                if delta != 0 {
+                    if let Some(folder) = f.get_mut(&fid) {
+                        folder.unread = (folder.unread as i64 + delta).max(0) as u32;
+                    }
+                }
+            }
+        });
+    }
+
+    if !touched_threads.is_empty() && app.inbox_counts.with_untracked(|ic| !ic.accounts.is_empty()) {
+        let after_threads = snapshot_thread_buckets(app, touched_threads);
+        app.inbox_counts.update(|ic| {
+            let adj = |c: &mut CategoryCount, dt: i32, du: i32| {
+                c.total = (c.total as i64 + dt as i64).max(0) as u32;
+                c.unread = (c.unread as i64 + du as i64).max(0) as u32;
+            };
+            for k in touched_threads {
+                let b = before_threads.get(k).copied().unwrap_or(ThreadState { pinned: None, inbox: None });
+                let a = after_threads.get(k).copied().unwrap_or(ThreadState { pinned: None, inbox: None });
+                if b == a {
+                    continue;
+                }
+                let entry = match ic.accounts.iter_mut().find(|x| x.account_id == k.0) {
+                    Some(e) => e,
+                    None => {
+                        ic.accounts.push(AccountInboxCounts { account_id: k.0.clone(), ..Default::default() });
+                        ic.accounts.last_mut().unwrap()
+                    }
+                };
+                if b.pinned != a.pinned {
+                    if let Some(u) = b.pinned {
+                        adj(&mut entry.pinned, -1, if u { -1 } else { 0 });
+                    }
+                    if let Some(u) = a.pinned {
+                        adj(&mut entry.pinned, 1, if u { 1 } else { 0 });
+                    }
+                }
+                if b.inbox != a.inbox {
+                    if let Some((cat, u)) = b.inbox {
+                        let bucket = match cat {
+                            Category::People => &mut entry.people,
+                            Category::Notification => &mut entry.notification,
+                            Category::Newsletter => &mut entry.newsletter,
+                        };
+                        adj(bucket, -1, if u { -1 } else { 0 });
+                    }
+                    if let Some((cat, u)) = a.inbox {
+                        let bucket = match cat {
+                            Category::People => &mut entry.people,
+                            Category::Notification => &mut entry.notification,
+                            Category::Newsletter => &mut entry.newsletter,
+                        };
+                        adj(bucket, 1, if u { 1 } else { 0 });
+                    }
+                }
+            }
+        });
+    }
 }
 
 pub async fn enqueue_send(app: App, req: SendRequest) {

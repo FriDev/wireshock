@@ -549,6 +549,62 @@ pub struct Attachment {
     pub content_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RsvpStatus {
+    NeedsAction,
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CalendarAttendee {
+    pub email: String,
+    pub name: Option<String>,
+    pub status: RsvpStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CalendarInvite {
+    /// MIME `part_id` of the `.ics` / `text/calendar` part.
+    pub part_id: String,
+    /// iTIP method (`REQUEST`, `CANCEL`, `REPLY`, `PUBLISH`).
+    pub method: String,
+    pub uid: String,
+    pub summary: String,
+    /// Start timestamp in Unix ms when parseable (UTC or all-day).
+    pub start_ms: Option<UnixMs>,
+    /// End timestamp in Unix ms when parseable.
+    pub end_ms: Option<UnixMs>,
+    pub all_day: bool,
+    /// Raw iCalendar date/time value (e.g. `20261117T110000`) for TZID display.
+    pub start_raw: Option<String>,
+    pub end_raw: Option<String>,
+    pub timezone: Option<String>,
+    pub location: Option<String>,
+    /// Video meeting URL (Google Meet, Zoom, Teams, Webex) if detected.
+    pub meeting_url: Option<String>,
+    pub organizer: Option<Address>,
+    pub attendees: Vec<CalendarAttendee>,
+    pub sequence: u32,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RsvpRequest {
+    #[serde(default)]
+    pub part_id: Option<String>,
+    pub status: RsvpStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RsvpResponse {
+    pub ok: bool,
+    pub status: RsvpStatus,
+    pub organizer: String,
+}
+
 /// `GET /api/messages/:id` — full message. HTML is returned raw; the client
 /// renders it inside a sandboxed iframe (no scripts, remote images blocked
 /// until the user allows them, CSP set via srcdoc meta tag).
@@ -564,6 +620,8 @@ pub struct MessageDetail {
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
     pub list_unsubscribe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<CalendarInvite>,
 }
 
 /// `GET /api/messages?folder_id=&before=&limit=` or
@@ -589,6 +647,26 @@ pub struct Thread {
 // Delta sync (powers offline mode)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoryCount {
+    pub total: u32,
+    pub unread: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountInboxCounts {
+    pub account_id: AccountId,
+    pub pinned: CategoryCount,
+    pub people: CategoryCount,
+    pub notification: CategoryCount,
+    pub newsletter: CategoryCount,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxCounts {
+    pub accounts: Vec<AccountInboxCounts>,
+}
+
 /// `GET /api/changes?since=<cursor>&limit=<n>`
 ///
 /// The tenant store keeps a monotonically increasing `change_seq`. Every
@@ -612,6 +690,10 @@ pub struct Changes {
     /// Present when user settings changed since `since`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<Settings>,
+    /// Authoritative per-account conversation counts for Smart Inbox categories
+    /// and Pinned so badges and headers don't depend on how many pages are loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_counts: Option<InboxCounts>,
 }
 
 // ---------------------------------------------------------------------------

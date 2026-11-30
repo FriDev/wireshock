@@ -570,5 +570,15 @@ mod tests {
         assert!(boot.messages.iter().any(|m| m.subject == "News 20"));
         assert!(boot.messages.iter().any(|m| m.subject == "Notif 10"));
         assert!(!boot.messages.iter().any(|m| m.subject == "Inbox 15"));
+
+        // Authoritative category/pinned counts reflect ALL cached mail, not just the 23 bootstrapped items.
+        let counts = boot.inbox_counts.expect("inbox_counts present");
+        assert_eq!(counts.accounts.len(), 1);
+        let acc = &counts.accounts[0];
+        assert_eq!(acc.account_id, "acc_1");
+        assert_eq!(acc.pinned, CategoryCount { total: 1, unread: 1 });
+        assert_eq!(acc.people, CategoryCount { total: 39, unread: 39 });
+        assert_eq!(acc.newsletter, CategoryCount { total: 20, unread: 20 });
+        assert_eq!(acc.notification, CategoryCount { total: 10, unread: 10 });
     }
 }

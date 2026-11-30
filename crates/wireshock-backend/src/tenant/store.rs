@@ -1123,6 +1123,109 @@ impl Store {
 
     // -- changes feed -----------------------------------------------------------
 
+    /// Authoritative per-account conversation counts for Smart Inbox categories
+    /// (unpinned People / Notifications / Newsletters) and Pinned (non-trash/spam).
+    pub fn inbox_counts(&self) -> SqlResult<InboxCounts> {
+        #[derive(Deserialize)]
+        struct InboxRow {
+            account_id: String,
+            thread_id: String,
+            category: String,
+            seen: i64,
+            flagged: i64,
+        }
+        #[derive(Deserialize)]
+        struct PinnedRow {
+            account_id: String,
+            thread_id: String,
+            seen: i64,
+        }
+        let mut by_acc: std::collections::BTreeMap<String, AccountInboxCounts> =
+            std::collections::BTreeMap::new();
+
+        let inbox_rows = self.rows::<InboxRow>(
+            "SELECT account_id, thread_id, category, seen, flagged
+             FROM messages
+             WHERE on_demand < 2
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             ORDER BY date DESC, id DESC",
+            p![],
+        )?;
+        // (account_id, thread_id) -> (latest_category, any_unread, any_flagged)
+        let mut threads: std::collections::HashMap<(String, String), (Category, bool, bool)> =
+            std::collections::HashMap::new();
+        for r in inbox_rows {
+            let unread = r.seen == 0;
+            let flagged = r.flagged != 0;
+            let cat = match r.category.as_str() {
+                "notification" => Category::Notification,
+                "newsletter" => Category::Newsletter,
+                _ => Category::People,
+            };
+            threads
+                .entry((r.account_id, r.thread_id))
+                .and_modify(|e| {
+                    e.1 |= unread;
+                    e.2 |= flagged;
+                })
+                .or_insert((cat, unread, flagged));
+        }
+        for ((acc, _), (cat, unread, flagged)) in threads {
+            if flagged {
+                continue;
+            }
+            let entry = by_acc
+                .entry(acc.clone())
+                .or_insert_with(|| AccountInboxCounts {
+                    account_id: acc,
+                    ..Default::default()
+                });
+            let bucket = match cat {
+                Category::People => &mut entry.people,
+                Category::Notification => &mut entry.notification,
+                Category::Newsletter => &mut entry.newsletter,
+            };
+            bucket.total += 1;
+            if unread {
+                bucket.unread += 1;
+            }
+        }
+
+        let pinned_rows = self.rows::<PinnedRow>(
+            "SELECT account_id, thread_id, seen
+             FROM messages
+             WHERE on_demand < 2
+               AND flagged = 1
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))",
+            p![],
+        )?;
+        let mut pinned_threads: std::collections::HashMap<(String, String), bool> =
+            std::collections::HashMap::new();
+        for r in pinned_rows {
+            let unread = r.seen == 0;
+            pinned_threads
+                .entry((r.account_id, r.thread_id))
+                .and_modify(|u| *u |= unread)
+                .or_insert(unread);
+        }
+        for ((acc, _), unread) in pinned_threads {
+            let entry = by_acc
+                .entry(acc.clone())
+                .or_insert_with(|| AccountInboxCounts {
+                    account_id: acc,
+                    ..Default::default()
+                });
+            entry.pinned.total += 1;
+            if unread {
+                entry.pinned.unread += 1;
+            }
+        }
+
+        Ok(InboxCounts {
+            accounts: by_acc.into_values().collect(),
+        })
+    }
+
     /// Lightweight initial bootstrap (`GET /api/changes?since=0&bootstrap=1`):
     /// returns all accounts, folders, settings, the current cursor, and a
     /// category-balanced initial window: newest `limit` People inbox messages,
@@ -1189,6 +1292,7 @@ impl Store {
             deleted_folders: vec![],
             deleted_messages: vec![],
             settings: Some(self.settings()?),
+            inbox_counts: Some(self.inbox_counts()?),
         })
     }
 
@@ -1212,6 +1316,7 @@ impl Store {
             deleted_folders: vec![],
             deleted_messages: vec![],
             settings,
+            inbox_counts: None,
         };
         if since < 0 || since > current || (since > 0 && since < floor) {
             out.reset = true;
@@ -1276,6 +1381,9 @@ impl Store {
                     }
                 },
             }
+        }
+        if !out.more {
+            out.inbox_counts = Some(self.inbox_counts()?);
         }
         Ok(out)
     }
