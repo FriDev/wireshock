@@ -3729,6 +3729,13 @@ textarea {
   background: var(--glass-strong);
   border-color: var(--border-strong);
 }
+.search input,
+.palette-input input,
+.field-row input,
+.field-row select {
+  background: transparent;
+  border: 0;
+}
 .seg {
   background: var(--glass-subtle);
   border: 1px solid var(--border);
@@ -3775,11 +3782,49 @@ textarea {
   background: var(--glass-subtle);
   border: 1px solid var(--border);
   border-radius: 12px;
+  padding: 0 8px 0 14px;
+  gap: 10px;
+}
+.search input {
+  padding: 0 2px;
 }
 .search:focus-within {
   background: var(--glass-strong);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Saved OAuth client reuse pill in onboarding */
+.saved-oauth-pill {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin: 0 0 18px;
+  border-radius: 13px;
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+}
+.saved-oauth-meta {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.saved-oauth-meta span {
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--muted);
+}
+.saved-oauth-meta code {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.saved-back {
+  margin: 0 0 12px -10px;
 }
 
 /* Section icons (warm gold for Pinned, cobalt for People) */

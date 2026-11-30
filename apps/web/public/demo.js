@@ -1066,6 +1066,14 @@ function route(method, path, rawBody) {
     case "DELETE /api/me": setSignedOut(true); return OK();
     case "GET /api/autoconfig": return ok(autoconfig(q.get("email") || ""));
     case "GET /api/accounts": return ok([...accounts.values()].sort((a, b) => a.sort_order - b.sort_order).map(accOut));
+    case "GET /api/accounts/oauth-clients": {
+      const hasGmail = [...accounts.values()].some((a) => a.auth_kind === "gmail_oauth");
+      const hasMs = [...accounts.values()].some((a) => a.auth_kind === "microsoft_oauth");
+      return ok({
+        gmail: hasGmail ? { client_id: "000000000000-demo.apps.googleusercontent.com" } : null,
+        microsoft: hasMs ? { client_id: "00000000-0000-0000-0000-000000000000", tenant: "common" } : null,
+      });
+    }
     case "POST /api/accounts/test": return ok(testAccount(parseBody(rawBody)));
     case "POST /api/accounts": {
       const b = parseBody(rawBody); validateNew(b);

@@ -68,6 +68,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
 
         // -- accounts -------------------------------------------------------------
         (Method::GET, ["accounts"]) => json(&accounts::list(&ctx)?),
+        (Method::GET, ["accounts", "oauth-clients"]) => json(&accounts::saved_oauth_clients(&ctx)?),
         (Method::POST, ["accounts", "test"]) => {
             let na: NewAccount = req.json()?;
             json(&accounts::test(&ctx, na).await?)

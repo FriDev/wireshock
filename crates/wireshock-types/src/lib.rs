@@ -296,6 +296,23 @@ pub struct CreateAccountResponse {
     pub authorize_url: Option<String>,
 }
 
+/// Public summary of a user's saved bring-your-own OAuth client (secret stays on the server).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedOauthClient {
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+}
+
+/// `GET /api/accounts/oauth-clients` — saved OAuth clients available for reuse across accounts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SavedOauthClients {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gmail: Option<SavedOauthClient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microsoft: Option<SavedOauthClient>,
+}
+
 /// `PATCH /api/accounts/:id` — all fields optional.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdateAccount {

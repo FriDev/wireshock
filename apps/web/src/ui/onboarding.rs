@@ -119,8 +119,18 @@ pub fn Onboarding() -> impl IntoView {
     let client_id = RwSignal::new(String::new());
     let client_secret = RwSignal::new(String::new());
     let tenant = RwSignal::new(String::new());
+    let saved_oauth = RwSignal::new(SavedOauthClients::default());
+    let use_saved_google = RwSignal::new(true);
+    let use_saved_microsoft = RwSignal::new(true);
     let new_account = RwSignal::new(None::<AccountId>);
     let notify_state = RwSignal::new(js::notif_permission());
+
+    // Load any previously saved bring-your-own OAuth clients for 1-click reuse.
+    spawn_local(async move {
+        if let Ok(clients) = api::get::<SavedOauthClients>("/api/accounts/oauth-clients").await {
+            saved_oauth.set(clients);
+        }
+    });
 
     Effect::new(move |_| {
         if let Some(id) = connected.get() {
@@ -362,12 +372,18 @@ pub fn Onboarding() -> impl IntoView {
                             <div class="choice-list compact">
                                 <button class="choice" on:click=move |_| step.set(Step::GoogleGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
-                                    <span class="choice-text"><strong>"Gmail or Google Workspace"</strong><span>"Google sign-in with your own OAuth client."</span></span>
+                                    <span class="choice-text">
+                                        <strong>"Gmail or Google Workspace"</strong>
+                                        <span>{move || if saved_oauth.get().gmail.is_some() { "Use your saved Google OAuth client — no setup needed." } else { "Google sign-in with your own OAuth client." }}</span>
+                                    </span>
                                     {icon("chevron-right")}
                                 </button>
                                 <button class="choice" on:click=move |_| step.set(Step::MicrosoftGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
-                                    <span class="choice-text"><strong>"Outlook or Microsoft 365"</strong><span>"Microsoft sign-in with your own app registration."</span></span>
+                                    <span class="choice-text">
+                                        <strong>"Outlook or Microsoft 365"</strong>
+                                        <span>{move || if saved_oauth.get().microsoft.is_some() { "Use your saved Microsoft app — no setup needed." } else { "Microsoft sign-in with your own app registration." }}</span>
+                                    </span>
                                     {icon("chevron-right")}
                                 </button>
                             </div>
@@ -384,7 +400,11 @@ pub fn Onboarding() -> impl IntoView {
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Google sign-in "<span class="badge">"Recommended"</span></strong>
-                                        <span>"Use your own Google OAuth client. About 5 minutes, once. Your mail never touches anyone else's app."</span>
+                                        <span>{move || if saved_oauth.get().gmail.is_some() {
+                                            "Uses your saved Google OAuth client — sign in right away."
+                                        } else {
+                                            "Use your own Google OAuth client. About 5 minutes, once. Your mail never touches anyone else's app."
+                                        }}</span>
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
@@ -409,7 +429,11 @@ pub fn Onboarding() -> impl IntoView {
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Microsoft sign-in "<span class="badge">"Recommended"</span></strong>
-                                        <span>"Use your own free Microsoft app registration. About 5 minutes, once. Works for Outlook.com, Hotmail and Microsoft 365."</span>
+                                        <span>{move || if saved_oauth.get().microsoft.is_some() {
+                                            "Uses your saved Microsoft app — sign in right away."
+                                        } else {
+                                            "Use your own free Microsoft app registration. About 5 minutes, once. Works for Outlook.com, Hotmail and Microsoft 365."
+                                        }}</span>
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
@@ -426,11 +450,56 @@ pub fn Onboarding() -> impl IntoView {
                     }.into_any(),
 
                     Step::GoogleGuide => {
+                        let saved = saved_oauth.get().gmail;
+                        if let (Some(saved_client), true) = (saved.clone(), use_saved_google.get()) {
+                            let saved_id = saved_client.client_id.clone();
+                            let saved_id_submit = saved_id.clone();
+                            return view! {
+                                <section class="ob-card">
+                                    {logo("ob-logo")}
+                                    <h1>"Connect with Google"</h1>
+                                    <p class="ob-lead">"Your Google OAuth client is already saved. Enter any Gmail or Google Workspace address to connect it."</p>
+                                    <div class="saved-oauth-pill">
+                                        <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg>
+                                        <div class="saved-oauth-meta">
+                                            <span>"Saved OAuth client"</span>
+                                            <code>{saved_id}</code>
+                                        </div>
+                                        <button type="button" class="btn ghost sm" on:click=move |_| use_saved_google.set(false)>"Change"</button>
+                                    </div>
+                                    <form class="ob-form" on:submit=move |ev| {
+                                        ev.prevent_default();
+                                        if !email.get_untracked().contains('@') {
+                                            error.set(Some("Enter the Gmail or Google Workspace address you're connecting.".into()));
+                                            return;
+                                        }
+                                        create(AccountCredentials::GmailOauth {
+                                            client_id: saved_id_submit.clone(),
+                                            client_secret: String::new(),
+                                            refresh_token: None,
+                                        });
+                                    } novalidate>
+                                        <EmailField email />
+                                        <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                            <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg>
+                                            {move || if busy.get() { "Opening Google…" } else { "Connect with Google" }}
+                                        </button>
+                                    </form>
+                                    <p class="ob-fine">{icon("shield")}"Make sure your Google OAuth app is published (“In production”) so multiple Google accounts can sign in."</p>
+                                </section>
+                            }.into_any();
+                        }
+                        let has_saved = saved.is_some();
                         let redirect = format!("{}/api/oauth/gmail/callback", public_url.get_value());
                         view! {
                         <section class="ob-card wide">
+                            {has_saved.then(|| view! {
+                                <button type="button" class="btn ghost sm saved-back" on:click=move |_| use_saved_google.set(true)>
+                                    {icon("chevron-left")}"Use my saved Google OAuth client instead"
+                                </button>
+                            })}
                             <h1>"Create your Google OAuth client"</h1>
-                            <p class="ob-lead">"Google lets you connect Gmail through your own private OAuth app. Follow these steps in the Google Cloud console, then come back to this tab."</p>
+                            <p class="ob-lead">"Google lets you connect Gmail through your own private OAuth app. Follow these steps in the Google Cloud console, then come back to this tab. Once saved, you can reuse it for all your Google accounts."</p>
                             <ol class="guide">
                                 <li>
                                     <h3>"Create a project"</h3>
@@ -491,9 +560,56 @@ pub fn Onboarding() -> impl IntoView {
                     }.into_any()},
 
                     Step::MicrosoftGuide => {
+                        let saved = saved_oauth.get().microsoft;
+                        if let (Some(saved_client), true) = (saved.clone(), use_saved_microsoft.get()) {
+                            let saved_id = saved_client.client_id.clone();
+                            let saved_id_submit = saved_id.clone();
+                            let saved_tenant = saved_client.tenant.clone().unwrap_or_else(|| "common".into());
+                            let saved_tenant_submit = saved_tenant.clone();
+                            return view! {
+                                <section class="ob-card">
+                                    {logo("ob-logo")}
+                                    <h1>"Connect with Microsoft"</h1>
+                                    <p class="ob-lead">"Your Microsoft app registration is already saved. Enter any Outlook or Microsoft 365 address to connect it."</p>
+                                    <div class="saved-oauth-pill">
+                                        <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg>
+                                        <div class="saved-oauth-meta">
+                                            <span>"Saved Microsoft app"</span>
+                                            <code>{saved_id}</code>
+                                        </div>
+                                        <button type="button" class="btn ghost sm" on:click=move |_| use_saved_microsoft.set(false)>"Change"</button>
+                                    </div>
+                                    <form class="ob-form" on:submit=move |ev| {
+                                        ev.prevent_default();
+                                        if !email.get_untracked().contains('@') {
+                                            error.set(Some("Enter the Outlook or Microsoft 365 address you're connecting.".into()));
+                                            return;
+                                        }
+                                        create(AccountCredentials::MicrosoftOauth {
+                                            client_id: saved_id_submit.clone(),
+                                            tenant: saved_tenant_submit.clone(),
+                                            client_secret: None,
+                                            refresh_token: None,
+                                        });
+                                    } novalidate>
+                                        <EmailField email />
+                                        <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                            <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg>
+                                            {move || if busy.get() { "Opening Microsoft…" } else { "Connect with Microsoft" }}
+                                        </button>
+                                    </form>
+                                </section>
+                            }.into_any();
+                        }
+                        let has_saved = saved.is_some();
                         let redirect = format!("{}/api/oauth/microsoft/callback", public_url.get_value());
                         view! {
                         <section class="ob-card wide">
+                            {has_saved.then(|| view! {
+                                <button type="button" class="btn ghost sm saved-back" on:click=move |_| use_saved_microsoft.set(true)>
+                                    {icon("chevron-left")}"Use my saved Microsoft app instead"
+                                </button>
+                            })}
                             <h1>"Register your Microsoft app"</h1>
                             <p class="ob-lead">"Outlook.com, Hotmail and Microsoft 365 connect through your own free app registration. Follow these steps in the Microsoft Entra admin center, then come back to this tab."</p>
                             <ol class="guide">
