@@ -114,6 +114,18 @@ pub fn parse(q: &str) -> ParsedQuery {
     out
 }
 
+/// Keep Gmail search syntax while translating WireShock's operator aliases.
+pub fn gmail_query(q: &str) -> String {
+    tokenize(q).into_iter().map(|token| {
+        let (prefix, term) = token.strip_prefix('-').map_or(("", token.as_str()), |t| ("-", t));
+        match term.to_ascii_lowercase().as_str() {
+            "is:pinned" | "is:flagged" => format!("{prefix}is:starred"),
+            "has:attachments" | "has:file" => format!("{prefix}has:attachment"),
+            _ => token,
+        }
+    }).collect::<Vec<_>>().join(" ")
+}
+
 /// Compile user operators into trusted IMAP keys and separate string operands.
 pub fn imap_terms(q: &str) -> Vec<(&'static str, String)> {
     tokenize(q).into_iter().filter_map(|token| {
@@ -175,6 +187,14 @@ mod tests {
         assert_eq!(parse("-spam").fts, None);
         // Unknown operator falls back to text.
         assert_eq!(parse("foo:bar").fts.as_deref(), Some("\"foo bar\"*"));
+    }
+
+    #[test]
+    fn gmail_search_preserves_native_operators_and_translates_aliases() {
+        assert_eq!(
+            gmail_query(r#"newer_than:2y subject:"Café booking" -is:pinned has:file"#),
+            r#"newer_than:2y subject:"Café booking" -is:starred has:attachment"#,
+        );
     }
 
     #[test]

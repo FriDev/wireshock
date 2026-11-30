@@ -1,11 +1,13 @@
 //! Message reads: pages (with on-demand older fetch), full message bodies
 //! (fetched once, cached LRU), attachments, threads and search.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
-use wireshock_mail::mime;
+use wireshock_mail::{mime, MailError};
 use wireshock_types::*;
 
 use super::search;
@@ -301,21 +303,29 @@ pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<S
             }
             keys.push("ALL");
         }
-        let keys = keys.join(" ");
-        let work = async {
-            for row in ctx.store.account_rows()? {
-                if account_id.is_some_and(|id| id != row.id) {
-                    continue;
-                }
-                let Some(account) = row.account() else {
-                    incomplete = true;
-                    continue;
-                };
+        let criteria = ImapSearch {
+            keys: keys.join(" "),
+            terms: &terms,
+            gmail_query: search::gmail_query(text),
+            attachment: parsed.has_attachment,
+            limit,
+        };
+        let accounts = ctx.store.account_rows()?.into_iter()
+            .filter(|row| account_id.is_none_or(|id| id == row.id));
+        let results = RefCell::new(&mut rows);
+        let mut searches = stream::iter(accounts).map(|row| {
+            let (criteria, results) = (&criteria, &results);
+            async move {
+                let Some(account) = row.account() else { return Ok(false) };
                 if account.protocol != Protocol::Imap {
-                    incomplete = true;
-                    continue;
+                    return Ok(false);
                 }
-                match search_account(ctx, &row, &account, &keys, &terms, parsed.has_attachment, limit, &mut rows).await {
+                search_account(ctx, &row, &account, criteria, results).await
+            }
+        }).buffer_unordered(3);
+        let work = async {
+            while let Some(result) = searches.next().await {
+                match result {
                     Ok(complete) => incomplete |= !complete,
                     Err(e) => {
                         log::warn!("IMAP search failed: {e}");
@@ -323,11 +333,9 @@ pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<S
                     }
                 }
             }
-            Ok::<(), ApiErr>(())
         };
-        match ctx.env.with_timeout(FETCH_TIMEOUT_MS, work).await {
-            Some(result) => result?,
-            None => incomplete = true,
+        if ctx.env.with_timeout(FETCH_TIMEOUT_MS, work).await.is_none() {
+            incomplete = true;
         }
     }
     if !live || incomplete {
@@ -344,23 +352,40 @@ pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<S
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ImapSearch<'a> {
+    keys: String,
+    terms: &'a [(&'a str, &'a str)],
+    gmail_query: String,
+    attachment: Option<bool>,
+    limit: usize,
+}
+
 async fn search_account(
     ctx: &TenantCtx,
     row: &super::store::AccountRow,
     account: &Account,
-    keys: &str,
-    terms: &[(&str, &str)],
-    attachment: Option<bool>,
-    limit: usize,
-    results: &mut Vec<MsgRow>,
+    criteria: &ImapSearch<'_>,
+    results: &RefCell<&mut Vec<MsgRow>>,
 ) -> Result<bool, SyncError> {
     let creds = session::load_creds(ctx, row)?;
     let mut client = session::open_imap(ctx, account, &creds).await?;
-    let folders = sync::imap::list_folders(ctx, &mut client, account, false).await?;
+    let gmail = client.capabilities().has("X-GM-EXT-1");
+    sync::imap::negotiate(&mut client).await;
+    let mut folders = sync::imap::list_folders(ctx, &mut client, account, false).await?;
+    folders.sort_by_key(|folder| match folder.role() {
+        FolderRole::All if gmail => 0,
+        FolderRole::Inbox => 1,
+        FolderRole::Archive | FolderRole::Sent | FolderRole::Drafts => 2,
+        _ => 3,
+    });
     let mut complete = !folders.is_empty();
+    let mut covered_by_all_mail = false;
     for folder in folders {
-        if folder.selectable == 0 || matches!(folder.role(), FolderRole::Trash | FolderRole::Spam) {
+        let role = folder.role();
+        if folder.selectable == 0
+            || matches!(role, FolderRole::Trash | FolderRole::Spam)
+            || (covered_by_all_mail && role != FolderRole::Drafts)
+        {
             continue;
         }
         let search = async {
@@ -368,7 +393,22 @@ async fn search_account(
             let Some(validity) = selected.uid_validity.map(i64::from) else {
                 return Ok::<bool, SyncError>(false);
             };
-            let uids = client.uid_search_terms(keys, terms).await?;
+            let mut attachment = criteria.attachment;
+            let limit = criteria.limit;
+            let uids = if gmail {
+                match client.uid_search_terms("", &[("X-GM-RAW", &criteria.gmail_query)]).await {
+                    Ok(uids) => {
+                        // Gmail's index evaluates attachment operators as part of the query.
+                        attachment = None;
+                        uids
+                    }
+                    Err(MailError::Server(_)) =>
+                        client.uid_search_terms(&criteria.keys, criteria.terms).await?,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                client.uid_search_terms(&criteria.keys, criteria.terms).await?
+            };
             let cap = if attachment.is_some() { limit.max(100) * 4 } else { limit };
             let mut count = 0;
             let newest: Vec<_> = uids.iter().rev().take(cap).copied().collect();
@@ -403,7 +443,7 @@ async fn search_account(
                             hit.answered = i64::from(new.flags.answered);
                             hit.draft = i64::from(new.flags.draft);
                         }
-                        results.push(hit);
+                        results.borrow_mut().push(hit);
                         count += 1;
                     }
                 }
@@ -414,7 +454,10 @@ async fn search_account(
             Ok(attachment.is_none() || uids.len() <= cap)
         };
         match search.await {
-            Ok(done) => complete &= done,
+            Ok(done) => {
+                complete &= done;
+                covered_by_all_mail |= gmail && role == FolderRole::All && done;
+            }
             Err(e) => {
                 log::warn!("IMAP folder search failed: {e}");
                 complete = false;

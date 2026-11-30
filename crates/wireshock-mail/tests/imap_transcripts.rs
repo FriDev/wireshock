@@ -86,8 +86,10 @@ async fn gmail_full_sync_pass() {
         s("W0012 OK Success\r\n"),
         c("W0013 UID MOVE 4822 \"[Gmail]/All Mail\""),
         s("* OK [COPYUID 11 4822 99001]\r\n* 2 EXPUNGE\r\nW0013 OK Success\r\n"),
-        c("W0014 LOGOUT"),
-        s("* BYE LOGOUT Requested\r\nW0014 OK 73 good day (Success)\r\n"),
+        c(r#"W0014 UID SEARCH X-GM-RAW "has:attachment subject:\"quarterly report\"""#),
+        s("* SEARCH 4821\r\nW0014 OK SEARCH (Success)\r\n"),
+        c("W0015 LOGOUT"),
+        s("* BYE LOGOUT Requested\r\nW0015 OK 73 good day (Success)\r\n"),
     ];
     let (stream, server) = pair(script);
     let client = async move {
@@ -164,6 +166,8 @@ async fn gmail_full_sync_pass() {
 
         c.store_flags(&UidSet(vec![4822, 4821]), StoreOp::Add, &["\\Seen", "\\Flagged"]).await.unwrap();
         c.uid_move(&UidSet(vec![4822]), "[Gmail]/All Mail").await.unwrap();
+        let matching = c.uid_search_terms("", &[("X-GM-RAW", r#"has:attachment subject:"quarterly report""#)]).await.unwrap();
+        assert_eq!(matching, vec![4821]);
         c.logout().await.unwrap();
     };
     tokio::join!(client, server);
