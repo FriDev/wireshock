@@ -423,7 +423,8 @@ mod tests {
             assert_eq!(tenant.ctx.store.folder(inbox).unwrap().unwrap().unread, 0);
             assert_eq!(tenant.ctx.store.folder(archive).unwrap().unwrap().unread, 1);
             assert_eq!(tenant.ctx.store.folder(g_inbox).unwrap().unwrap().unread, 0);
-            assert_eq!(*host.spawned.borrow(), 1);
+            // One serialized drain worker per touched account (acc_imap + acc_gmail).
+            assert_eq!(*host.spawned.borrow(), 2);
             assert_eq!(host.broadcasts.borrow().len(), 1);
 
             // 3. Replaying the same client_op_id is a strict idempotent no-op.
@@ -435,7 +436,20 @@ mod tests {
                 },
             ).await.unwrap();
             assert!(replay.ok);
-            assert_eq!(*host.spawned.borrow(), 1);
+            assert_eq!(*host.spawned.borrow(), 2);
+
+            // 4. A follow-up batch on an account that already has a queued/running
+            //    worker enqueues into its FIFO queue instead of spawning a concurrent worker.
+            let (m3, _) = tenant.ctx.store.insert_message(&mk("acc_imap", inbox, 12)).unwrap();
+            let ok2 = actions::handle_batch(
+                &tenant.ctx,
+                BatchActionRequest {
+                    client_op_id: "op_batch_2".into(),
+                    actions: vec![ActionOp { ids: vec![m3], action: MessageAction::Archive }],
+                },
+            ).await.unwrap();
+            assert!(ok2.ok);
+            assert_eq!(*host.spawned.borrow(), 2);
         });
     }
 

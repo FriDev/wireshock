@@ -28,16 +28,22 @@ enum Local {
     Category { id: i64, category: Category, remember_sender: Option<String> },
 }
 
-struct Plan {
-    account: Account,
+pub(crate) struct Plan {
+    pub(crate) account: Account,
     /// Pre-batch snapshot of every touched row (first state only, for exact revert).
     snapshots: BTreeMap<i64, MsgRow>,
     local: Vec<Local>,
     remote: Vec<RemoteOp>,
-    /// Cumulative (folder_id -> unread delta) applied locally, negated on revert.
+    /// Cumulative (folder_id -> unread delta) applied locally.
     unread: BTreeMap<i64, i64>,
+    /// Per-message (folder_id -> unread delta) so partial reverts stay exact.
+    msg_unread: BTreeMap<i64, BTreeMap<i64, i64>>,
     /// Message ids whose flags were modified (cleared from pending on remote success).
     flag_ids: BTreeSet<i64>,
+    /// Local mutation generation stamped in `apply_local` per message id.
+    msg_gens: BTreeMap<i64, u64>,
+    /// `(src_folder_id, uid)` removed from source folders by this plan.
+    removed_uids: Vec<(i64, u32)>,
 }
 
 impl Plan {
@@ -48,7 +54,10 @@ impl Plan {
             local: Vec::new(),
             remote: Vec::new(),
             unread: BTreeMap::new(),
+            msg_unread: BTreeMap::new(),
             flag_ids: BTreeSet::new(),
+            msg_gens: BTreeMap::new(),
+            removed_uids: Vec::new(),
         }
     }
 
@@ -56,9 +65,15 @@ impl Plan {
         self.snapshots.entry(row.id).or_insert_with(|| row.clone());
     }
 
-    fn adjust_unread(&mut self, folder_id: i64, delta: i64) {
+    fn adjust_unread(&mut self, msg_id: i64, folder_id: i64, delta: i64) {
         if delta != 0 {
             *self.unread.entry(folder_id).or_default() += delta;
+            *self
+                .msg_unread
+                .entry(msg_id)
+                .or_default()
+                .entry(folder_id)
+                .or_default() += delta;
         }
     }
 }
@@ -321,7 +336,7 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         plan.local.push(Local::Flags { id: row.id, flags });
                         plan.flag_ids.insert(row.id);
                         if flags.seen != row.flags().seen {
-                            plan.adjust_unread(src.id, if flags.seen { -1 } else { 1 });
+                            plan.adjust_unread(row.id, src.id, if flags.seen { -1 } else { 1 });
                         }
                         store_op = Some((sop, flag));
                         if caps.folders && row.uid > 0 {
@@ -366,12 +381,13 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         plan.local.push(Local::Delete { id: row.id });
                         plan.flag_ids.remove(&row.id);
                         if unseen {
-                            plan.adjust_unread(src.id, -1);
+                            plan.adjust_unread(row.id, src.id, -1);
                         }
                         if !caps.folders {
                             pop_deletes.extend(row.pop_uidl.clone());
                         } else if row.uid > 0 {
                             moves.entry((src.id, -1)).or_default().push(row.uid as u32);
+                            plan.removed_uids.push((src.id, row.uid as u32));
                         }
                         working.insert(id, None);
                     }
@@ -380,7 +396,7 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         plan.local.push(Local::Delete { id: row.id });
                         plan.flag_ids.remove(&row.id);
                         if unseen {
-                            plan.adjust_unread(src.id, -1);
+                            plan.adjust_unread(row.id, src.id, -1);
                         }
                         pop_deletes.extend(row.pop_uidl.clone());
                         working.insert(id, None);
@@ -404,10 +420,11 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         plan.local.push(Local::Delete { id: row.id });
                         plan.flag_ids.remove(&row.id);
                         if unseen {
-                            plan.adjust_unread(src.id, -1);
+                            plan.adjust_unread(row.id, src.id, -1);
                         }
                         if row.uid > 0 {
                             moves.entry((src.id, all.id)).or_default().push(row.uid as u32);
+                            plan.removed_uids.push((src.id, row.uid as u32));
                         }
                         working.insert(id, None);
                     }
@@ -416,10 +433,11 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         plan.local.push(Local::Delete { id: row.id });
                         plan.flag_ids.remove(&row.id);
                         if unseen {
-                            plan.adjust_unread(src.id, -1);
+                            plan.adjust_unread(row.id, src.id, -1);
                         }
                         if row.uid > 0 {
                             moves.entry((src.id, -1)).or_default().push(row.uid as u32);
+                            plan.removed_uids.push((src.id, row.uid as u32));
                         }
                         working.insert(id, None);
                     }
@@ -479,8 +497,8 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         });
                         plan.flag_ids.remove(&row.id);
                         if unseen {
-                            plan.adjust_unread(src.id, -1);
-                            plan.adjust_unread(dest.id, 1);
+                            plan.adjust_unread(row.id, src.id, -1);
+                            plan.adjust_unread(row.id, dest.id, 1);
                         }
                         folders.insert(dest.id, Some(dest.clone()));
                         if row.uid > 0 {
@@ -488,6 +506,7 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                                 .entry((src.id, dest.id))
                                 .or_default()
                                 .push(row.uid as u32);
+                            plan.removed_uids.push((src.id, row.uid as u32));
                         }
                         let mut updated = row;
                         updated.folder_id = dest.id;
@@ -542,7 +561,7 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
     Ok(plans.into_values().collect())
 }
 
-fn apply_local(ctx: &TenantCtx, plan: &Plan) -> super::store::SqlResult<()> {
+fn apply_local(ctx: &TenantCtx, plan: &mut Plan) -> super::store::SqlResult<()> {
     let pending = now_ms() + PENDING_MS;
     let mut deletes = vec![];
     for l in &plan.local {
@@ -569,19 +588,40 @@ fn apply_local(ctx: &TenantCtx, plan: &Plan) -> super::store::SqlResult<()> {
             ctx.store.adjust_folder_unread(fid, delta)?;
         }
     }
+    for &id in plan.snapshots.keys() {
+        let g = ctx.bump_msg_gen(id);
+        plan.msg_gens.insert(id, g);
+    }
+    for &(fid, uid) in &plan.removed_uids {
+        ctx.mark_uid_removed(fid, uid);
+    }
     Ok(())
 }
 
-fn revert(ctx: &TenantCtx, plan: &Plan) -> super::store::SqlResult<()> {
-    for s in plan.snapshots.values() {
+/// Revert only the rows in `plan` that have NOT been superseded by a newer
+/// local action (so a failed `MarkRead` can never un-archive a message moved
+/// or deleted by a subsequent `Archive` batch).
+fn revert(ctx: &TenantCtx, plan: &Plan) -> super::store::SqlResult<bool> {
+    let mut restored_any = false;
+    let mut unread_revert: BTreeMap<i64, i64> = BTreeMap::new();
+    for (&id, s) in &plan.snapshots {
+        if plan.msg_gens.get(&id).copied() != Some(ctx.current_msg_gen(id)) {
+            continue;
+        }
         ctx.store.restore_message(s)?;
-    }
-    for (&fid, &delta) in &plan.unread {
-        if delta != 0 {
-            ctx.store.adjust_folder_unread(fid, -delta)?;
+        restored_any = true;
+        if let Some(deltas) = plan.msg_unread.get(&id) {
+            for (&fid, &delta) in deltas {
+                *unread_revert.entry(fid).or_default() -= delta;
+            }
         }
     }
-    Ok(())
+    for (fid, delta) in unread_revert {
+        if delta != 0 {
+            ctx.store.adjust_folder_unread(fid, delta)?;
+        }
+    }
+    Ok(restored_any)
 }
 
 async fn execute(ctx: &TenantCtx, plan: &Plan) -> Result<(), SyncError> {
@@ -597,6 +637,54 @@ async fn execute(ctx: &TenantCtx, plan: &Plan) -> Result<(), SyncError> {
     provider
         .execute_actions(ctx, &plan.account, &creds, &plan.remote)
         .await
+}
+
+/// Execute a single plan with one automatic retry on transient network/IMAP errors.
+async fn execute_with_retry(ctx: &TenantCtx, plan: &Plan) -> Result<(), SyncError> {
+    let mut attempt = 0u8;
+    loop {
+        let result = ctx
+            .env
+            .with_timeout(25_000, execute(ctx, plan))
+            .await
+            .unwrap_or_else(|| Err(SyncError::Net("Mail server timed out".into())));
+        match result {
+            Ok(()) => return Ok(()),
+            Err(SyncError::Net(ref e)) if attempt == 0 => {
+                attempt += 1;
+                log::warn!(
+                    "action transient error on {} ({e}); retrying once",
+                    plan.account.id
+                );
+                ctx.env.rt.sleep(1_500).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Drain all queued remote action plans for one account strictly sequentially
+/// (FIFO) so bursts of `Archive` / `MarkRead` never open competing IMAP
+/// sessions or race each other on the same mailbox.
+async fn drain_account_actions(ctx: Rc<TenantCtx>, account_id: String) {
+    while let Some(plan) = ctx.pop_action_plan(&account_id) {
+        let result = execute_with_retry(&ctx, &plan).await;
+        for &(fid, uid) in &plan.removed_uids {
+            ctx.unmark_uid_removed(fid, uid);
+        }
+        match result {
+            Ok(()) => {
+                let flag_ids: Vec<i64> = plan.flag_ids.iter().copied().collect();
+                let _ = ctx.store.clear_pending(&flag_ids);
+            }
+            Err(e) => {
+                log::warn!("action failed on {}: {e}; reverting", plan.account.id);
+                if matches!(revert(&ctx, &plan), Ok(true)) {
+                    ctx.broadcast_changed();
+                }
+            }
+        }
+    }
 }
 
 pub async fn handle(ctx: &Rc<TenantCtx>, req: ActionRequest) -> ApiResult<OkResponse> {
@@ -645,40 +733,30 @@ pub async fn handle_batch(ctx: &Rc<TenantCtx>, req: BatchActionRequest) -> ApiRe
         )));
     }
 
-    let plans = plan_batch(ctx, &req.actions)?;
+    let mut plans = plan_batch(ctx, &req.actions)?;
 
     // All local effects in one synchronous (atomic) block.
-    for plan in &plans {
+    for plan in &mut plans {
         apply_local(ctx, plan)?;
     }
     ctx.store.put_op(&req.client_op_id, r#"{"ok":true}"#)?;
     ctx.broadcast_changed();
 
-    let c = ctx.clone();
-    ctx.spawn(async move {
-        let mut reverted = false;
-        for plan in &plans {
-            let result = c
-                .env
-                .with_timeout(25_000, execute(&c, plan))
-                .await
-                .unwrap_or_else(|| Err(SyncError::Net("Mail server timed out".into())));
-            match result {
-                Ok(()) => {
-                    let flag_ids: Vec<i64> = plan.flag_ids.iter().copied().collect();
-                    let _ = c.store.clear_pending(&flag_ids);
-                }
-                Err(e) => {
-                    log::warn!("action failed on {}: {e}; reverting", plan.account.id);
-                    let _ = revert(&c, plan);
-                    reverted = true;
-                }
+    for plan in plans {
+        if plan.remote.is_empty() {
+            for &(fid, uid) in &plan.removed_uids {
+                ctx.unmark_uid_removed(fid, uid);
             }
+            let flag_ids: Vec<i64> = plan.flag_ids.iter().copied().collect();
+            let _ = ctx.store.clear_pending(&flag_ids);
+            continue;
         }
-        if reverted {
-            c.broadcast_changed();
+        let account_id = plan.account.id.clone();
+        if ctx.enqueue_action_plan(plan) {
+            let c = ctx.clone();
+            ctx.spawn(drain_account_actions(c, account_id));
         }
-    });
+    }
     Ok(OkResponse { ok: true })
 }
 

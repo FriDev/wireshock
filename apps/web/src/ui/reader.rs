@@ -155,11 +155,14 @@ fn Conversation(id: MessageId) -> impl IntoView {
     let fetched_missing = RwSignal::new(false);
     // Make sure the open message exists locally (e.g. opened from a push link).
     if app.messages.with_untracked(|m| !m.contains_key(&id)) {
+        let req_epoch = sync::action_epoch();
         spawn_local(async move {
             if let Ok(d) = sync::load_body(app, id).await {
-                app.messages.update(|m| {
-                    m.insert(d.summary.id, d.summary.clone());
-                });
+                if !sync::is_stale_for_page(app, d.summary.id, req_epoch) {
+                    app.messages.update(|m| {
+                        m.insert(d.summary.id, d.summary.clone());
+                    });
+                }
             }
             fetched_missing.set(true);
         });

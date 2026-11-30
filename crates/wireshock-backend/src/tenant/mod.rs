@@ -17,7 +17,7 @@ pub mod send;
 pub mod store;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use wireshock_types::{ClientEvent, Plan, PlanLimits, ServerEvent};
@@ -53,6 +53,18 @@ struct Mem {
     watchers: HashMap<String, crate::sync::idle::Watcher>,
     /// (plan, fetched_at ms) of the owning user.
     plan: Option<(Plan, u32, i64)>,
+    /// Per-account FIFO queue of remote action plans (serialized one IMAP
+    /// session at a time per account so bursts never race or hit connection limits).
+    action_queues: HashMap<String, VecDeque<actions::Plan>>,
+    /// Accounts whose action queue drain task is currently running.
+    action_running: HashSet<String>,
+    /// Monotonic local message mutation generation so a failed earlier plan
+    /// (e.g. MarkRead) never reverts a message moved/deleted by a later plan.
+    msg_gen_seq: u64,
+    msg_gen: HashMap<i64, u64>,
+    /// Reference-counted `(folder_id, uid)` pairs whose remote Move/Expunge is
+    /// currently queued or in-flight, preventing sync/fetch_older from re-inserting them.
+    inflight_removed_uids: HashMap<(i64, u32), u32>,
 }
 
 impl TenantCtx {
@@ -158,6 +170,71 @@ impl TenantCtx {
 
     pub(crate) fn watchers(&self) -> std::cell::RefMut<'_, HashMap<String, crate::sync::idle::Watcher>> {
         std::cell::RefMut::map(self.mem.borrow_mut(), |m| &mut m.watchers)
+    }
+
+    // -- serialized action queue + in-flight tracking -------------------------
+
+    pub(crate) fn bump_msg_gen(&self, id: i64) -> u64 {
+        let mut m = self.mem.borrow_mut();
+        m.msg_gen_seq = m.msg_gen_seq.wrapping_add(1).max(1);
+        let g = m.msg_gen_seq;
+        m.msg_gen.insert(id, g);
+        // Keep map bounded on very long-lived DO instances.
+        if m.msg_gen.len() > 10_000 {
+            let cutoff = g.saturating_sub(5_000);
+            m.msg_gen.retain(|_, v| *v > cutoff);
+        }
+        g
+    }
+
+    pub(crate) fn current_msg_gen(&self, id: i64) -> u64 {
+        self.mem.borrow().msg_gen.get(&id).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn mark_uid_removed(&self, folder_id: i64, uid: u32) {
+        let mut m = self.mem.borrow_mut();
+        *m.inflight_removed_uids.entry((folder_id, uid)).or_default() += 1;
+    }
+
+    pub(crate) fn unmark_uid_removed(&self, folder_id: i64, uid: u32) {
+        let mut m = self.mem.borrow_mut();
+        if let Some(count) = m.inflight_removed_uids.get_mut(&(folder_id, uid)) {
+            if *count <= 1 {
+                m.inflight_removed_uids.remove(&(folder_id, uid));
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(crate) fn is_uid_removed(&self, folder_id: i64, uid: u32) -> bool {
+        self.mem.borrow().inflight_removed_uids.contains_key(&(folder_id, uid))
+    }
+
+    pub(crate) fn has_inflight_actions(&self, account_id: &str) -> bool {
+        let m = self.mem.borrow();
+        m.action_running.contains(account_id)
+            || m.action_queues.get(account_id).is_some_and(|q| !q.is_empty())
+    }
+
+    /// Push a remote action plan onto the account's FIFO queue. Returns `true`
+    /// if the caller should spawn the account's drain worker.
+    pub(crate) fn enqueue_action_plan(&self, plan: actions::Plan) -> bool {
+        let mut m = self.mem.borrow_mut();
+        let account_id = plan.account.id.clone();
+        m.action_queues.entry(account_id.clone()).or_default().push_back(plan);
+        m.action_running.insert(account_id)
+    }
+
+    /// Pop the next queued plan for `account_id`, or mark the worker idle if empty.
+    pub(crate) fn pop_action_plan(&self, account_id: &str) -> Option<actions::Plan> {
+        let mut m = self.mem.borrow_mut();
+        let next = m.action_queues.get_mut(account_id).and_then(|q| q.pop_front());
+        if next.is_none() {
+            m.action_queues.remove(account_id);
+            m.action_running.remove(account_id);
+        }
+        next
     }
 
     // -- events ---------------------------------------------------------------

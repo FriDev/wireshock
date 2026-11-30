@@ -155,6 +155,10 @@ fn eligible(ctx: &TenantCtx, row: &AccountRow, req: &SyncRequest, now: i64) -> b
         // Debounce bursts of manual triggers.
         return req.folder.is_some() || row.last_sync_at.unwrap_or(0) < now - 5_000;
     }
+    // Don't compete with in-flight remote actions on this account during alarm passes.
+    if ctx.has_inflight_actions(&row.id) {
+        return false;
+    }
     if st.retry_at > now {
         return false;
     }

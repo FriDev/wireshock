@@ -250,7 +250,11 @@ async fn sync_folder(
         let cap = f.cache_cap();
         let start = uids.len().saturating_sub(cap);
         let cached: HashSet<i64> = store.folder_uids(f.id).map_err(io)?.into_iter().collect();
-        let mut missing: Vec<u32> = uids[start..].iter().copied().filter(|u| !cached.contains(&(*u as i64))).collect();
+        let mut missing: Vec<u32> = uids[start..]
+            .iter()
+            .copied()
+            .filter(|u| !cached.contains(&(*u as i64)) && !ctx.is_uid_removed(f.id, *u))
+            .collect();
         missing.reverse(); // newest first so the inbox fills top-down
         let fetched = fetch_insert(ctx, c, account, &f, &missing, false, false, deadline, report).await?;
         if fetched == missing.len() {
@@ -263,7 +267,7 @@ async fn sync_folder(
                 .uid_search(&format!("UID {from}:*"))
                 .await?
                 .into_iter()
-                .filter(|u| *u as i64 >= from)
+                .filter(|u| *u as i64 >= from && !ctx.is_uid_removed(f.id, *u))
                 .collect();
             uids.sort_unstable();
             let fetched = fetch_insert(ctx, c, account, &f, &uids, true, false, deadline, report).await?;
@@ -369,6 +373,9 @@ pub async fn fetch_insert(
         let fetched = c.fetch_summaries(&UidSet(batch.to_vec())).await?;
         let previews = fetch_previews(c, &fetched).await;
         for m in &fetched {
+            if ctx.is_uid_removed(folder.id, m.uid) {
+                continue;
+            }
             let mut row = to_new_msg(account, folder, m, previews.get(&m.uid), on_demand);
             if let Some(&cat) = sender_rules.get(&row.from.email.trim().to_ascii_lowercase()) {
                 row.category = cat;
@@ -454,13 +461,15 @@ pub async fn fetch_older(
     if let Some(m) = min {
         uids.retain(|u| (*u as i64) < m);
     }
+    // Never re-insert UIDs whose Move/Expunge is currently in-flight on IMAP.
+    uids.retain(|u| !ctx.is_uid_removed(folder.id, *u));
     uids.sort_unstable();
     let start = uids.len().saturating_sub(limit);
     let mut batch: Vec<u32> = uids[start..].to_vec();
     batch.reverse();
     let mut report = SyncReport::default();
     let n = fetch_insert(ctx, &mut c, account, folder, &batch, false, true, deadline, &mut report).await?;
-    if start == 0 && n == batch.len() {
+    if start == 0 && n == batch.len() && !ctx.has_inflight_actions(&account.id) {
         ctx.store.set_oldest_reached(folder.id, true)?;
     }
     let _ = c.logout().await;

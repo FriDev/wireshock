@@ -251,11 +251,13 @@ pub fn new_ctx(app: App) -> ListCtx {
                     ids.extend(update.results.messages.iter().map(|m| m.id).filter(|id| seen.insert(*id)));
                     app.messages.update(|map| {
                         for mut m in update.results.messages {
-                            if let Some(existing) = map.get(&m.id) {
-                                if sync::is_protected(app, m.id) {
+                            if sync::is_protected(app, m.id) {
+                                if let Some(existing) = map.get(&m.id) {
                                     m.flags = existing.flags;
                                     m.folder_id = existing.folder_id;
                                     m.category = existing.category;
+                                } else {
+                                    continue;
                                 }
                             }
                             map.insert(m.id, m);

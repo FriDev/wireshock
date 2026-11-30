@@ -47,6 +47,12 @@ thread_local! {
     static IDB_DIRTY_PUT: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
     static IDB_DIRTY_DEL: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
     static IDB_FLUSH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    static ACTION_EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// Message ID -> epoch when last locally mutated or outbox-acknowledged.
+    static MUTATED_AT: RefCell<HashMap<MessageId, u64>> = RefCell::new(HashMap::new());
+    /// Message ID -> ack_epoch after outbox POST succeeded, cleared only once a
+    /// `pull()` that started at `>= ack_epoch` completes (`!ch.more`).
+    static AWAITING_PULL: RefCell<HashMap<MessageId, u64>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -521,6 +527,8 @@ pub async fn wipe_local(app: App) {
     FLUSH_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     IDB_DIRTY_PUT.with(|s| s.borrow_mut().clear());
     IDB_DIRTY_DEL.with(|s| s.borrow_mut().clear());
+    MUTATED_AT.with(|m| m.borrow_mut().clear());
+    AWAITING_PULL.with(|a| a.borrow_mut().clear());
     let _ = js::idb_clear(r#"["accounts","folders","messages","bodies","meta","outbox","drafts"]"#).await;
     app.accounts.set(vec![]);
     app.folders.set(HashMap::new());
@@ -550,6 +558,7 @@ pub async fn pull(app: App) {
             if guard > 200 {
                 break;
             }
+            let req_epoch = action_epoch();
             let since = app.cursor.get_value();
             let path = if since == 0 {
                 format!("/api/changes?since=0&bootstrap=1&limit={PAGE_SIZE}")
@@ -583,10 +592,11 @@ pub async fn pull(app: App) {
                 }
                 continue;
             }
-            apply_changes(app, &ch).await;
+            apply_changes(app, &ch, req_epoch).await;
             app.cursor.set_value(ch.cursor);
             meta_set("cursor", &ch.cursor).await;
             if !ch.more {
+                clear_awaiting_pull_up_to(req_epoch);
                 break;
             }
         }
@@ -598,10 +608,17 @@ pub async fn pull(app: App) {
     app.syncing.set(false);
 }
 
-async fn apply_changes(app: App, ch: &Changes) {
+async fn apply_changes(app: App, ch: &Changes, req_epoch: u64) {
     let buffered = buffered_ids();
     let pending = app.pending.get_untracked();
-    let has_optimistic = !buffered.is_empty() || !pending.is_empty();
+    let awaiting_newer: HashSet<MessageId> = AWAITING_PULL.with(|a| {
+        a.borrow()
+            .iter()
+            .filter(|&(_, &ack)| ack > req_epoch)
+            .map(|(&id, _)| id)
+            .collect()
+    });
+    let has_optimistic = !buffered.is_empty() || !pending.is_empty() || !awaiting_newer.is_empty();
     if !ch.accounts.is_empty() || !ch.deleted_accounts.is_empty() {
         app.accounts.update(|list| {
             for a in &ch.accounts {
@@ -635,14 +652,18 @@ async fn apply_changes(app: App, ch: &Changes) {
     let msgs: Vec<MessageSummary> = ch
         .messages
         .iter()
-        .filter(|m| !pending.contains_key(&m.id) && !buffered.contains(&m.id))
+        .filter(|m| {
+            !pending.contains_key(&m.id)
+                && !buffered.contains(&m.id)
+                && !awaiting_newer.contains(&m.id)
+        })
         .cloned()
         .collect();
     let del_msgs: Vec<MessageId> = ch
         .deleted_messages
         .iter()
         .copied()
-        .filter(|id| !buffered.contains(id))
+        .filter(|id| !buffered.contains(id) && !awaiting_newer.contains(id))
         .collect();
     if !msgs.is_empty() || !del_msgs.is_empty() || !ch.deleted_accounts.is_empty() {
         app.messages.update(|map| {
@@ -688,18 +709,17 @@ pub async fn load_older(app: App, key: String, query: String, before: Option<i64
         return;
     }
     app.loading_older.set(true);
+    let req_epoch = action_epoch();
     let url = match before {
         Some(ts) => format!("/api/messages?{query}&before={ts}&limit={PAGE_SIZE}"),
         None => format!("/api/messages?{query}&limit={PAGE_SIZE}"),
     };
     match api::get::<MessagePage>(&url).await {
         Ok(page) => {
-            let buffered = buffered_ids();
-            let pending = app.pending.get_untracked();
             let fresh: Vec<MessageSummary> = page
                 .messages
                 .into_iter()
-                .filter(|m| !pending.contains_key(&m.id) && !buffered.contains(&m.id))
+                .filter(|m| !is_stale_for_page(app, m.id, req_epoch))
                 .collect();
             if !fresh.is_empty() {
                 app.messages.update(|map| {
@@ -772,18 +792,95 @@ fn cache_body(app: App, d: MessageDetail) {
 }
 
 pub async fn load_thread(app: App, thread_id: String) {
+    let req_epoch = action_epoch();
     if let Ok(t) = api::get::<Thread>(&format!("/api/threads/{}", api::enc(&thread_id))).await {
-        app.messages.update(|map| {
-            for m in t.messages {
-                map.entry(m.id).or_insert(m);
-            }
-        });
+        let fresh: Vec<MessageSummary> = t
+            .messages
+            .into_iter()
+            .filter(|m| !is_stale_for_page(app, m.id, req_epoch))
+            .collect();
+        if !fresh.is_empty() {
+            app.messages.update(|map| {
+                for m in fresh {
+                    map.entry(m.id).or_insert(m);
+                }
+            });
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Optimistic actions + debounced batching + outbox
 // ---------------------------------------------------------------------------
+
+pub fn action_epoch() -> u64 {
+    ACTION_EPOCH.with(|e| e.get())
+}
+
+fn bump_epoch() -> u64 {
+    ACTION_EPOCH.with(|e| {
+        let next = e.get().wrapping_add(1).max(1);
+        e.set(next);
+        next
+    })
+}
+
+fn record_mutated(ids: &[MessageId], epoch: u64) {
+    MUTATED_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        for &id in ids {
+            map.insert(id, epoch);
+        }
+        if map.len() > 2000 {
+            let cutoff = epoch.saturating_sub(1000);
+            map.retain(|_, v| *v > cutoff);
+        }
+    });
+}
+
+fn mark_awaiting_pull(ids: &[MessageId], ack_epoch: u64) {
+    AWAITING_PULL.with(|a| {
+        let mut map = a.borrow_mut();
+        for &id in ids {
+            map.insert(id, ack_epoch);
+        }
+    });
+    record_mutated(ids, ack_epoch);
+}
+
+fn clear_awaiting_pull_up_to(req_epoch: u64) {
+    AWAITING_PULL.with(|a| {
+        a.borrow_mut().retain(|_, ack| *ack > req_epoch);
+    });
+}
+
+fn add_pending(app: App, ids: &[MessageId]) {
+    if ids.is_empty() {
+        return;
+    }
+    app.pending.update(|p| {
+        for &id in ids {
+            *p.entry(id).or_default() += 1;
+        }
+    });
+}
+
+fn release_pending(app: App, ids: &[MessageId]) {
+    if ids.is_empty() {
+        return;
+    }
+    app.pending.update(|p| {
+        for &id in ids {
+            if let Some(cnt) = p.get_mut(&id) {
+                if *cnt <= 1 {
+                    p.remove(&id);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    });
+}
 
 fn set_pending(app: App, items: &[OutboxItem]) {
     let mut p: HashMap<MessageId, u32> = HashMap::new();
@@ -808,15 +905,22 @@ fn buffered_ids() -> HashSet<MessageId> {
     })
 }
 
-fn has_buffered() -> bool {
-    ACTION_BUFFER.with(|buf| !buf.borrow().is_empty())
-}
-
-/// True when `id` has a local optimistic mutation (either debounced in memory
-/// or queued in the offline outbox) that server deltas must not clobber.
+/// True when `id` has a local optimistic mutation (debounced in memory, queued
+/// in the outbox, or just acknowledged and awaiting the next delta pull) that
+/// server responses must not clobber.
 pub fn is_protected(app: App, id: MessageId) -> bool {
     app.pending.with_untracked(|p| p.contains_key(&id))
         || ACTION_BUFFER.with(|buf| buf.borrow().iter().any(|b| b.ids.contains(&id)))
+        || AWAITING_PULL.with(|a| a.borrow().contains_key(&id))
+}
+
+/// True when a non-delta endpoint (`load_older`, `load_thread`, single-message
+/// fetch) started at `req_epoch` must not insert or overwrite `id`.
+pub fn is_stale_for_page(app: App, id: MessageId, req_epoch: u64) -> bool {
+    if is_protected(app, id) {
+        return true;
+    }
+    MUTATED_AT.with(|m| m.borrow().get(&id).is_some_and(|&ep| ep > req_epoch))
 }
 
 fn is_destructive(action: &MessageAction) -> bool {
@@ -979,11 +1083,52 @@ fn flush_due(app: App, force_all: bool, keepalive: bool) {
                 }
             }
         }
+        // Hold back any non-destructive IDs (e.g. MarkRead) that are also
+        // waiting in a later destructive batch (e.g. Archive) so they flush
+        // together in one single batch request instead of firing premature
+        // MarkRead requests and racing Archive on IMAP.
+        let mut pending_destructive_ids: HashSet<MessageId> = HashSet::new();
+        let mut next_destructive_at: Option<f64> = None;
+        for (i, b) in buf.iter().enumerate() {
+            if !due_flags[i] && b.destructive {
+                for &id in &b.ids {
+                    pending_destructive_ids.insert(id);
+                }
+                next_destructive_at = Some(match next_destructive_at {
+                    Some(t) => t.min(b.flush_at),
+                    None => b.flush_at,
+                });
+            }
+        }
         let mut extracted = Vec::new();
         let mut kept = Vec::new();
-        for (entry, is_due) in buf.drain(..).zip(due_flags) {
+        for (mut entry, is_due) in buf.drain(..).zip(due_flags) {
             if is_due {
-                extracted.push(entry);
+                if !entry.destructive && !pending_destructive_ids.is_empty() {
+                    let mut send_now = Vec::new();
+                    let mut held = Vec::new();
+                    for &id in &entry.ids {
+                        if pending_destructive_ids.contains(&id) {
+                            held.push(id);
+                        } else {
+                            send_now.push(id);
+                        }
+                    }
+                    if !held.is_empty() {
+                        let mut kept_entry = entry.clone();
+                        kept_entry.ids = held;
+                        if let Some(t) = next_destructive_at {
+                            kept_entry.flush_at = t;
+                        }
+                        kept.push(kept_entry);
+                    }
+                    if !send_now.is_empty() {
+                        entry.ids = send_now;
+                        extracted.push(entry);
+                    }
+                } else {
+                    extracted.push(entry);
+                }
             } else {
                 kept.push(entry);
             }
@@ -1018,13 +1163,28 @@ fn flush_due(app: App, force_all: bool, keepalive: bool) {
         return;
     }
 
-    spawn_local(push_outbox(app, item));
+    // Mark pending SYNCHRONOUSLY before spawning the async IDB write so there
+    // is zero unprotected gap between leaving ACTION_BUFFER and entering outbox.
+    add_pending(app, &item.ids);
+    app.outbox_count.update(|c| *c += 1);
+    spawn_local(push_outbox(app, item, true));
 }
 
 fn undo_batch(app: App, batch_id: u32) {
+    let now = js::now();
     let removed = ACTION_BUFFER.with(|buf| {
         let mut buf = buf.borrow_mut();
-        buf.iter().position(|b| b.batch_id == batch_id).map(|i| buf.remove(i))
+        let removed = buf.iter().position(|b| b.batch_id == batch_id).map(|i| buf.remove(i));
+        if removed.is_some() {
+            // Re-arm any non-destructive entries whose flush timer had been
+            // deferred to ride along with the undone destructive batch.
+            for b in buf.iter_mut() {
+                if !b.destructive && b.flush_at > now + NON_DESTRUCTIVE_DEBOUNCE_MS {
+                    b.flush_at = now + NON_DESTRUCTIVE_DEBOUNCE_MS;
+                }
+            }
+        }
+        removed
     });
     let Some(batch) = removed else {
         return;
@@ -1051,6 +1211,8 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
     let snapshot: Vec<MessageSummary> = app
         .messages
         .with_untracked(|m| deduped.iter().filter_map(|i| m.get(i).cloned()).collect());
+    let epoch = bump_epoch();
+    record_mutated(&deduped, epoch);
     apply_local(app, &deduped, &action);
 
     let destructive = is_destructive(&action);
@@ -1119,15 +1281,21 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
             let mut buf = buf.borrow_mut();
             // Coalesce consecutive same-action destructive bursts (e.g. rapid `e`)
             // into one active undoable batch with an in-place updating toast.
+            // Move the merged destructive batch to the tail so any intervening
+            // non-destructive ops (e.g. MarkRead on newly-opened emails) remain
+            // causally BEFORE Archive/Trash/Move.
             let can_merge_last = buf
                 .iter()
                 .rposition(|b| b.destructive)
                 .filter(|&idx| {
                     buf[idx].action == action
                         && buf[idx].ids.len() + deduped.len() <= MAX_BATCH_IDS
+                        && !buf[idx + 1..].iter().any(|later| {
+                            later.ids.iter().any(|id| buf[idx].ids.contains(id))
+                        })
                 });
             if let Some(idx) = can_merge_last {
-                let entry = &mut buf[idx];
+                let mut entry = buf.remove(idx);
                 for &id in &deduped {
                     if !entry.ids.contains(&id) {
                         entry.ids.push(id);
@@ -1145,6 +1313,7 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
                     entry.action.clone(),
                     entry.conversations.len().max(1),
                 ));
+                buf.push(entry);
             } else {
                 let batch_id = NEXT_BATCH_ID.with(|n| {
                     let id = n.get();
@@ -1209,6 +1378,8 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
 
 fn restore(app: App, snapshot: Vec<MessageSummary>) {
     let ids: Vec<MessageId> = snapshot.iter().map(|m| m.id).collect();
+    let epoch = bump_epoch();
+    record_mutated(&ids, epoch);
     app.messages.update(|map| {
         for m in &snapshot {
             map.insert(m.id, m.clone());
@@ -1389,17 +1560,15 @@ pub async fn enqueue_send(app: App, req: SendRequest) {
         created_at: js::now(),
         ids: vec![],
     };
-    push_outbox(app, item).await;
+    push_outbox(app, item, false).await;
 }
 
-async fn push_outbox(app: App, item: OutboxItem) {
+async fn push_outbox(app: App, item: OutboxItem, already_pending: bool) {
+    if !already_pending {
+        add_pending(app, &item.ids);
+        app.outbox_count.update(|c| *c += 1);
+    }
     idb_put("outbox", std::slice::from_ref(&item)).await;
-    app.pending.update(|p| {
-        for id in &item.ids {
-            *p.entry(*id).or_default() += 1;
-        }
-    });
-    app.outbox_count.update(|c| *c += 1);
     drain_outbox(app).await;
 }
 
@@ -1426,7 +1595,7 @@ pub async fn drain_outbox(app: App) {
         return;
     }
     let mut sent_any = false;
-    let mut remaining: Vec<OutboxItem>;
+    let mut acked_any = false;
     loop {
         DRAIN_AGAIN.with(|a| a.set(false));
         let mut items: Vec<OutboxItem> = idb_all("outbox").await;
@@ -1435,7 +1604,6 @@ pub async fn drain_outbox(app: App) {
                 .partial_cmp(&b.created_at)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        remaining = items.clone();
         let mut idx = 0;
         let mut stopped = false;
         while idx < items.len() {
@@ -1443,6 +1611,7 @@ pub async fn drain_outbox(app: App) {
             // offline or during an in-flight request) into one batch POST.
             if items[idx].kind == "action" {
                 let mut group_ids = Vec::new();
+                let mut group_msg_ids = Vec::new();
                 let mut group_ops = Vec::new();
                 let mut total_msg_ids = 0usize;
                 let mut j = idx;
@@ -1458,6 +1627,7 @@ pub async fn drain_outbox(app: App) {
                         break;
                     }
                     group_ids.push(items[j].id.clone());
+                    group_msg_ids.extend_from_slice(&items[j].ids);
                     group_ops.extend(ops);
                     total_msg_ids += add_ids;
                     j += 1;
@@ -1472,7 +1642,11 @@ pub async fn drain_outbox(app: App) {
                     match api::post_raw("/api/messages/actions/batch", body).await {
                         Ok(()) => {
                             idb_del("outbox", &group_ids).await;
-                            remaining.retain(|x| !group_ids.contains(&x.id));
+                            let ack_epoch = bump_epoch();
+                            mark_awaiting_pull(&group_msg_ids, ack_epoch);
+                            release_pending(app, &group_msg_ids);
+                            app.outbox_count.update(|c| *c = c.saturating_sub(group_ids.len()));
+                            acked_any = true;
                         }
                         Err(e) if e.retryable() => {
                             app.online.set(!e.is_offline());
@@ -1486,7 +1660,9 @@ pub async fn drain_outbox(app: App) {
                         }
                         Err(e) => {
                             idb_del("outbox", &group_ids).await;
-                            remaining.retain(|x| !group_ids.contains(&x.id));
+                            release_pending(app, &group_msg_ids);
+                            app.outbox_count.update(|c| *c = c.saturating_sub(group_ids.len()));
+                            acked_any = true;
                             app.toast_err(format!("Couldn't apply those changes: {}", e.message()));
                         }
                     }
@@ -1499,7 +1675,13 @@ pub async fn drain_outbox(app: App) {
             match api::post_raw(&it.path, it.body.clone()).await {
                 Ok(()) => {
                     idb_del("outbox", std::slice::from_ref(&it.id)).await;
-                    remaining.retain(|x| x.id != it.id);
+                    if it.kind == "action" {
+                        let ack_epoch = bump_epoch();
+                        mark_awaiting_pull(&it.ids, ack_epoch);
+                    }
+                    release_pending(app, &it.ids);
+                    app.outbox_count.update(|c| *c = c.saturating_sub(1));
+                    acked_any = true;
                     if it.kind == "send" {
                         sent_any = true;
                         let scheduled = serde_json::from_str::<SendRequest>(&it.body)
@@ -1521,7 +1703,9 @@ pub async fn drain_outbox(app: App) {
                 }
                 Err(e) => {
                     idb_del("outbox", std::slice::from_ref(&it.id)).await;
-                    remaining.retain(|x| x.id != it.id);
+                    release_pending(app, &it.ids);
+                    app.outbox_count.update(|c| *c = c.saturating_sub(1));
+                    acked_any = true;
                     let what = if it.kind == "send" {
                         "Couldn't send your message"
                     } else {
@@ -1532,13 +1716,12 @@ pub async fn drain_outbox(app: App) {
             }
             idx += 1;
         }
-        set_pending(app, &remaining);
         if stopped || !DRAIN_AGAIN.with(|a| a.get()) {
             break;
         }
     }
     DRAINING.with(|d| d.set(false));
-    if sent_any || (remaining.is_empty() && !has_buffered()) {
+    if sent_any || acked_any {
         spawn_local(pull(app));
     }
 }
