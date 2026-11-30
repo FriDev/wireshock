@@ -57,9 +57,17 @@ pub async fn negotiate(c: &mut Client) -> Caps {
     Caps { condstore, qresync }
 }
 
-/// LIST and reconcile the folder table.
-pub async fn refresh_folders(ctx: &TenantCtx, c: &mut Client, account: &Account) -> Result<(), SyncError> {
+/// LIST folders, recording their identity so results can be opened later.
+pub async fn list_folders(
+    ctx: &TenantCtx,
+    c: &mut Client,
+    account: &Account,
+    reconcile: bool,
+) -> Result<Vec<FolderRow>, SyncError> {
     let boxes = c.list().await?;
+    if ctx.store.account_row(&account.id)?.is_none() {
+        return Err(SyncError::NotReady("Account was removed".into()));
+    }
     let mut seen = HashSet::new();
     for b in &boxes {
         let role = mimap::folder_role(b);
@@ -79,14 +87,15 @@ pub async fn refresh_folders(ctx: &TenantCtx, c: &mut Client, account: &Account)
         )?;
         seen.insert(b.raw_name.clone());
     }
-    if !boxes.is_empty() {
-        for f in ctx.store.folders(&account.id)? {
-            if !seen.contains(&f.raw_path) {
-                ctx.store.delete_folder(f.id)?;
-            }
+    let mut folders = Vec::new();
+    for folder in ctx.store.folders(&account.id)? {
+        if seen.contains(&folder.raw_path) {
+            folders.push(folder);
+        } else if reconcile && !boxes.is_empty() {
+            ctx.store.delete_folder(folder.id)?;
         }
     }
-    Ok(())
+    Ok(folders)
 }
 
 fn plan_folders(folders: &[FolderRow], req: &SyncRequest, now: i64) -> Vec<FolderRow> {
@@ -132,10 +141,12 @@ pub async fn sync_account(
     let mut st = ctx.store.sync_state(&account.id)?;
     let mut folders = ctx.store.folders(&account.id)?;
     if folders.is_empty() || req.relist || st.last_list_at < now - LIST_INTERVAL_MS {
-        refresh_folders(ctx, &mut c, account).await?;
+        let listed = list_folders(ctx, &mut c, account, true).await?;
         st.last_list_at = now;
         ctx.store.save_sync_state(&st)?;
-        folders = ctx.store.folders(&account.id)?;
+        if !listed.is_empty() {
+            folders = listed;
+        }
     }
 
     let mut report = SyncReport::default();
@@ -175,7 +186,7 @@ async fn sync_folder(
     let store = &ctx.store;
     let status = c.status(&folder.raw_path).await?;
     let server_uv = status.uid_validity.map(i64::from);
-    let mut f = folder.clone();
+    let Some(mut f) = store.folder(folder.id).map_err(io)? else { return Ok(()) };
     if f.uid_validity.is_some() && server_uv.is_some() && f.uid_validity != server_uv {
         log::info!("UIDVALIDITY changed for {}; dropping cache", f.path);
         store.reset_folder(f.id).map_err(io)?;
@@ -355,15 +366,7 @@ pub async fn fetch_insert(
             break;
         }
         let fetched = c.fetch_summaries(&UidSet(batch.to_vec())).await?;
-        let items: Vec<(u32, String)> = fetched
-            .iter()
-            .filter_map(|m| m.text_section.clone().map(|s| (m.uid, s)))
-            .collect();
-        let previews: HashMap<u32, Vec<u8>> = if items.is_empty() {
-            HashMap::new()
-        } else {
-            c.fetch_previews(&items, PREVIEW_BYTES).await.unwrap_or_default().into_iter().collect()
-        };
+        let previews = fetch_previews(c, &fetched).await;
         for m in &fetched {
             let row = to_new_msg(account, folder, m, previews.get(&m.uid), on_demand);
             let (id, created) = ctx.store.insert_message(&row).map_err(io)?;
@@ -377,6 +380,18 @@ pub async fn fetch_insert(
         done += batch.len();
     }
     Ok(done)
+}
+
+pub async fn fetch_previews(c: &mut Client, messages: &[FetchedMessage]) -> HashMap<u32, Vec<u8>> {
+    let items: Vec<(u32, String)> = messages
+        .iter()
+        .filter_map(|m| m.text_section.clone().map(|section| (m.uid, section)))
+        .collect();
+    if items.is_empty() {
+        HashMap::new()
+    } else {
+        c.fetch_previews(&items, PREVIEW_BYTES).await.unwrap_or_default().into_iter().collect()
+    }
 }
 
 /// Prefetch bodies of the newest inbox messages so opening them is instant.
@@ -426,7 +441,7 @@ pub async fn fetch_older(
 ) -> Result<usize, SyncError> {
     let mut c = session::open_imap(ctx, account, creds).await?;
     c.select(&folder.raw_path, true, None).await?;
-    let min = ctx.store.folder_uids(folder.id)?.first().copied();
+    let min = ctx.store.oldest_page_uid(folder.id)?;
     let mut uids = match min {
         Some(m) if m > 1 => c.uid_search(&format!("UID 1:{}", m - 1)).await?,
         Some(_) => vec![],

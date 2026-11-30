@@ -110,6 +110,17 @@ pub fn boot(app: App) {
             router::replace(&Route::default());
             return;
         }
+        let mailbox_changed = app.route.with_untracked(|previous| match (previous, &r) {
+            (Route::Mail { mailbox: a, .. }, Route::Mail { mailbox: b, .. }) => a != b,
+            _ => previous != &r,
+        });
+        if mailbox_changed {
+            let query = match &r {
+                Route::Mail { mailbox: router::Mailbox::Search(q), .. } => q.clone(),
+                _ => String::new(),
+            };
+            app.search.set(query);
+        }
         app.route.set(r);
     };
     set_route();

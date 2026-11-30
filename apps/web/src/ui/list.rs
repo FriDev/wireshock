@@ -59,6 +59,19 @@ pub struct ListCtx {
     pub items: Memo<Vec<Item>>,
     pub mailbox: Memo<Mailbox>,
     pub query: Memo<String>,
+    search_request: Memo<Option<String>>,
+    search_state: Memo<SearchState>,
+    retry_search: RwSignal<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum SearchState {
+    #[default]
+    Preview,
+    Loading,
+    Offline,
+    Failed,
+    Complete { ids: Vec<MessageId>, incomplete: bool },
 }
 
 impl ListCtx {
@@ -108,18 +121,67 @@ pub fn new_ctx(app: App) -> ListCtx {
         Route::Mail { mailbox, .. } => mailbox,
         _ => Mailbox::All,
     });
-    let query = Memo::new(move |_| {
-        let s = app.search.get();
-        if !s.trim().is_empty() {
-            return s.trim().to_string();
+    let query = Memo::new(move |_| app.search.with(|s| s.trim().to_string()));
+    let search_request = Memo::new(move |_| match mailbox.get() {
+        Mailbox::Search(submitted) if !submitted.is_empty() && query.get() == submitted => Some(submitted),
+        _ => None,
+    });
+    let retry_search = RwSignal::new(0);
+    let response = RwSignal::new(None::<(String, u32, SearchState)>);
+    let generation = StoredValue::new(0u64);
+    let search_state = Memo::new(move |_| {
+        let Some(q) = search_request.get() else { return SearchState::Preview };
+        if !app.online.get() {
+            return SearchState::Offline;
         }
-        match mailbox.get() {
-            Mailbox::Search(q) => q,
-            _ => String::new(),
+        let attempt = retry_search.get();
+        response.with(|r| match r {
+            Some((key, version, state)) if *key == q && *version == attempt => state.clone(),
+            _ => SearchState::Loading,
+        })
+    });
+    Effect::new(move |_| {
+        let request = search_request.get();
+        let online = app.online.get();
+        let attempt = retry_search.get();
+        response.set(None);
+        let request_id = generation.get_value().wrapping_add(1);
+        generation.set_value(request_id);
+        if let Some(q) = request.filter(|_| online) {
+            spawn_local(async move {
+                let path = format!("/api/search?q={}&limit=100&scope=server", crate::api::enc(&q));
+                let result = crate::api::get::<SearchResults>(&path).await;
+                if generation.try_get_value() != Some(request_id)
+                    || !app.online.get_untracked()
+                    || retry_search.get_untracked() != attempt
+                    || search_request.get_untracked().as_ref() != Some(&q)
+                {
+                    return;
+                }
+                let state = match result {
+                    Ok(result) => {
+                        let ids = result.messages.iter().map(|m| m.id).collect();
+                        app.messages.update(|map| {
+                            for m in result.messages {
+                                let mut m = m;
+                                if let Some(existing) = map.get(&m.id) {
+                                    if app.pending.with_untracked(|pending| pending.contains_key(&m.id)) {
+                                        m.flags = existing.flags;
+                                    }
+                                }
+                                map.insert(m.id, m);
+                            }
+                        });
+                        SearchState::Complete { ids, incomplete: result.incomplete }
+                    }
+                    Err(_) => SearchState::Failed,
+                };
+                response.set(Some((q, attempt, state)));
+            });
         }
     });
-    let items = Memo::new(move |_| compute(app, &mailbox.get(), &query.get()));
-    let c = ListCtx { items, mailbox, query };
+    let items = Memo::new(move |_| compute(app, &mailbox.get(), &query.get(), &search_state.get()));
+    let c = ListCtx { items, mailbox, query, search_request, search_state, retry_search };
     CTX.with(|x| x.set(Some(c)));
     c
 }
@@ -132,16 +194,15 @@ fn section_of(m: &MessageSummary) -> u8 {
     }
 }
 
-fn compute(app: App, mailbox: &Mailbox, query: &str) -> Vec<Item> {
+fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec<Item> {
     let settings = app.settings.get();
     let collapsed = app.collapsed.get();
     let pending = app.pending.get();
-    let remote = app.search_remote.get();
     let colors: HashMap<AccountId, String> = app.accounts.with(|a| a.iter().map(|x| (x.id.clone(), x.color.clone())).collect());
     let roles: HashMap<FolderId, (FolderRole, AccountId)> =
         app.folders.with(|f| f.values().map(|x| (x.id, (x.role, x.account_id.clone()))).collect());
     let q = search::parse(query);
-    let searching = !q.is_empty();
+    let searching = !query.is_empty();
     let role_of = |fid: FolderId| roles.get(&fid).map(|r| r.0).unwrap_or(FolderRole::Other);
 
     let include = |m: &MessageSummary| -> bool {
@@ -150,7 +211,14 @@ fn compute(app: App, mailbox: &Mailbox, query: &str) -> Vec<Item> {
             if matches!(role, FolderRole::Trash | FolderRole::Spam) {
                 return false;
             }
-            return q.matches(m) || remote.contains(&m.id);
+            return match state {
+                SearchState::Complete { ids, incomplete } =>
+                    ids.contains(&m.id) || (*incomplete && !q.is_empty() && q.matches(m)),
+                _ => !q.is_empty() && q.matches(m),
+            };
+        }
+        if m.search_only {
+            return false;
         }
         match mailbox {
             Mailbox::All => role == FolderRole::Inbox,
@@ -160,7 +228,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str) -> Vec<Item> {
             }
             Mailbox::Account(a) => role == FolderRole::Inbox && &m.account_id == a,
             Mailbox::Folder(f) => m.folder_id == *f,
-            Mailbox::Search(_) => true,
+            Mailbox::Search(_) => false,
         }
     };
 
@@ -305,38 +373,6 @@ pub fn MailList() -> impl IntoView {
     let search_open = RwSignal::new(false);
     let search_ref = NodeRef::<html::Input>::new();
 
-    // Debounced server search, merged with instant local filtering.
-    let search_timer = StoredValue::new(None::<TimeoutHandle>);
-    Effect::new(move |_| {
-        let q = ctx.query.get();
-        if let Some(h) = search_timer.get_value() {
-            h.clear();
-        }
-        if q.is_empty() {
-            app.search_remote.set(vec![]);
-            return;
-        }
-        let h = set_timeout_with_handle(
-            move || {
-                spawn_local(async move {
-                    let path = format!("/api/search?q={}&limit=100", crate::api::enc(&q));
-                    if let Ok(res) = crate::api::get::<SearchResults>(&path).await {
-                        let ids: Vec<MessageId> = res.messages.iter().map(|m| m.id).collect();
-                        app.messages.update(|map| {
-                            for m in res.messages {
-                                map.entry(m.id).or_insert(m);
-                            }
-                        });
-                        app.search_remote.set(ids);
-                    }
-                });
-            },
-            std::time::Duration::from_millis(280),
-        )
-        .ok();
-        search_timer.set_value(h);
-    });
-
     let reauth = Memo::new(move |_| {
         let mb = ctx.mailbox.get();
         app.accounts.with(|a| {
@@ -354,16 +390,23 @@ pub fn MailList() -> impl IntoView {
     let on_search_input = move |ev: leptos::ev::Event| app.search.set(event_target_value(&ev));
     let on_search_key = move |ev: leptos::ev::KeyboardEvent| {
         if ev.key() == "Escape" {
-            app.search.set(String::new());
+            app.clear_search();
             search_open.set(false);
             if let Some(el) = search_ref.get() {
                 let _ = el.blur();
             }
-        } else if ev.key() == "Enter" {
+        } else if ev.key() == "Enter" && !ev.is_composing() {
+            ev.prevent_default();
             let q = app.search.get_untracked();
             if !q.trim().is_empty() {
-                app.navigate(Route::Mail { mailbox: Mailbox::Search(q.trim().to_string()), open: None });
-                app.search.set(String::new());
+                let q = q.trim().to_string();
+                if ctx.search_request.get_untracked().as_ref() == Some(&q) {
+                    if ctx.search_state.get_untracked() != SearchState::Loading {
+                        ctx.retry_search.update(|attempt| *attempt = attempt.wrapping_add(1));
+                    }
+                } else {
+                    app.navigate(Route::Mail { mailbox: Mailbox::Search(q), open: None });
+                }
             }
         }
     };
@@ -396,15 +439,34 @@ pub fn MailList() -> impl IntoView {
                 <div class="search" class:open=move || search_open.get() || !app.search.get().is_empty() role="search">
                     {icon("search")}
                     <input node_ref=search_ref id="search" type="search" placeholder="Search mail   from: is:unread has:attachment"
-                        aria-label="Search mail" autocomplete="off" spellcheck="false"
+                        aria-label="Search mail" enterkeyhint="search" autocomplete="off" spellcheck="false"
                         prop:value=move || app.search.get()
                         on:input=on_search_input on:keydown=on_search_key
                         on:blur=move |_| if app.search.get_untracked().is_empty() { search_open.set(false) } />
                     <Show when=move || !app.search.get().is_empty()>
-                        <button class="icon-btn sm" aria-label="Clear search" on:click=move |_| app.search.set(String::new())>{icon("x")}</button>
+                        <button class="icon-btn sm" aria-label="Clear search" on:click=move |_| app.clear_search()>{icon("x")}</button>
                     </Show>
                 </div>
             </header>
+            <div role="status">
+                {move || match ctx.search_state.get() {
+                    SearchState::Loading => view! {
+                        <div class="banner"><span class="search-spinner spin" aria-hidden="true">{icon("refresh")}</span>
+                            <span>"Searching mail servers…"</span></div>
+                    }.into_any(),
+                    SearchState::Failed | SearchState::Complete { incomplete: true, .. } => {
+                        let failed = ctx.search_state.get() == SearchState::Failed;
+                        view! {
+                            <div class="banner warn">{icon("alert")}
+                                <span>{if failed { "Server search failed. Showing cached matches." }
+                                       else { "Server search was incomplete. Results may be missing." }}</span>
+                                <button class="btn sm" on:click=move |_| ctx.retry_search.update(|n| *n = n.wrapping_add(1))>"Retry"</button>
+                            </div>
+                        }.into_any()
+                    },
+                    _ => ().into_any(),
+                }}
+            </div>
             <Show when=move || !app.online.get()>
                 <div class="banner offline" role="status">
                     {icon("cloud-off")}
@@ -667,7 +729,7 @@ fn VirtualList() -> impl IntoView {
         <div class="scroller" node_ref=scroller on:scroll=on_scroll
              on:touchstart=on_touch_start on:touchmove=on_touch_move on:touchend=on_touch_end
              role="list" aria-label="Conversations" tabindex="-1">
-            <Show when=move || empty.get() fallback=|| ()>
+            <Show when=move || empty.get() && ctx.search_state.get() != SearchState::Loading fallback=|| ()>
                 <EmptyState />
             </Show>
             <div class="vlist" style:height=move || format!("{}px", total.get())>
@@ -707,8 +769,14 @@ fn EmptyState() -> impl IntoView {
                 } else if !q.is_empty() {
                     view! {
                         <div class="empty-mark muted">{icon("search")}</div>
-                        <h2>"No matches"</h2>
-                        <p>"Nothing cached matches “"{q}"”. Try fewer words, or operators like from: and has:attachment."</p>
+                        {match ctx.search_state.get() {
+                            SearchState::Preview => view! { <h2>"Search your mail"</h2><p>"Press Enter to search mail servers."</p> }.into_any(),
+                            SearchState::Offline | SearchState::Failed | SearchState::Complete { incomplete: true, .. } =>
+                                view! { <h2>"No available matches"</h2><p>"Server search could not finish for “"{q}"”."</p> }.into_any(),
+                            SearchState::Complete { .. } =>
+                                view! { <h2>"No matches"</h2><p>"No mail matches “"{q}"”."</p> }.into_any(),
+                            SearchState::Loading => ().into_any(),
+                        }}
                     }.into_any()
                 } else {
                     let all_caught_up = matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_));

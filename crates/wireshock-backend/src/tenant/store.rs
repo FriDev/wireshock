@@ -201,6 +201,7 @@ impl MsgRow {
 
     pub fn summary(&self) -> MessageSummary {
         MessageSummary {
+            search_only: self.on_demand == 2,
             id: self.id,
             account_id: self.account_id.clone(),
             folder_id: self.folder_id,
@@ -664,6 +665,15 @@ impl Store {
             .collect())
     }
 
+    pub fn oldest_page_uid(&self, folder_id: i64) -> SqlResult<Option<i64>> {
+        #[derive(Deserialize)]
+        struct R { uid: i64 }
+        Ok(self.row::<R>(
+            "SELECT uid FROM messages WHERE folder_id = ? AND uid > 0 AND on_demand < 2 ORDER BY uid LIMIT 1",
+            p![folder_id],
+        )?.map(|r| r.uid))
+    }
+
     pub fn message_by_uid(&self, folder_id: i64, uid: i64) -> SqlResult<Option<MsgRow>> {
         self.row("SELECT * FROM messages WHERE folder_id = ? AND uid = ?", p![folder_id, uid])
     }
@@ -699,6 +709,15 @@ impl Store {
     /// same Message-ID in the folder so client ids stay stable. Returns the
     /// message id and whether it was newly created.
     pub fn insert_message(&self, m: &NewMsg) -> SqlResult<(i64, bool)> {
+        self.insert_message_with_scope(m, i64::from(m.on_demand))
+    }
+
+    /// Keep search hits available by ID without extending the paginated window.
+    pub fn insert_search_hit(&self, m: &NewMsg) -> SqlResult<i64> {
+        self.insert_message_with_scope(m, 2).map(|(id, _)| id)
+    }
+
+    fn insert_message_with_scope(&self, m: &NewMsg, scope: i64) -> SqlResult<(i64, bool)> {
         if let Some(mid) = &m.message_id_hdr {
             let placeholder: Option<IdRow> = self.row(
                 "SELECT id FROM messages WHERE folder_id = ? AND uid < 0 AND message_id_hdr = ? LIMIT 1",
@@ -713,7 +732,25 @@ impl Store {
                 return Ok((ph.id, false));
             }
         }
-        if let Some(existing) = self.message_by_uid(m.folder_id, m.uid)? {
+        if let Some(mut existing) = self.message_by_uid(m.folder_id, m.uid)? {
+            if existing.on_demand == 2 && scope < 2 {
+                let seq = self.next_seq()?;
+                self.exec(
+                    "UPDATE messages SET on_demand = ?, snippet = ?, created_at = ?, seq = ? WHERE id = ?",
+                    p![scope, &m.snippet, now_ms(), seq, existing.id],
+                )?;
+                existing.on_demand = scope;
+                existing.snippet = m.snippet.clone();
+                let body = self.body(existing.id)?
+                    .and_then(|json| serde_json::from_str::<wireshock_types::MessageDetail>(&json).ok())
+                    .and_then(|detail| {
+                        detail.text.or_else(|| detail.html.as_deref().map(|html| wireshock_mail::mime::snippet(html, true)))
+                    })
+                    .unwrap_or_default();
+                self.fts_reindex(&existing, &body)?;
+            } else if existing.on_demand == 2 && scope == 2 {
+                self.exec("UPDATE messages SET created_at = ? WHERE id = ?", p![now_ms(), existing.id])?;
+            }
             return Ok((existing.id, false));
         }
         let seq = self.next_seq()?;
@@ -743,13 +780,13 @@ impl Store {
                 category_str(m.category),
                 m.size,
                 m.modseq,
-                m.on_demand,
+                scope,
                 now_ms(),
                 seq
             ],
         )?;
         let id = r.map(|r| r.id).unwrap_or(0);
-        if !m.on_demand {
+        if scope == 0 {
             let mut to = m.to.clone();
             to.extend(m.cc.iter().cloned());
             self.fts_insert(id, &m.subject, &addr_text(&m.from), &addrs_text(&to), &m.snippet, "")?;
@@ -906,14 +943,14 @@ impl Store {
             p![folder.id, cap],
         )?;
         let stale = self.delete_messages_where(
-            "folder_id = ? AND on_demand = 1 AND created_at < ?",
+            "folder_id = ? AND on_demand > 0 AND created_at < ?",
             p![folder.id, now_ms() - 24 * 3600 * 1000],
         )?;
         Ok(n + stale)
     }
 
     pub fn page(&self, cond: &str, mut params: Vec<V>, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
-        let mut q = format!("SELECT * FROM messages WHERE {cond}");
+        let mut q = format!("SELECT * FROM messages WHERE ({cond}) AND on_demand < 2");
         if let Some(b) = before {
             q.push_str(" AND date < ?");
             params.push(V::Integer(b));

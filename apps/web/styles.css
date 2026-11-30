@@ -939,6 +939,10 @@ textarea:focus {
 .banner span {
   flex: 1;
 }
+.banner .search-spinner {
+  flex: none;
+  display: inline-flex;
+}
 .banner.offline {
   background: var(--surface-2);
   color: var(--text-2);
@@ -1399,6 +1403,7 @@ textarea:focus {
   font-size: 18px;
 }
 .empty p {
+  overflow-wrap: anywhere;
   color: var(--muted);
   max-width: 300px;
   line-height: 1.5;

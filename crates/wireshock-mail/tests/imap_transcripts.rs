@@ -573,3 +573,27 @@ async fn idle_reports_new_mail_and_terminates() {
     };
     tokio::join!(client, server);
 }
+
+#[tokio::test]
+async fn search_encodes_quoted_and_unicode_terms() {
+    let script = vec![
+        s("* OK IMAP ready\r\n"),
+        c("W0001 CAPABILITY"),
+        s("* CAPABILITY IMAP4rev1\r\nW0001 OK CAPABILITY\r\n"),
+        c(r#"W0002 UID SEARCH CHARSET UTF-8 UNSEEN SUBJECT "Q4 \"forecast\"\\draft" NOT TEXT {5}"#),
+        s("+ send literal\r\n"),
+        cb("café".as_bytes()),
+        cb(b"\r\n"),
+        s("* SEARCH 23 5 23\r\nW0002 OK SEARCH completed\r\n"),
+    ];
+    let (stream, server) = pair(script);
+    let client = async move {
+        let mut client = ImapClient::connect(stream).await.unwrap();
+        let ids = client.uid_search_terms(
+            "UNSEEN",
+            &[("SUBJECT", r#"Q4 "forecast"\draft"#), ("NOT TEXT", "café")],
+        ).await.unwrap();
+        assert_eq!(ids, vec![5, 23]);
+    };
+    tokio::join!(client, server);
+}

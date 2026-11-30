@@ -162,7 +162,7 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 } else if open.is_some() {
                     app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
                 } else if !app.search.get_untracked().is_empty() {
-                    app.search.set(String::new());
+                    app.clear_search();
                 } else {
                     handled = false;
                 }

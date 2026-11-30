@@ -68,7 +68,12 @@ pub async fn fetch_raw(ctx: &TenantCtx, row: &MsgRow) -> ApiResult<Vec<u8>> {
                     .folder(row.folder_id)?
                     .ok_or_else(|| SyncError::Internal("folder missing".into()))?;
                 let mut c = session::open_imap(ctx, &account, &creds).await?;
-                c.select(&folder.raw_path, true, None).await?;
+                let selected = c.select(&folder.raw_path, true, None).await?;
+                if let (Some(cached), Some(current)) = (folder.uid_validity, selected.uid_validity) {
+                    if cached != i64::from(current) {
+                        return Err(SyncError::Net("The mail folder changed. Sync and try again.".into()));
+                    }
+                }
                 let raw = c.fetch_raw(row.uid as u32).await?;
                 let _ = c.logout().await;
                 if raw.is_empty() {
@@ -269,12 +274,165 @@ pub fn thread(ctx: &TenantCtx, thread_id: &str) -> ApiResult<Thread> {
     })
 }
 
-pub fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<SearchResults> {
+pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<SearchResults> {
     let text = q.get("q").map(String::as_str).unwrap_or("").trim();
+    if text.len() > 2048 || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+        return Err(ApiErr::bad_request("Invalid search query"));
+    }
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let account_id = q.get("account_id").filter(|a| !a.is_empty()).map(String::as_str);
     let parsed = search::parse(text);
-    if parsed.fts.is_none() && parsed.unread.is_none() && !parsed.pinned && !parsed.has_attachment {
-        return Ok(SearchResults { messages: vec![] });
+    let live = q.get("scope").is_some_and(|s| s == "server");
+    let mut rows = vec![];
+    let mut incomplete = false;
+    if live && !text.is_empty() {
+        let terms = search::imap_terms(text);
+        let terms: Vec<_> = terms.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        let mut keys = Vec::new();
+        if let Some(unread) = parsed.unread {
+            keys.push(if unread { "UNSEEN" } else { "SEEN" });
+        }
+        if let Some(flagged) = parsed.flagged {
+            keys.push(if flagged { "FLAGGED" } else { "UNFLAGGED" });
+        }
+        if keys.is_empty() && terms.is_empty() {
+            if parsed.has_attachment.is_none() {
+                return Ok(SearchResults { messages: vec![], incomplete: false });
+            }
+            keys.push("ALL");
+        }
+        let keys = keys.join(" ");
+        let work = async {
+            for row in ctx.store.account_rows()? {
+                if account_id.is_some_and(|id| id != row.id) {
+                    continue;
+                }
+                let Some(account) = row.account() else {
+                    incomplete = true;
+                    continue;
+                };
+                if account.protocol != Protocol::Imap {
+                    incomplete = true;
+                    continue;
+                }
+                match search_account(ctx, &row, &account, &keys, &terms, parsed.has_attachment, limit, &mut rows).await {
+                    Ok(complete) => incomplete |= !complete,
+                    Err(e) => {
+                        log::warn!("IMAP search failed: {e}");
+                        incomplete = true;
+                    }
+                }
+            }
+            Ok::<(), ApiErr>(())
+        };
+        match ctx.env.with_timeout(FETCH_TIMEOUT_MS, work).await {
+            Some(result) => result?,
+            None => incomplete = true,
+        }
+    }
+    if !live || incomplete {
+        rows.extend(search_cached(ctx, &parsed, account_id, limit)?);
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse((row.date, row.id)));
+    let mut seen = HashSet::new();
+    rows.retain(|row| seen.insert(row.id));
+    let mut rows = dedupe(ctx, rows);
+    rows.truncate(limit);
+    Ok(SearchResults {
+        messages: rows.iter().map(MsgRow::summary).collect(),
+        incomplete,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_account(
+    ctx: &TenantCtx,
+    row: &super::store::AccountRow,
+    account: &Account,
+    keys: &str,
+    terms: &[(&str, &str)],
+    attachment: Option<bool>,
+    limit: usize,
+    results: &mut Vec<MsgRow>,
+) -> Result<bool, SyncError> {
+    let creds = session::load_creds(ctx, row)?;
+    let mut client = session::open_imap(ctx, account, &creds).await?;
+    let folders = sync::imap::list_folders(ctx, &mut client, account, false).await?;
+    let mut complete = !folders.is_empty();
+    for folder in folders {
+        if folder.selectable == 0 || matches!(folder.role(), FolderRole::Trash | FolderRole::Spam) {
+            continue;
+        }
+        let search = async {
+            let selected = client.select(&folder.raw_path, true, None).await?;
+            let Some(validity) = selected.uid_validity.map(i64::from) else {
+                return Ok::<bool, SyncError>(false);
+            };
+            let uids = client.uid_search_terms(keys, terms).await?;
+            let cap = if attachment.is_some() { limit.max(100) * 4 } else { limit };
+            let mut count = 0;
+            let newest: Vec<_> = uids.iter().rev().take(cap).copied().collect();
+            for batch in newest.chunks(50) {
+                let mut fetched = client.fetch_summaries(&wireshock_mail::imap::UidSet(batch.to_vec())).await?;
+                fetched.retain(|message| attachment.is_none_or(|want| want == message.has_attachments));
+                fetched.sort_by_key(|message| std::cmp::Reverse(message.uid));
+                fetched.truncate(limit - count);
+                let previews = sync::imap::fetch_previews(&mut client, &fetched).await;
+                // Validate against the current row after the network awaits, since sync may
+                // have deleted the folder or replaced its UID namespace in the meantime.
+                let Some(current) = ctx.store.folder(folder.id)? else { return Ok(false) };
+                if current.uid_validity.is_some_and(|v| v != validity)
+                    || folder.uid_validity.is_some_and(|v| v != validity)
+                {
+                    return Ok(false);
+                }
+                if current.uid_validity.is_none() {
+                    ctx.store.exec(
+                        "UPDATE folders SET uid_validity = ? WHERE id = ?",
+                        crate::p![validity, folder.id],
+                    )?;
+                }
+                for message in fetched {
+                    let new = sync::imap::to_new_msg(account, &folder, &message, previews.get(&message.uid), true);
+                    let id = ctx.store.insert_search_hit(&new)?;
+                    if let Some(mut hit) = ctx.store.message(id)? {
+                        // The wire flags are fresher unless an optimistic change is in flight.
+                        if hit.pending_until <= now_ms() {
+                            hit.seen = i64::from(new.flags.seen);
+                            hit.flagged = i64::from(new.flags.flagged);
+                            hit.answered = i64::from(new.flags.answered);
+                            hit.draft = i64::from(new.flags.draft);
+                        }
+                        results.push(hit);
+                        count += 1;
+                    }
+                }
+                if count >= limit {
+                    return Ok(true);
+                }
+            }
+            Ok(attachment.is_none() || uids.len() <= cap)
+        };
+        match search.await {
+            Ok(done) => complete &= done,
+            Err(e) => {
+                log::warn!("IMAP folder search failed: {e}");
+                complete = false;
+            }
+        }
+    }
+    let _ = client.logout().await;
+    Ok(complete)
+}
+
+fn search_cached(
+    ctx: &TenantCtx,
+    parsed: &search::ParsedQuery,
+    account_id: Option<&str>,
+    limit: usize,
+) -> ApiResult<Vec<MsgRow>> {
+    if parsed.fts.is_none() && parsed.unread.is_none() && parsed.flagged.is_none() && parsed.has_attachment.is_none() {
+        return Ok(vec![]);
     }
     let mut params: Vec<V> = vec![];
     let mut sql = match &parsed.fts {
@@ -284,31 +442,18 @@ pub fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<SearchR
         }
         None => "SELECT m.* FROM messages m WHERE 1 = 1".to_string(),
     };
-    if let Some(unread) = parsed.unread {
-        sql.push_str(if unread { " AND m.seen = 0" } else { " AND m.seen = 1" });
+    sql.push_str(" AND m.on_demand < 2 AND m.folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))");
+    for (column, value) in [("seen", parsed.unread.map(|unread| !unread)), ("flagged", parsed.flagged), ("has_attachments", parsed.has_attachment)] {
+        if let Some(value) = value {
+            sql.push_str(&format!(" AND m.{column} = ?"));
+            params.push(V::Integer(i64::from(value)));
+        }
     }
-    if parsed.pinned {
-        sql.push_str(" AND m.flagged = 1");
-    }
-    if parsed.has_attachment {
-        sql.push_str(" AND m.has_attachments = 1");
-    }
-    if let Some(acc) = q.get("account_id").filter(|a| !a.is_empty()) {
+    if let Some(acc) = account_id {
         sql.push_str(" AND m.account_id = ?");
-        params.push(V::Text(acc.clone()));
+        params.push(V::Text(acc.to_string()));
     }
     sql.push_str(" ORDER BY m.date DESC LIMIT ?");
     params.push(V::Integer((limit * 2) as i64));
-    let rows: Vec<MsgRow> = match ctx.store.rows(&sql, params) {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("search failed for {text:?}: {e}");
-            vec![]
-        }
-    };
-    let mut rows = dedupe(ctx, rows);
-    rows.truncate(limit);
-    Ok(SearchResults {
-        messages: rows.iter().map(MsgRow::summary).collect(),
-    })
+    Ok(ctx.store.rows(&sql, params)?)
 }

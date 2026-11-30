@@ -495,6 +495,9 @@ pub enum Category {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MessageSummary {
+    /// A sparse IMAP search hit outside the paginated cache.
+    #[serde(default)]
+    pub search_only: bool,
     pub id: MessageId,
     pub account_id: AccountId,
     pub folder_id: FolderId,
@@ -667,13 +670,16 @@ pub struct ApiError {
 // Search
 // ---------------------------------------------------------------------------
 
-/// `GET /api/search?q=&account_id=&limit=` — full-text over cached mail
+/// `GET /api/search?q=&account_id=&limit=&scope=server` searches IMAP.
+/// Without a scope, searches cached mail
 /// (SQLite FTS5 on subject, from, to, snippet, body text when cached).
 /// Supports `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`,
 /// `is:pinned` operators.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchResults {
     pub messages: Vec<MessageSummary>,
+    #[serde(default)]
+    pub incomplete: bool,
 }
 
 // ---------------------------------------------------------------------------

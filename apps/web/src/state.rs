@@ -100,7 +100,6 @@ pub struct App {
     pub toasts: RwSignal<Vec<Toast>>,
     pub compose: RwSignal<Option<ComposeInit>>,
     pub search: RwSignal<String>,
-    pub search_remote: RwSignal<Vec<MessageId>>,
     pub collapsed: RwSignal<HashSet<u8>>,
     pub drawer: RwSignal<bool>,
     pub overlay: RwSignal<Overlay>,
@@ -136,7 +135,6 @@ impl App {
             toasts: RwSignal::new(vec![]),
             compose: RwSignal::new(None),
             search: RwSignal::new(String::new()),
-            search_remote: RwSignal::new(vec![]),
             collapsed: RwSignal::new(HashSet::new()),
             drawer: RwSignal::new(false),
             overlay: RwSignal::new(Overlay::None),
@@ -207,6 +205,13 @@ impl App {
 
     pub fn instance_name(&self) -> Option<String> {
         self.server_info.with(|i| i.as_ref().and_then(|i| i.instance_name.clone()).filter(|n| !n.trim().is_empty()))
+    }
+
+    pub fn clear_search(&self) {
+        self.search.set(String::new());
+        if matches!(self.route.get_untracked(), Route::Mail { mailbox: crate::router::Mailbox::Search(_), .. }) {
+            self.navigate(Route::default());
+        }
     }
 
     pub fn navigate(&self, r: Route) {

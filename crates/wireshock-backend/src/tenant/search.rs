@@ -9,8 +9,8 @@ pub struct ParsedQuery {
     /// FTS5 MATCH expression, `None` when only filters were given.
     pub fts: Option<String>,
     pub unread: Option<bool>,
-    pub pinned: bool,
-    pub has_attachment: bool,
+    pub flagged: Option<bool>,
+    pub has_attachment: Option<bool>,
 }
 
 fn tokenize(q: &str) -> Vec<String> {
@@ -72,10 +72,10 @@ pub fn parse(q: &str) -> ParsedQuery {
         }) {
             let raw_val = &tok[op.len() + 1..];
             match (op, val) {
-                ("has", "attachment" | "attachments" | "file") => out.has_attachment = true,
+                ("has", "attachment" | "attachments" | "file") => out.has_attachment = Some(!neg),
                 ("is", "unread") => out.unread = Some(!neg),
                 ("is", "read") => out.unread = Some(neg),
-                ("is", "pinned" | "starred" | "flagged") => out.pinned = true,
+                ("is", "pinned" | "starred" | "flagged") => out.flagged = Some(!neg),
                 ("from" | "to" | "cc" | "subject", _) => {
                     let col = match op {
                         "from" => "from_text",
@@ -114,6 +114,25 @@ pub fn parse(q: &str) -> ParsedQuery {
     out
 }
 
+/// Compile user operators into trusted IMAP keys and separate string operands.
+pub fn imap_terms(q: &str) -> Vec<(&'static str, String)> {
+    tokenize(q).into_iter().filter_map(|token| {
+        let (negated, term) = token.strip_prefix('-').map_or((false, token.as_str()), |t| (true, t));
+        let lower = term.to_ascii_lowercase();
+        let (key, value) = match lower.split_once(':') {
+            Some(("is", "read" | "unread" | "pinned" | "starred" | "flagged"))
+            | Some(("has", "attachment" | "attachments" | "file")) => return None,
+            Some(("from", _)) => (if negated { "NOT FROM" } else { "FROM" }, &term[5..]),
+            Some(("to", _)) => (if negated { "NOT TO" } else { "TO" }, &term[3..]),
+            Some(("cc", _)) => (if negated { "NOT CC" } else { "CC" }, &term[3..]),
+            Some(("subject", _)) => (if negated { "NOT SUBJECT" } else { "SUBJECT" }, &term[8..]),
+            _ => (if negated { "NOT TEXT" } else { "TEXT" }, term),
+        };
+        let value = value.trim_matches('"').trim();
+        (!value.is_empty()).then(|| (key, value.to_string()))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,15 +151,15 @@ mod tests {
             Some("from_text : \"alice example com\"* AND subject : \"quarterly report\"")
         );
         assert_eq!(p.unread, Some(true));
-        assert!(p.has_attachment);
-        assert!(!p.pinned);
+        assert_eq!(p.has_attachment, Some(true));
+        assert_eq!(p.flagged, None);
     }
 
     #[test]
     fn filters_only() {
         let p = parse("is:pinned");
         assert_eq!(p.fts, None);
-        assert!(p.pinned);
+        assert_eq!(p.flagged, Some(true));
         assert_eq!(parse("is:read").unread, Some(false));
         assert_eq!(parse("-is:unread").unread, Some(false));
     }
@@ -156,6 +175,21 @@ mod tests {
         assert_eq!(parse("-spam").fts, None);
         // Unknown operator falls back to text.
         assert_eq!(parse("foo:bar").fts.as_deref(), Some("\"foo bar\"*"));
+    }
+
+    #[test]
+    fn imap_search_preserves_values_and_exclusions() {
+        assert_eq!(
+            imap_terms(r#"from:alex@example.com -cc:team subject:"Café booking" receipt is:unread has:attachment"#),
+            vec![
+                ("FROM", "alex@example.com".to_string()),
+                ("NOT CC", "team".to_string()),
+                ("SUBJECT", "Café booking".to_string()),
+                ("TEXT", "receipt".to_string()),
+            ],
+        );
+        assert_eq!(parse("-has:attachment -is:pinned").has_attachment, Some(false));
+        assert_eq!(parse("-has:attachment -is:pinned").flagged, Some(false));
     }
 
     #[test]

@@ -746,7 +746,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         } else {
             format!("UID SEARCH {criteria}")
         };
-        let untagged = self.run(vec![Arg::Raw(cmd)]).await?.into_result()?;
+        self.run_uid_search(vec![Arg::Raw(cmd)]).await
+    }
+
+    /// Search with protocol keys supplied by the caller and encoded string operands.
+    pub async fn uid_search_terms(&mut self, keys: &str, terms: &[(&str, &str)]) -> Result<Vec<u32>> {
+        let prefix = if terms.iter().any(|(_, value)| !value.is_ascii()) {
+            "UID SEARCH CHARSET UTF-8"
+        } else {
+            "UID SEARCH"
+        };
+        let mut args = vec![Arg::Raw(prefix.into())];
+        if !keys.is_empty() {
+            args.push(Arg::Raw(format!(" {keys}")));
+        }
+        for (key, value) in terms {
+            args.push(Arg::Raw(format!(" {key} ")));
+            args.push(astring(value));
+        }
+        self.run_uid_search(args).await
+    }
+
+    async fn run_uid_search(&mut self, args: Vec<Arg>) -> Result<Vec<u32>> {
+        let untagged = self.run(args).await?.into_result()?;
         let mut out = Vec::new();
         for r in untagged {
             match r {

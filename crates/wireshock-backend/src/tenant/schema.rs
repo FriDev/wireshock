@@ -69,7 +69,7 @@ const V1: &[&str] = &[
         category TEXT NOT NULL,
         size INTEGER NOT NULL,
         modseq INTEGER,
-        on_demand INTEGER NOT NULL DEFAULT 0,   -- fetched beyond the cache window (not in FTS)
+        on_demand INTEGER NOT NULL DEFAULT 0,   -- 0 = synced, 1 = older page, 2 = search hit
         pending_until INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         seq INTEGER NOT NULL,
