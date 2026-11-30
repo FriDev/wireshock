@@ -132,12 +132,10 @@ pub fn new_ctx(app: App) -> ListCtx {
     let active_search = StoredValue::new_local(None::<web_sys::AbortController>);
     let search_state = Memo::new(move |_| {
         let Some(q) = search_request.get() else { return SearchState::Preview };
-        if !app.online.get() {
-            return SearchState::Offline;
-        }
         let attempt = retry_search.get();
         response.with(|r| match r {
             Some((key, version, state)) if *key == q && *version == attempt => state.clone(),
+            _ if !app.online.get() => SearchState::Offline,
             _ => SearchState::Loading(vec![]),
         })
     });
@@ -145,6 +143,13 @@ pub fn new_ctx(app: App) -> ListCtx {
         let request = search_request.get();
         let online = app.online.get();
         let attempt = retry_search.get();
+        // A sync on tab focus can report connectivity again. Only a new
+        // submission or explicit retry may start another search.
+        if response.with_untracked(|r| r.as_ref().is_some_and(|(key, version, _)| {
+            request.as_ref() == Some(key) && attempt == *version
+        })) {
+            return;
+        }
         response.set(None);
         let request_id = generation.get_value().wrapping_add(1);
         generation.set_value(request_id);
@@ -157,15 +162,14 @@ pub fn new_ctx(app: App) -> ListCtx {
                 return;
             };
             active_search.set_value(Some(controller.clone()));
+            response.set(Some((q.clone(), attempt, SearchState::Loading(vec![]))));
             spawn_local(async move {
                 let current = || generation.try_get_value() == Some(request_id)
-                    && app.online.get_untracked()
                     && retry_search.get_untracked() == attempt
                     && search_request.get_untracked().as_ref() == Some(&q);
                 let update_query = q.clone();
                 let callback = Closure::new(move |line: String| {
                     if generation.try_get_value() != Some(request_id)
-                        || !app.online.get_untracked()
                         || retry_search.get_untracked() != attempt
                         || search_request.get_untracked().as_ref() != Some(&update_query)
                     {
