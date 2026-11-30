@@ -593,11 +593,19 @@ pub struct UserRow {
     pub is_admin: i64,
     #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default)]
+    pub stripe_customer: Option<String>,
+    #[serde(default)]
+    pub paid_accounts: u32,
 }
 
 impl UserRow {
     pub fn plan(&self) -> wireshock_types::Plan {
-        parse_plan(self.plan.as_deref().unwrap_or("free"))
+        if self.paid_accounts >= 5 {
+            wireshock_types::Plan::Pro
+        } else {
+            parse_plan(self.plan.as_deref().unwrap_or("free"))
+        }
     }
 
     pub fn to_api(&self) -> wireshock_types::User {

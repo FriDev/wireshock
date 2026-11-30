@@ -52,7 +52,7 @@ struct Mem {
     /// account id → running IDLE watcher.
     watchers: HashMap<String, crate::sync::idle::Watcher>,
     /// (plan, fetched_at ms) of the owning user.
-    plan: Option<(Plan, i64)>,
+    plan: Option<(Plan, u32, i64)>,
 }
 
 impl TenantCtx {
@@ -95,8 +95,12 @@ impl TenantCtx {
 
     /// The owner's plan and its limits (cached; see [`Self::refresh_plan`]).
     pub fn plan(&self) -> (Plan, PlanLimits) {
-        let plan = self.mem.borrow().plan.map(|(p, _)| p).unwrap_or_default();
-        (plan, self.env.cfg.plans.limits(plan))
+        let (plan, paid_accounts, _) = self.mem.borrow().plan.unwrap_or_default();
+        let mut limits = self.env.cfg.plans.limits(plan);
+        if paid_accounts > 0 {
+            limits.max_accounts = paid_accounts;
+        }
+        (plan, limits)
     }
 
     /// Body cache cap for the owner's plan.
@@ -106,13 +110,13 @@ impl TenantCtx {
 
     /// Re-read the owner's plan from the global DB when the cache is stale.
     pub async fn refresh_plan(&self) {
-        let fresh = self.mem.borrow().plan.is_some_and(|(_, at)| at > now_ms() - PLAN_TTL_MS);
+        let fresh = self.mem.borrow().plan.is_some_and(|(_, _, at)| at > now_ms() - PLAN_TTL_MS);
         if fresh {
             return;
         }
         let Some(user_id) = self.tenant_id() else { return };
         match self.env.db.user_by_id(&user_id).await {
-            Ok(Some(u)) => self.mem.borrow_mut().plan = Some((u.plan(), now_ms())),
+            Ok(Some(u)) => self.mem.borrow_mut().plan = Some((u.plan(), u.paid_accounts, now_ms())),
             Ok(None) => {}
             Err(e) => log::warn!("plan lookup for {user_id} failed: {e}"),
         }
@@ -260,6 +264,9 @@ impl Tenant {
         }
         if let Err(e) = self.ctx.bind_tenant(user_id) {
             return http::error_response(&e);
+        }
+        if req.path == "/api/me/usage" || (req.method == ::http::Method::POST && req.path.starts_with("/api/accounts")) {
+            if let Some((_, _, at)) = &mut self.ctx.mem.borrow_mut().plan { *at = 0; }
         }
         self.ctx.refresh_plan().await;
         match api::handle(self.ctx.clone(), req).await {

@@ -47,8 +47,8 @@
     // Hosted edition: open signups (self-hosted servers default to "invite").
     "SIGNUPS": "open",
     // Plan limits (bytes / seconds). Any field may be omitted (code defaults).
-    "PLAN_FREE": "{\"max_accounts\":10,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
-    "PLAN_PRO": "{\"max_accounts\":50,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
+    "PLAN_FREE": "{\"max_accounts\":2,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
+    "PLAN_PRO": "{\"max_accounts\":5,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
   },
 
   "observability": { "enabled": true },
@@ -61,11 +61,13 @@
         "APP_ORIGIN": "https://app.wireshock.com",
         "RP_ID": "wireshock.com",
         "DEV_MODE": "0",
+        "STRIPE_PRICE": "price_1UhYaRDs3NNwdZTEWb1Hqyv9",
+        "STRIPE_PORTAL": "bpc_1UhYaSDs3NNwdZTEMRn1uNyM",
         "MAIL_FROM": "WireShock <noreply@wireshock.com>",
         "VAPID_SUBJECT": "mailto:support@wireshock.com",
         "SIGNUPS": "open",
-        "PLAN_FREE": "{\"max_accounts\":10,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
-        "PLAN_PRO": "{\"max_accounts\":50,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
+        "PLAN_FREE": "{\"max_accounts\":2,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
+        "PLAN_PRO": "{\"max_accounts\":5,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
       },
       "d1_databases": [
         {

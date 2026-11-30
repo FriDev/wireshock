@@ -15,7 +15,7 @@ platform adapter differs.
 | Providers | IMAP, POP3, SMTP; Gmail and Outlook via XOAUTH2 with the user's own OAuth app | Same |
 | New mail detection | Durable Object alarms: no held sockets, for cost reasons. Faster while a client is connected; `background_sync_secs` per plan when closed. | IMAP IDLE: instant |
 | Notifications | Web Push | Web Push |
-| Limits | Per plan. **Free:** 10 accounts, 500 MB body cache, 5-min background checks, 25 MB sends. **Pro** (later, no billing yet): 50 accounts, 5 GB, 1 min, 35 MB. | Unlimited by default; per-plan limits configurable |
+| Limits | Per plan. **Free:** 2 accounts, 500 MB body cache, 5-min background checks, 25 MB sends. **Pro:** $5/month for 5 accounts, $1/month per additional account, 5 GB, 1 min, 35 MB. | Unlimited by default; per-plan limits configurable |
 
 The web app reads `GET /api/info` (`ServerInfo`) for the instance name and
 signup policy, and `GET /api/me/usage` for the plan and limits.

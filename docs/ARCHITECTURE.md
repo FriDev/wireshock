@@ -69,7 +69,7 @@ Platform-specific policy is configuration (`Config`, `SyncPolicy`):
 | Pass budget | 25 s | 60 s |
 | Concurrency | 4 accounts per DO (6 sockets/invocation) | 4 per tenant + global `sync_concurrency` |
 | Signups | `open` | `invite` by default (first user = admin) |
-| Plan limits | free 10 accounts / 500 MB cache / 300 s background / 25 MB send; pro 50 / 5 GB / 60 s / 35 MB (vars `PLAN_FREE`, `PLAN_PRO`) | effectively unlimited (`[plans.*]`) |
+| Plan limits | free 2 accounts / 500 MB cache / 300 s background / 25 MB send; pro 5 plus purchased accounts / 5 GB / 60 s / 35 MB (vars `PLAN_FREE`, `PLAN_PRO`) | effectively unlimited (`[plans.*]`) |
 
 ## Plans and limits
 

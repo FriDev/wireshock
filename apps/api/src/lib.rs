@@ -7,6 +7,7 @@
 
 pub mod config;
 mod gmail_push;
+mod billing;
 pub mod logging;
 pub mod platform;
 pub mod tenant;
@@ -38,6 +39,9 @@ async fn api(mut req: Request, env: Env) -> Result<Response> {
     let headers = req.headers().clone();
     let creq = platform::to_core(&mut req).await?;
     let tenants = platform::CfTenants(env.clone());
+    if let Some(resp) = billing::route(&env, &core_env, &tenants, &creq).await {
+        return Ok(platform::to_worker(resp));
+    }
     let resp = wireshock_backend::router::handle(&core_env, &tenants, creq).await;
     match &resp.upgrade {
         Some(Upgrade::Events { user_id }) => {

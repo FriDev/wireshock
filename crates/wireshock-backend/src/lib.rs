@@ -38,4 +38,5 @@ pub const GLOBAL_MIGRATIONS: &[(&str, &str)] = &[
     ("0001_init.sql", include_str!("../migrations/global/0001_init.sql")),
     ("0002_selfhost_email_code.sql", include_str!("../migrations/global/0002_selfhost_email_code.sql")),
     ("0003_plans.sql", include_str!("../migrations/global/0003_plans.sql")),
+    ("0005_billing.sql", include_str!("../migrations/global/0005_billing.sql")),
 ];

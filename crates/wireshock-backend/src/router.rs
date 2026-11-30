@@ -38,7 +38,7 @@ fn is_mutating(m: &Method) -> bool {
 /// CSRF: mutating requests need the custom `X-WireShock: 1` header (forces a
 /// CORS preflight for cross-origin callers, which we never grant) and must not
 /// come from another origin.
-fn check_csrf(req: &Request, env: &Env) -> ApiResult<()> {
+pub fn check_csrf(req: &Request, env: &Env) -> ApiResult<()> {
     if !is_mutating(&req.method) {
         return Ok(());
     }

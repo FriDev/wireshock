@@ -71,6 +71,81 @@ fn Meter(label: &'static str, used: String, limit: Option<String>, frac: Option<
     }
 }
 
+#[derive(Clone, serde::Deserialize)]
+struct BillingStatus {
+    manageable: bool,
+    accounts: u32,
+}
+
+#[component]
+fn HostedBilling() -> impl IntoView {
+    let status = RwSignal::new(None::<Result<BillingStatus, api::ApiErr>>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let app = app();
+    let load = move || spawn_local(async move {
+        status.set(Some(api::get("/api/billing").await));
+        sync::refresh_usage(app).await;
+    });
+    load();
+
+    let open = move |_| {
+        let Some(Ok(billing)) = status.get_untracked() else { return };
+        if busy.get_untracked() { return; }
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            #[derive(serde::Deserialize)]
+            struct BillingLink { url: String }
+            let path = if billing.manageable { "/api/billing/portal" } else { "/api/billing/checkout" };
+            match api::post::<_, BillingLink>(path, &serde_json::json!({})).await {
+                Ok(link) if web_sys::window().is_some_and(|w| w.location().set_href(&link.url).is_ok()) => return,
+                Ok(_) => error.set(Some("Could not open Stripe. Please try again.".into())),
+                Err(err) => error.set(Some(err.message())),
+            }
+            busy.set(false);
+        });
+    };
+
+    let hosted = web_sys::window()
+        .and_then(|w| w.location().hostname().ok())
+        .is_some_and(|host| host == "app.wireshock.com");
+    view! {
+        {move || match status.get() {
+            Some(Ok(billing)) => view! {
+                <div class="set-card">
+                    <div class="set-row">
+                        <div class="set-text">
+                            <h3 class="set-label">"WireShock Pro"</h3>
+                            <p>"$5/month for five mail accounts. Each additional account is $1/month."</p>
+                            { (billing.accounts > 0).then(|| view! {
+                                <p>{format!("Your subscription includes {} mail accounts.", billing.accounts)}</p>
+                            }) }
+                        </div>
+                        <button type="button" class="btn primary" disabled=move || busy.get() on:click=open.clone()>
+                            {move || if busy.get() { "Opening Stripe…" } else if billing.manageable { "Manage subscription" } else { "Upgrade to Pro" }}
+                        </button>
+                    </div>
+                    <div class="set-row">
+                        <div class="set-text">
+                            <p>"Your subscription helps pay for hosting and ongoing WireShock development."</p>
+                            <p><a href="https://wireshock.com/self-hosting">"Self-host WireShock for free"</a>" on hardware you own."</p>
+                        </div>
+                    </div>
+                    {move || error.get().map(|message| view! {
+                        <div class="set-row" role="alert"><p>{message}</p></div>
+                    })}
+                </div>
+            }.into_any(),
+            Some(Err(err)) if hosted => view! {
+                <div class="set-row"><p role="status">{err.message()}</p>
+                <button type="button" class="btn" on:click=move |_| load()>"Retry billing"</button></div>
+            }.into_any(),
+            _ => ().into_any(),
+        }}
+    }
+}
+
 #[component]
 pub fn PlanSection() -> impl IntoView {
     let app = app();
@@ -104,14 +179,13 @@ pub fn PlanSection() -> impl IntoView {
                                 <div class="set-row"><div class="set-text"><span class="set-label">"Largest message you can send"</span><p>"Including attachments."</p></div><span class="set-value">{fmt_bytes(b)}</span></div>
                             })}
                         </div>
-                        {(u.plan == Plan::Free && limit(l.max_accounts, NO_LIMIT_ACCOUNTS).is_some()).then(|| view! {
-                            <div class="callout pro-note">{icon("sparkles")}<div>
-                                <b>"Pro — coming soon."</b>" More accounts, a bigger mail cache and faster background sync, for people who live in their inbox. The free plan stays free."
-                            </div></div>
+                        {(u.accounts > l.max_accounts).then(|| view! {
+                            <p class="callout">"Your existing mail accounts stay connected. To add another, increase your account limit or remove enough accounts to make room."</p>
                         })}
                     }.into_any()
                 }
             }}
+            <HostedBilling />
         </section>
     }
 }
