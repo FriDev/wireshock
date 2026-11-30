@@ -14,6 +14,8 @@ extern "C" {
     pub fn is_local_host() -> bool;
     #[wasm_bindgen(catch, js_name = api)]
     pub async fn api_raw(method: &str, path: &str, body: Option<String>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = apiKeepalive)]
+    pub fn api_keepalive(method: &str, path: &str, body: Option<String>);
     #[wasm_bindgen(catch, js_name = streamSearch)]
     pub async fn stream_search(
         path: &str,

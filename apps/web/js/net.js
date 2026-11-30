@@ -66,6 +66,27 @@ export async function api(method, path, body) {
   }
 }
 
+/// Best-effort fire-and-forget request with `keepalive` for flushing queued
+/// optimistic batches when the page is being hidden or closed.
+export function apiKeepalive(method, path, body) {
+  if (globalThis.__wsDemo) {
+    demo().then((m) => m.handle(method, path, body ?? null)).catch(() => {});
+    return;
+  }
+  const headers = { Accept: "application/json" };
+  const init = { method, credentials: "same-origin", headers };
+  if (method !== "GET") headers["X-WireShock"] = "1";
+  if (body != null) {
+    headers["Content-Type"] = "application/json";
+    init.body = body;
+    // Browsers reject keepalive payloads above 64 KiB.
+    if (body.length <= 60000) init.keepalive = true;
+  } else {
+    init.keepalive = true;
+  }
+  fetch(path, init).catch(() => {});
+}
+
 export async function streamSearch(path, controller, onUpdate) {
   const timer = setTimeout(() => controller.abort(), 30000);
   try {

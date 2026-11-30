@@ -7,18 +7,44 @@ use crate::state::*;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use wireshock_types::*;
 
 const BODY_CACHE_MAX: u32 = 400;
+const NON_DESTRUCTIVE_DEBOUNCE_MS: f64 = 450.0;
+const NON_DESTRUCTIVE_MAX_WAIT_MS: f64 = 2000.0;
+const DESTRUCTIVE_DEBOUNCE_MS: f64 = 3000.0;
+const DESTRUCTIVE_TOAST_TTL_MS: u32 = 3300;
+const MAX_BATCH_IDS: usize = 500;
+const MAX_BATCH_OPS: usize = 50;
+
+#[derive(Clone, Debug)]
+struct BufferedAction {
+    batch_id: u32,
+    action: MessageAction,
+    ids: Vec<MessageId>,
+    snapshots: HashMap<MessageId, MessageSummary>,
+    conversations: HashSet<(AccountId, String)>,
+    destructive: bool,
+    toast_id: Option<u32>,
+    first_at: f64,
+    flush_at: f64,
+}
 
 thread_local! {
     static PULLING: Cell<bool> = const { Cell::new(false) };
     static PULL_AGAIN: Cell<bool> = const { Cell::new(false) };
     static DRAINING: Cell<bool> = const { Cell::new(false) };
+    static DRAIN_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static ACTION_BUFFER: RefCell<Vec<BufferedAction>> = const { RefCell::new(Vec::new()) };
+    static NEXT_BATCH_ID: Cell<u32> = const { Cell::new(1) };
+    static FLUSH_GEN: Cell<u32> = const { Cell::new(0) };
+    static IDB_DIRTY_PUT: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
+    static IDB_DIRTY_DEL: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
+    static IDB_FLUSH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -392,7 +418,13 @@ fn wire_live(app: App) {
                 drain_outbox(app).await;
                 pull(app).await;
             });
+        } else {
+            // Persist and dispatch any debounced optimistic batches before backgrounding.
+            flush_all(app, false);
         }
+    });
+    let _ = window_event_listener(leptos::ev::pagehide, move |_| {
+        flush_all(app, true);
     });
 
     // Badge = total unread in inboxes.
@@ -483,6 +515,10 @@ fn on_event(app: App, ev: ServerEvent) {
 }
 
 pub async fn wipe_local(app: App) {
+    ACTION_BUFFER.with(|b| b.borrow_mut().clear());
+    FLUSH_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+    IDB_DIRTY_PUT.with(|s| s.borrow_mut().clear());
+    IDB_DIRTY_DEL.with(|s| s.borrow_mut().clear());
     let _ = js::idb_clear(r#"["accounts","folders","messages","bodies","meta","outbox","drafts"]"#).await;
     app.accounts.set(vec![]);
     app.folders.set(HashMap::new());
@@ -555,7 +591,9 @@ pub async fn pull(app: App) {
 }
 
 async fn apply_changes(app: App, ch: &Changes) {
+    let buffered = buffered_ids();
     let pending = app.pending.get_untracked();
+    let has_optimistic = !buffered.is_empty() || !pending.is_empty();
     if !ch.accounts.is_empty() || !ch.deleted_accounts.is_empty() {
         app.accounts.update(|list| {
             for a in &ch.accounts {
@@ -571,20 +609,39 @@ async fn apply_changes(app: App, ch: &Changes) {
     if !ch.folders.is_empty() || !ch.deleted_folders.is_empty() {
         app.folders.update(|map| {
             for f in &ch.folders {
-                map.insert(f.id, f.clone());
+                let mut next = f.clone();
+                if has_optimistic {
+                    // Keep optimistic unread counts steady until buffered/outbox
+                    // mutations finish syncing to the server.
+                    if let Some(prev) = map.get(&f.id) {
+                        next.unread = prev.unread;
+                    }
+                }
+                map.insert(f.id, next);
             }
             for id in &ch.deleted_folders {
                 map.remove(id);
             }
         });
     }
-    let msgs: Vec<&MessageSummary> = ch.messages.iter().filter(|m| !pending.contains_key(&m.id)).collect();
-    if !msgs.is_empty() || !ch.deleted_messages.is_empty() || !ch.deleted_accounts.is_empty() {
+    let msgs: Vec<MessageSummary> = ch
+        .messages
+        .iter()
+        .filter(|m| !pending.contains_key(&m.id) && !buffered.contains(&m.id))
+        .cloned()
+        .collect();
+    let del_msgs: Vec<MessageId> = ch
+        .deleted_messages
+        .iter()
+        .copied()
+        .filter(|id| !buffered.contains(id))
+        .collect();
+    if !msgs.is_empty() || !del_msgs.is_empty() || !ch.deleted_accounts.is_empty() {
         app.messages.update(|map| {
             for m in &msgs {
-                map.insert(m.id, (*m).clone());
+                map.insert(m.id, m.clone());
             }
-            for id in &ch.deleted_messages {
+            for id in &del_msgs {
                 map.remove(id);
             }
             if !ch.deleted_accounts.is_empty() {
@@ -596,14 +653,16 @@ async fn apply_changes(app: App, ch: &Changes) {
         app.settings.set(s.clone());
         meta_set("settings", s).await;
     }
-    prime_unread(app);
+    if !has_optimistic {
+        prime_unread(app);
+    }
     spawn_local(refresh_local_drafts_count(app));
     idb_put("accounts", &ch.accounts).await;
     idb_put("folders", &ch.folders).await;
-    idb_put("messages", &ch.messages).await;
+    idb_put("messages", &msgs).await;
     idb_del("accounts", &ch.deleted_accounts).await;
     idb_del("folders", &ch.deleted_folders).await;
-    idb_del("messages", &ch.deleted_messages).await;
+    idb_del("messages", &del_msgs).await;
 }
 
 async fn on_unauthorized(app: App) {
@@ -687,7 +746,7 @@ pub async fn load_thread(app: App, thread_id: String) {
 }
 
 // ---------------------------------------------------------------------------
-// Optimistic actions + outbox
+// Optimistic actions + debounced batching + outbox
 // ---------------------------------------------------------------------------
 
 fn set_pending(app: App, items: &[OutboxItem]) {
@@ -701,19 +760,267 @@ fn set_pending(app: App, items: &[OutboxItem]) {
     app.outbox_count.set(items.len());
 }
 
-/// Apply an action locally, then queue it. Destructive actions (archive,
-/// trash, spam, move) wait a few seconds so "Undo" never hits the server.
-pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
-    if ids.is_empty() {
+fn buffered_ids() -> HashSet<MessageId> {
+    ACTION_BUFFER.with(|buf| {
+        let mut set = HashSet::new();
+        for b in buf.borrow().iter() {
+            for &id in &b.ids {
+                set.insert(id);
+            }
+        }
+        set
+    })
+}
+
+fn has_buffered() -> bool {
+    ACTION_BUFFER.with(|buf| !buf.borrow().is_empty())
+}
+
+/// True when `id` has a local optimistic mutation (either debounced in memory
+/// or queued in the offline outbox) that server deltas must not clobber.
+pub fn is_protected(app: App, id: MessageId) -> bool {
+    app.pending.with_untracked(|p| p.contains_key(&id))
+        || ACTION_BUFFER.with(|buf| buf.borrow().iter().any(|b| b.ids.contains(&id)))
+}
+
+fn is_destructive(action: &MessageAction) -> bool {
+    matches!(
+        action,
+        MessageAction::Archive
+            | MessageAction::Trash
+            | MessageAction::Spam
+            | MessageAction::Move { .. }
+            | MessageAction::Delete
+            | MessageAction::NotSpam
+    )
+}
+
+fn destructive_label(action: &MessageAction) -> &'static str {
+    match action {
+        MessageAction::Archive => "Archived",
+        MessageAction::Trash => "Moved to Trash",
+        MessageAction::Spam => "Marked as spam",
+        MessageAction::NotSpam => "Moved to Inbox",
+        MessageAction::Delete => "Deleted forever",
+        _ => "Moved",
+    }
+}
+
+fn destructive_toast_text(action: &MessageAction, conv_count: usize) -> String {
+    let label = destructive_label(action);
+    if conv_count > 1 {
+        format!("{label} · {conv_count} conversations")
+    } else {
+        label.to_string()
+    }
+}
+
+/// Coalesce adjacent identical `ActionOp`s (deduplicating IDs within each op).
+fn coalesce_action_ops(ops: Vec<ActionOp>) -> Vec<ActionOp> {
+    let mut out: Vec<ActionOp> = Vec::with_capacity(ops.len());
+    for op in ops {
+        if op.ids.is_empty() {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.action == op.action && last.ids.len() + op.ids.len() <= MAX_BATCH_IDS {
+                for id in op.ids {
+                    if !last.ids.contains(&id) {
+                        last.ids.push(id);
+                    }
+                }
+                continue;
+            }
+        }
+        let mut deduped = Vec::with_capacity(op.ids.len());
+        for id in op.ids {
+            if !deduped.contains(&id) {
+                deduped.push(id);
+            }
+        }
+        out.push(ActionOp { ids: deduped, action: op.action });
+    }
+    out
+}
+
+fn build_action_outbox_item(ops: Vec<ActionOp>) -> Option<OutboxItem> {
+    let ops = coalesce_action_ops(ops);
+    if ops.is_empty() {
+        return None;
+    }
+    let client_op_id = js::random_id();
+    let mut all_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for op in &ops {
+        for &id in &op.ids {
+            if seen.insert(id) {
+                all_ids.push(id);
+            }
+        }
+    }
+    let (path, body) = if ops.len() == 1 {
+        let op = ops.into_iter().next().unwrap();
+        let req = ActionRequest {
+            client_op_id: client_op_id.clone(),
+            ids: op.ids,
+            action: op.action,
+        };
+        ("/api/messages/actions".to_string(), serde_json::to_string(&req).unwrap_or_default())
+    } else {
+        let req = BatchActionRequest {
+            client_op_id: client_op_id.clone(),
+            actions: ops,
+        };
+        ("/api/messages/actions/batch".to_string(), serde_json::to_string(&req).unwrap_or_default())
+    };
+    Some(OutboxItem {
+        id: client_op_id,
+        kind: "action".into(),
+        path,
+        body,
+        created_at: js::now(),
+        ids: all_ids,
+    })
+}
+
+fn schedule_flush(app: App) {
+    let next_at = ACTION_BUFFER.with(|buf| {
+        buf.borrow()
+            .iter()
+            .map(|b| b.flush_at)
+            .reduce(f64::min)
+    });
+    let gen = FLUSH_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    let Some(target) = next_at else {
+        return;
+    };
+    let delay_ms = (target - js::now()).max(0.0).ceil() as u64;
+    set_timeout(
+        move || {
+            if FLUSH_GEN.with(|g| g.get()) == gen {
+                flush_due(app, false, false);
+            }
+        },
+        Duration::from_millis(delay_ms),
+    );
+}
+
+/// Immediately flush all buffered actions (used on `visibilitychange` hidden
+/// and `pagehide` so rapid bursts are never lost when closing or switching tabs).
+pub fn flush_all(app: App, keepalive: bool) {
+    flush_idb_dirty_now(app);
+    flush_due(app, true, keepalive);
+}
+
+fn flush_due(app: App, force_all: bool, keepalive: bool) {
+    let now = js::now();
+    let ready: Vec<BufferedAction> = ACTION_BUFFER.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if buf.is_empty() {
+            return Vec::new();
+        }
+        if force_all {
+            return std::mem::take(&mut *buf);
+        }
+        // Determine the latest due index; if a destructive op is due, include
+        // any earlier non-destructive ops so causal order (e.g. MarkRead before
+        // Archive) is preserved and they ride in the same batch request.
+        let mut due_flags: Vec<bool> = buf.iter().map(|b| b.flush_at <= now + 50.0).collect();
+        let mut last_destructive_due = None;
+        for (i, b) in buf.iter().enumerate() {
+            if due_flags[i] && b.destructive {
+                last_destructive_due = Some(i);
+            }
+        }
+        if let Some(last_idx) = last_destructive_due {
+            for i in 0..last_idx {
+                if !buf[i].destructive {
+                    due_flags[i] = true;
+                }
+            }
+        }
+        let mut extracted = Vec::new();
+        let mut kept = Vec::new();
+        for (entry, is_due) in buf.drain(..).zip(due_flags) {
+            if is_due {
+                extracted.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        *buf = kept;
+        extracted
+    });
+
+    schedule_flush(app);
+
+    if ready.is_empty() {
         return;
     }
-    let snapshot: Vec<MessageSummary> = app.messages.with_untracked(|m| ids.iter().filter_map(|i| m.get(i).cloned()).collect());
-    apply_local(app, &ids, &action);
-    let destructive = matches!(
-        action,
-        MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::Move { .. } | MessageAction::Delete | MessageAction::NotSpam
-    );
-    let req = ActionRequest { client_op_id: js::random_id(), ids: ids.clone(), action: action.clone() };
+
+    let ops: Vec<ActionOp> = ready
+        .into_iter()
+        .map(|b| ActionOp { ids: b.ids, action: b.action })
+        .collect();
+    let Some(item) = build_action_outbox_item(ops) else {
+        return;
+    };
+
+    if keepalive {
+        // Fire a keepalive POST immediately so tab close delivers the batch,
+        // and also persist to IDB outbox (idempotent via client_op_id) in case
+        // the network is down when the tab closes.
+        js::api_keepalive("POST", &item.path, Some(item.body.clone()));
+        let item_idb = item.clone();
+        spawn_local(async move {
+            idb_put("outbox", std::slice::from_ref(&item_idb)).await;
+        });
+        return;
+    }
+
+    spawn_local(push_outbox(app, item));
+}
+
+fn undo_batch(app: App, batch_id: u32) {
+    let removed = ACTION_BUFFER.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.iter().position(|b| b.batch_id == batch_id).map(|i| buf.remove(i))
+    });
+    let Some(batch) = removed else {
+        return;
+    };
+    let snapshot: Vec<MessageSummary> = batch.snapshots.into_values().collect();
+    restore(app, snapshot);
+    schedule_flush(app);
+}
+
+/// Apply an action optimistically in the UI immediately, then coalesce and
+/// debounce it into a batched server update. Rapid bursts (e.g. hitting `e`
+/// repeatedly to archive many conversations) update the UI instantaneously,
+/// share a single updating Undo toast, and flush in a single batch request.
+pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
+    let mut deduped = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !deduped.contains(&id) {
+            deduped.push(id);
+        }
+    }
+    if deduped.is_empty() {
+        return;
+    }
+    let snapshot: Vec<MessageSummary> = app
+        .messages
+        .with_untracked(|m| deduped.iter().filter_map(|i| m.get(i).cloned()).collect());
+    apply_local(app, &deduped, &action);
+
+    let destructive = is_destructive(&action);
+    let now = js::now();
+    let mut should_flush_now = false;
+
     if !destructive {
         if let MessageAction::SetCategory { category, remember_sender } = &action {
             let label = category_label(*category);
@@ -723,49 +1030,214 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
                 app.toast(format!("Moved to {label}"));
             }
         }
-        spawn_local(enqueue(app, req));
-        return;
-    }
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let c2 = cancelled.clone();
-    let n = snapshot.iter().map(|m| (&m.account_id, &m.thread_id)).collect::<std::collections::HashSet<_>>().len().max(1);
-    let label = match &action {
-        MessageAction::Archive => "Archived",
-        MessageAction::Trash => "Moved to Trash",
-        MessageAction::Spam => "Marked as spam",
-        MessageAction::NotSpam => "Moved to Inbox",
-        MessageAction::Delete => "Deleted forever",
-        _ => "Moved",
-    };
-    let text = if n > 1 { format!("{label} · {n} conversations") } else { label.to_string() };
-    let tid = app.toast_action(text, "Undo", 5000, move || {
-        c2.store(true, std::sync::atomic::Ordering::Relaxed);
-        restore(app, snapshot.clone());
-    });
-    let req2 = req.clone();
-    set_timeout(
-        move || {
-            if !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                spawn_local(enqueue(app, req2));
+        let id_set: HashSet<MessageId> = deduped.iter().copied().collect();
+        ACTION_BUFFER.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            // Coalesce with the latest compatible non-destructive entry as long
+            // as no later entry touches any of the same message IDs.
+            let mut merged = false;
+            for i in (0..buf.len()).rev() {
+                if !buf[i].destructive
+                    && buf[i].action == action
+                    && buf[i].ids.len() + deduped.len() <= MAX_BATCH_IDS
+                {
+                    for &id in &deduped {
+                        if !buf[i].ids.contains(&id) {
+                            buf[i].ids.push(id);
+                        }
+                    }
+                    buf[i].flush_at = (now + NON_DESTRUCTIVE_DEBOUNCE_MS)
+                        .min(buf[i].first_at + NON_DESTRUCTIVE_MAX_WAIT_MS);
+                    should_flush_now = buf[i].ids.len() >= MAX_BATCH_IDS;
+                    merged = true;
+                    break;
+                }
+                if buf[i].ids.iter().any(|id| id_set.contains(id)) {
+                    break;
+                }
             }
-        },
-        Duration::from_millis(4800),
-    );
-    // If the page is being hidden, flush immediately.
-    let _ = tid;
+            if !merged {
+                let batch_id = NEXT_BATCH_ID.with(|n| {
+                    let id = n.get();
+                    n.set(id.wrapping_add(1));
+                    id
+                });
+                let flush_at = now + NON_DESTRUCTIVE_DEBOUNCE_MS;
+                should_flush_now = deduped.len() >= MAX_BATCH_IDS;
+                buf.push(BufferedAction {
+                    batch_id,
+                    action: action.clone(),
+                    ids: deduped,
+                    snapshots: HashMap::new(),
+                    conversations: HashSet::new(),
+                    destructive: false,
+                    toast_id: None,
+                    first_at: now,
+                    flush_at,
+                });
+            }
+        });
+    } else {
+        let mut toast_update: Option<(u32, Option<u32>, MessageAction, usize)> = None;
+        ACTION_BUFFER.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            // Coalesce consecutive same-action destructive bursts (e.g. rapid `e`)
+            // into one active undoable batch with an in-place updating toast.
+            let can_merge_last = buf
+                .iter()
+                .rposition(|b| b.destructive)
+                .filter(|&idx| {
+                    buf[idx].action == action
+                        && buf[idx].ids.len() + deduped.len() <= MAX_BATCH_IDS
+                });
+            if let Some(idx) = can_merge_last {
+                let entry = &mut buf[idx];
+                for &id in &deduped {
+                    if !entry.ids.contains(&id) {
+                        entry.ids.push(id);
+                    }
+                }
+                for m in &snapshot {
+                    entry.snapshots.entry(m.id).or_insert_with(|| m.clone());
+                    entry.conversations.insert((m.account_id.clone(), m.thread_id.clone()));
+                }
+                entry.flush_at = now + DESTRUCTIVE_DEBOUNCE_MS;
+                should_flush_now = entry.ids.len() >= MAX_BATCH_IDS;
+                toast_update = Some((
+                    entry.batch_id,
+                    entry.toast_id,
+                    entry.action.clone(),
+                    entry.conversations.len().max(1),
+                ));
+            } else {
+                let batch_id = NEXT_BATCH_ID.with(|n| {
+                    let id = n.get();
+                    n.set(id.wrapping_add(1));
+                    id
+                });
+                let mut snapshots = HashMap::with_capacity(snapshot.len());
+                let mut conversations = HashSet::new();
+                for m in snapshot {
+                    conversations.insert((m.account_id.clone(), m.thread_id.clone()));
+                    snapshots.insert(m.id, m);
+                }
+                let conv_count = conversations.len().max(1);
+                should_flush_now = deduped.len() >= MAX_BATCH_IDS;
+                buf.push(BufferedAction {
+                    batch_id,
+                    action: action.clone(),
+                    ids: deduped,
+                    snapshots,
+                    conversations,
+                    destructive: true,
+                    toast_id: None,
+                    first_at: now,
+                    flush_at: now + DESTRUCTIVE_DEBOUNCE_MS,
+                });
+                toast_update = Some((batch_id, None, action.clone(), conv_count));
+            }
+        });
+
+        if let Some((batch_id, existing_tid, act_kind, conv_count)) = toast_update {
+            let text = destructive_toast_text(&act_kind, conv_count);
+            let undo_cb: crate::state::Action = std::sync::Arc::new(move || undo_batch(app, batch_id));
+            let new_tid = app.upsert_toast(
+                existing_tid,
+                text,
+                ToastKind::Info,
+                Some(("Undo".to_string(), undo_cb)),
+                DESTRUCTIVE_TOAST_TTL_MS,
+            );
+            ACTION_BUFFER.with(|buf| {
+                if let Some(entry) = buf.borrow_mut().iter_mut().find(|b| b.batch_id == batch_id) {
+                    entry.toast_id = Some(new_tid);
+                }
+            });
+        }
+    }
+
+    if should_flush_now {
+        // Force-flush batches that reached MAX_BATCH_IDS to stay well below server limits.
+        ACTION_BUFFER.with(|buf| {
+            for b in buf.borrow_mut().iter_mut() {
+                if b.ids.len() >= MAX_BATCH_IDS {
+                    b.flush_at = now;
+                }
+            }
+        });
+        flush_due(app, false, false);
+    } else {
+        schedule_flush(app);
+    }
 }
 
 fn restore(app: App, snapshot: Vec<MessageSummary>) {
+    let ids: Vec<MessageId> = snapshot.iter().map(|m| m.id).collect();
     app.messages.update(|map| {
         for m in &snapshot {
             map.insert(m.id, m.clone());
         }
     });
     recount_folders(app);
+    mark_idb_dirty(app, &ids);
+}
+
+fn mark_idb_dirty(app: App, ids: &[MessageId]) {
+    let (changed, removed): (Vec<MessageId>, Vec<MessageId>) = app.messages.with_untracked(|m| {
+        let mut ch = Vec::new();
+        let mut rm = Vec::new();
+        for &id in ids {
+            if m.contains_key(&id) {
+                ch.push(id);
+            } else {
+                rm.push(id);
+            }
+        }
+        (ch, rm)
+    });
+    IDB_DIRTY_PUT.with(|p| {
+        let mut p = p.borrow_mut();
+        IDB_DIRTY_DEL.with(|d| {
+            let mut d = d.borrow_mut();
+            for id in changed {
+                d.remove(&id);
+                p.insert(id);
+            }
+            for id in removed {
+                p.remove(&id);
+                d.insert(id);
+            }
+        });
+    });
+    if !IDB_FLUSH_SCHEDULED.with(|s| s.replace(true)) {
+        set_timeout(
+            move || {
+                IDB_FLUSH_SCHEDULED.with(|s| s.set(false));
+                flush_idb_dirty_now(app);
+            },
+            Duration::from_millis(150),
+        );
+    }
+}
+
+fn flush_idb_dirty_now(app: App) {
+    let put_ids: Vec<MessageId> = IDB_DIRTY_PUT.with(|p| p.borrow_mut().drain().collect());
+    let del_ids: Vec<MessageId> = IDB_DIRTY_DEL.with(|d| d.borrow_mut().drain().collect());
+    if put_ids.is_empty() && del_ids.is_empty() {
+        return;
+    }
+    let changed: Vec<MessageSummary> = app
+        .messages
+        .with_untracked(|m| put_ids.iter().filter_map(|i| m.get(i).cloned()).collect());
+    spawn_local(async move {
+        idb_put("messages", &changed).await;
+        idb_del("messages", &del_ids).await;
+    });
 }
 
 fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
     let target_for = |acc: &str, role: FolderRole| app.role_folder(acc, role);
+    let mut dirty_ids: Vec<MessageId> = ids.to_vec();
     app.messages.update(|map| {
         for id in ids {
             let Some(m) = map.get_mut(id) else { continue };
@@ -798,7 +1270,7 @@ fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
             }
         }
         if let MessageAction::SetCategory { category, remember_sender: true } = action {
-            let senders: std::collections::HashSet<String> = ids
+            let senders: HashSet<String> = ids
                 .iter()
                 .filter_map(|i| map.get(i))
                 .map(|m| m.from.email.trim().to_ascii_lowercase())
@@ -808,18 +1280,21 @@ fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
                 for m in map.values_mut() {
                     if senders.contains(&m.from.email.trim().to_ascii_lowercase()) {
                         m.category = *category;
+                        dirty_ids.push(m.id);
                     }
                 }
             }
         }
     });
+    if is_destructive(action) {
+        app.selected.update(|sel| {
+            for id in ids {
+                sel.remove(id);
+            }
+        });
+    }
     recount_folders(app);
-    let changed: Vec<MessageSummary> = app.messages.with_untracked(|m| ids.iter().filter_map(|i| m.get(i).cloned()).collect());
-    let removed: Vec<MessageId> = app.messages.with_untracked(|m| ids.iter().filter(|i| !m.contains_key(i)).cloned().collect());
-    spawn_local(async move {
-        idb_put("messages", &changed).await;
-        idb_del("messages", &removed).await;
-    });
+    mark_idb_dirty(app, &dirty_ids);
 }
 
 /// Recompute unread counts for folders whose messages we hold locally.
@@ -852,7 +1327,7 @@ fn recount_folders(app: App) {
 }
 
 thread_local! {
-    static LOCAL_UNREAD: std::cell::RefCell<Option<HashMap<FolderId, u32>>> = const { std::cell::RefCell::new(None) };
+    static LOCAL_UNREAD: RefCell<Option<HashMap<FolderId, u32>>> = const { RefCell::new(None) };
 }
 
 /// Prime the local unread baseline (call after loading/pulling).
@@ -867,18 +1342,6 @@ pub fn prime_unread(app: App) {
         c
     });
     LOCAL_UNREAD.with(|p| *p.borrow_mut() = Some(counts));
-}
-
-async fn enqueue(app: App, req: ActionRequest) {
-    let item = OutboxItem {
-        id: req.client_op_id.clone(),
-        kind: "action".into(),
-        path: "/api/messages/actions".into(),
-        body: serde_json::to_string(&req).unwrap_or_default(),
-        created_at: js::now(),
-        ids: req.ids.clone(),
-    };
-    push_outbox(app, item).await;
 }
 
 pub async fn enqueue_send(app: App, req: SendRequest) {
@@ -904,42 +1367,142 @@ async fn push_outbox(app: App, item: OutboxItem) {
     drain_outbox(app).await;
 }
 
+fn parse_outbox_action_ops(item: &OutboxItem) -> Option<Vec<ActionOp>> {
+    if item.kind != "action" {
+        return None;
+    }
+    if item.path == "/api/messages/actions/batch" {
+        serde_json::from_str::<BatchActionRequest>(&item.body)
+            .ok()
+            .map(|r| r.actions)
+    } else if item.path == "/api/messages/actions" {
+        serde_json::from_str::<ActionRequest>(&item.body)
+            .ok()
+            .map(|r| vec![ActionOp { ids: r.ids, action: r.action }])
+    } else {
+        None
+    }
+}
+
 pub async fn drain_outbox(app: App) {
     if DRAINING.with(|d| d.replace(true)) {
+        DRAIN_AGAIN.with(|a| a.set(true));
         return;
     }
-    let mut items: Vec<OutboxItem> = idb_all("outbox").await;
-    items.sort_by(|a, b| a.created_at.partial_cmp(&b.created_at).unwrap_or(std::cmp::Ordering::Equal));
-    let mut remaining = items.clone();
     let mut sent_any = false;
-    for it in items {
-        match api::post_raw(&it.path, it.body.clone()).await {
-            Ok(()) => {
-                idb_del("outbox", std::slice::from_ref(&it.id)).await;
-                remaining.retain(|x| x.id != it.id);
-                if it.kind == "send" {
-                    sent_any = true;
-                    let scheduled = serde_json::from_str::<SendRequest>(&it.body).ok().and_then(|r| r.send_at).is_some();
-                    app.toast_ok(if scheduled { "Scheduled" } else { "Sent" });
+    let mut remaining: Vec<OutboxItem>;
+    loop {
+        DRAIN_AGAIN.with(|a| a.set(false));
+        let mut items: Vec<OutboxItem> = idb_all("outbox").await;
+        items.sort_by(|a, b| {
+            a.created_at
+                .partial_cmp(&b.created_at)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        remaining = items.clone();
+        let mut idx = 0;
+        let mut stopped = false;
+        while idx < items.len() {
+            // Coalesce consecutive queued action items (e.g. built up while
+            // offline or during an in-flight request) into one batch POST.
+            if items[idx].kind == "action" {
+                let mut group_ids = Vec::new();
+                let mut group_ops = Vec::new();
+                let mut total_msg_ids = 0usize;
+                let mut j = idx;
+                while j < items.len() && items[j].kind == "action" {
+                    let Some(ops) = parse_outbox_action_ops(&items[j]) else {
+                        break;
+                    };
+                    let add_ids: usize = ops.iter().map(|o| o.ids.len()).sum();
+                    if !group_ids.is_empty()
+                        && (group_ops.len() + ops.len() > MAX_BATCH_OPS
+                            || total_msg_ids + add_ids > MAX_BATCH_IDS)
+                    {
+                        break;
+                    }
+                    group_ids.push(items[j].id.clone());
+                    group_ops.extend(ops);
+                    total_msg_ids += add_ids;
+                    j += 1;
+                }
+                if group_ids.len() > 1 {
+                    let coalesced = coalesce_action_ops(group_ops);
+                    let req = BatchActionRequest {
+                        client_op_id: group_ids[0].clone(),
+                        actions: coalesced,
+                    };
+                    let body = serde_json::to_string(&req).unwrap_or_default();
+                    match api::post_raw("/api/messages/actions/batch", body).await {
+                        Ok(()) => {
+                            idb_del("outbox", &group_ids).await;
+                            remaining.retain(|x| !group_ids.contains(&x.id));
+                        }
+                        Err(e) if e.retryable() => {
+                            app.online.set(!e.is_offline());
+                            let _ = js::request_bg_sync().await;
+                            stopped = true;
+                            break;
+                        }
+                        Err(ApiErr::Unauthorized) => {
+                            stopped = true;
+                            break;
+                        }
+                        Err(e) => {
+                            idb_del("outbox", &group_ids).await;
+                            remaining.retain(|x| !group_ids.contains(&x.id));
+                            app.toast_err(format!("Couldn't apply those changes: {}", e.message()));
+                        }
+                    }
+                    idx = j;
+                    continue;
                 }
             }
-            Err(e) if e.retryable() => {
-                app.online.set(!e.is_offline());
-                let _ = js::request_bg_sync().await;
-                break;
+
+            let it = &items[idx];
+            match api::post_raw(&it.path, it.body.clone()).await {
+                Ok(()) => {
+                    idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                    remaining.retain(|x| x.id != it.id);
+                    if it.kind == "send" {
+                        sent_any = true;
+                        let scheduled = serde_json::from_str::<SendRequest>(&it.body)
+                            .ok()
+                            .and_then(|r| r.send_at)
+                            .is_some();
+                        app.toast_ok(if scheduled { "Scheduled" } else { "Sent" });
+                    }
+                }
+                Err(e) if e.retryable() => {
+                    app.online.set(!e.is_offline());
+                    let _ = js::request_bg_sync().await;
+                    stopped = true;
+                    break;
+                }
+                Err(ApiErr::Unauthorized) => {
+                    stopped = true;
+                    break;
+                }
+                Err(e) => {
+                    idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                    remaining.retain(|x| x.id != it.id);
+                    let what = if it.kind == "send" {
+                        "Couldn't send your message"
+                    } else {
+                        "Couldn't apply that change"
+                    };
+                    app.toast_err(format!("{what}: {}", e.message()));
+                }
             }
-            Err(ApiErr::Unauthorized) => break,
-            Err(e) => {
-                idb_del("outbox", std::slice::from_ref(&it.id)).await;
-                remaining.retain(|x| x.id != it.id);
-                let what = if it.kind == "send" { "Couldn't send your message" } else { "Couldn't apply that change" };
-                app.toast_err(format!("{what}: {}", e.message()));
-            }
+            idx += 1;
+        }
+        set_pending(app, &remaining);
+        if stopped || !DRAIN_AGAIN.with(|a| a.get()) {
+            break;
         }
     }
-    set_pending(app, &remaining);
     DRAINING.with(|d| d.set(false));
-    if sent_any || remaining.is_empty() {
+    if sent_any || (remaining.is_empty() && !has_buffered()) {
         spawn_local(pull(app));
     }
 }

@@ -15,10 +15,11 @@ use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use wireshock_mail::MailError;
-use wireshock_types::{AccountStatus, Protocol, ServerEvent};
+use wireshock_types::{AccountStatus, ServerEvent};
 
 use crate::error::ApiErr;
 use crate::platform::SqlError;
+use crate::providers;
 use crate::tenant::store::AccountRow;
 use crate::tenant::{notify, TenantCtx};
 use crate::util::now_ms;
@@ -276,13 +277,9 @@ async fn sync_account_inner(
     if remaining <= 1_000 {
         return None;
     }
+    let provider = providers::for_account(&account);
     ctx.env
-        .with_timeout(remaining, async {
-            match account.protocol {
-                Protocol::Imap => imap::sync_account(ctx, &account, &creds, req).await,
-                Protocol::Pop3 => pop3::sync_account(ctx, &account, &creds, req).await,
-            }
-        })
+        .with_timeout(remaining, provider.sync(ctx, &account, &creds, req))
         .await
 }
 

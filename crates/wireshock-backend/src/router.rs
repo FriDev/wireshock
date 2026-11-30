@@ -127,7 +127,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         (&Method::DELETE, ["me"]) => delete_me(env, tenants, &authed).await?,
         (&Method::GET, ["me", "usage"]) => forward(tenants, req, &user_id).await,
         (&Method::GET, ["autoconfig"]) => crate::autoconfig::handle(env, &req).await?,
-        (&Method::GET, ["oauth", kind @ ("gmail" | "microsoft"), "callback"]) => {
+        (&Method::GET, ["oauth", kind, "callback"]) if crate::providers::oauth_by_kind(kind).is_some() => {
             oauth_callback(env, tenants, &authed, &req, kind).await?
         }
         (_, ["admin", ..]) => crate::admin::handle(env, &authed, &req, &segs[1..]).await?,

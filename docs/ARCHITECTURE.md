@@ -175,10 +175,37 @@ Gmail: IMAP + XOAUTH2 at `imap.gmail.com:993` / `smtp.gmail.com:465`; uses
 `X-GM-THRID` for threads; Archive = move to `[Gmail]/All Mail`
 (remove from INBOX); Sent is auto-saved by Gmail (don't APPEND).
 
-Actions (`POST /api/messages/actions`) apply optimistically in SQLite
-(bump seq), then execute against the server; on failure revert and emit
-`Changed`. Send: build MIME → SMTP → APPEND to Sent (except Gmail) → set
-`\Answered` on the replied message.
+Actions (`POST /api/messages/actions` and `POST /api/messages/actions/batch`)
+apply optimistically in SQLite (bump seq), then execute coalesced remote
+commands per account in one session through the unified provider adapter
+framework (`crates/wireshock-backend/src/providers/`); on failure they revert
+and emit `Changed`. On the client (`apps/web/src/sync.rs`), mutations apply
+immediately to reactive state and are coalesced + debounced (updating the Undo
+toast in place for destructive bursts like rapid `e` archiving, flushing
+immediately on tab hide/`pagehide`, and coalescing queued outbox actions) so
+rapid triage sends a single batched request instead of one request per press.
+
+## Unified email provider adapter framework
+
+`crates/wireshock-backend/src/providers/` defines two traits implemented by all
+email backends:
+
+* **`MailProvider`** (`sync`, `test_connection`, `fetch_older`, `fetch_raw`,
+  `execute_actions`, `send_message`, `after_send`, `save_draft`, `search`) plus
+  declarative **`ProviderCapabilities`** (`folders`, `drafts`, `fetch_older`,
+  `server_search`, `idle`, `archive_via_all_mail`, `auto_saves_sent`,
+  `deduplicates_all_mail`, `supports_gmail_raw_search`).
+* **`OAuthProvider`** (`kind`, `default_servers`, `validate_creds`,
+  `extract_client` / `merge_saved_client`, `authorize_url`,
+  `code_exchange_request`, `finish_creds`, `refresh_request`,
+  `rotate_refresh_token`).
+
+Built-in adapters: `gmail` (IMAP+SMTP + Google OAuth + All Mail / Sent /
+`X-GM-RAW` semantics), `outlook` (IMAP+SMTP + Microsoft Entra OAuth with
+refresh-token rotation), `imap` (standard IMAP+SMTP for Fastmail, iCloud,
+Yahoo, Zoho, custom servers), and `pop3` (POP3+SMTP). Core subsystems resolve
+providers via `providers::for_account` / `providers::oauth_by_kind` /
+`providers::oauth_for_creds`.
 
 ## HTTP API (all JSON, types in `wireshock-types`)
 
@@ -223,6 +250,7 @@ same-origin.
 | `GET /api/messages/:id/attachments/:part_id` | binary, `Content-Disposition` |
 | `GET /api/threads/:thread_id` | → `Thread` |
 | `POST /api/messages/actions` | `ActionRequest` → `OkResponse` |
+| `POST /api/messages/actions/batch` | `BatchActionRequest` → `OkResponse` |
 | `POST /api/send` | `SendRequest` → `SendResponse` |
 | `GET /api/search?q=&account_id=&limit=` | → `SearchResults` |
 | `POST /api/sync?account_id=` | trigger sync → `OkResponse` |

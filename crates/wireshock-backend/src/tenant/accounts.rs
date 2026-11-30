@@ -4,30 +4,19 @@
 
 use std::rc::Rc;
 
-use serde::{Deserialize, Serialize};
-use wireshock_mail::oauth::{
-    google_authorize_url, google_code_exchange_body, microsoft_authorize_url, microsoft_code_exchange_body,
-    microsoft_token_url, GMAIL_SCOPE, MICROSOFT_MAIL_SCOPES,
-};
 use wireshock_types::*;
 
 use super::TenantCtx;
-use crate::auth::google::{exchange_code, pkce_challenge, token_request};
+use crate::auth::google::{pkce_challenge, token_request};
 use crate::db::OAuthStateRow;
 use crate::error::{ApiErr, ApiResult};
+use crate::providers::{self, StoredOauthClient};
 use crate::sync::{self, session, SyncRequest};
 use crate::util::{is_plausible_email, new_id, now_ms, random_token};
 
 const PALETTE: [&str; 10] = [
     "#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6", "#8B5CF6", "#F76707", "#0EA5E9",
 ];
-const PENDING_GOOGLE: &str = "Waiting for Google authorization";
-const PENDING_MICROSOFT: &str = "Waiting for Microsoft authorization";
-
-/// Entra tenant: "common", "consumers", "organizations", a GUID or a domain.
-fn valid_ms_tenant(t: &str) -> bool {
-    !t.is_empty() && t.len() <= 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-}
 
 fn valid_color(c: &str) -> bool {
     c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit())
@@ -63,25 +52,12 @@ fn validate(na: &NewAccount) -> ApiResult<()> {
 }
 
 fn validate_creds(c: &AccountCredentials) -> ApiResult<()> {
+    if let Some(oauth) = providers::oauth_for_creds(c) {
+        return oauth.validate_creds(c);
+    }
     match c {
         AccountCredentials::Password { password } if password.is_empty() => {
             Err(ApiErr::bad_request("Password is required"))
-        }
-        AccountCredentials::GmailOauth { client_id, client_secret, .. }
-            if client_id.trim().is_empty() || client_secret.trim().is_empty() =>
-        {
-            Err(ApiErr::bad_request("Google client ID and client secret are required"))
-        }
-        AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, .. } => {
-            if client_id.trim().is_empty() {
-                Err(ApiErr::bad_request("Microsoft application (client) ID is required"))
-            } else if !valid_ms_tenant(tenant.trim()) {
-                Err(ApiErr::bad_request("Microsoft tenant must be common, consumers, organizations or a tenant ID"))
-            } else if client_secret.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                Err(ApiErr::bad_request("A client secret is required for server accounts (Web platform app)"))
-            } else {
-                Ok(())
-            }
         }
         _ => Ok(()),
     }
@@ -96,18 +72,13 @@ fn auth_kind(c: &AccountCredentials) -> AuthKind {
 }
 
 fn pending_oauth(c: &AccountCredentials) -> bool {
-    matches!(
-        c,
-        AccountCredentials::GmailOauth { refresh_token: None, .. }
-            | AccountCredentials::MicrosoftOauth { refresh_token: None, .. }
-    )
+    providers::is_pending_oauth(c)
 }
 
 fn pending_message(c: &AccountCredentials) -> &'static str {
-    match c {
-        AccountCredentials::MicrosoftOauth { .. } => PENDING_MICROSOFT,
-        _ => PENDING_GOOGLE,
-    }
+    providers::oauth_for_creds(c)
+        .map(|o| o.pending_message())
+        .unwrap_or("Waiting for authorization")
 }
 
 fn trim_server(s: &ServerConfig) -> ServerConfig {
@@ -161,34 +132,16 @@ fn load(ctx: &TenantCtx, id: &str) -> ApiResult<(Account, AccountCredentials)> {
 
 fn normalize_oauth_servers(na: &NewAccount) -> NewAccount {
     let mut out = na.clone();
-    match &out.credentials {
-        AccountCredentials::GmailOauth { .. } => {
-            if out.incoming.host.trim().is_empty() {
-                out.incoming = ServerConfig { host: "imap.gmail.com".into(), port: 993, security: Security::Tls };
-            }
-            if out.outgoing.host.trim().is_empty() {
-                out.outgoing = ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: Security::Tls };
-            }
+    if let Some(oauth) = providers::oauth_for_creds(&out.credentials) {
+        let (default_in, default_out) = oauth.default_servers();
+        if out.incoming.host.trim().is_empty() {
+            out.incoming = default_in;
         }
-        AccountCredentials::MicrosoftOauth { .. } => {
-            if out.incoming.host.trim().is_empty() {
-                out.incoming = ServerConfig { host: "outlook.office365.com".into(), port: 993, security: Security::Tls };
-            }
-            if out.outgoing.host.trim().is_empty() {
-                out.outgoing = ServerConfig { host: "smtp.office365.com".into(), port: 587, security: Security::Starttls };
-            }
+        if out.outgoing.host.trim().is_empty() {
+            out.outgoing = default_out;
         }
-        AccountCredentials::Password { .. } => {}
     }
     out
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct StoredOauthClient {
-    client_id: String,
-    client_secret: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    tenant: Option<String>,
 }
 
 fn oauth_meta_key(kind: &str) -> String {
@@ -204,36 +157,12 @@ fn store_oauth_client(ctx: &TenantCtx, kind: &str, client: &StoredOauthClient) -
 }
 
 fn save_oauth_client_from_creds(ctx: &TenantCtx, creds: &AccountCredentials) -> ApiResult<()> {
-    match creds {
-        AccountCredentials::GmailOauth { client_id, client_secret, .. }
-            if !client_id.trim().is_empty() && !client_secret.trim().is_empty() =>
-        {
-            store_oauth_client(
-                ctx,
-                "gmail",
-                &StoredOauthClient {
-                    client_id: client_id.trim().to_string(),
-                    client_secret: client_secret.trim().to_string(),
-                    tenant: None,
-                },
-            )
+    if let Some(oauth) = providers::oauth_for_creds(creds) {
+        if let Some(client) = oauth.extract_client(creds) {
+            return store_oauth_client(ctx, oauth.kind(), &client);
         }
-        AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, .. }
-            if !client_id.trim().is_empty()
-                && client_secret.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) =>
-        {
-            store_oauth_client(
-                ctx,
-                "microsoft",
-                &StoredOauthClient {
-                    client_id: client_id.trim().to_string(),
-                    client_secret: client_secret.as_deref().unwrap_or("").trim().to_string(),
-                    tenant: Some(if tenant.trim().is_empty() { "common".into() } else { tenant.trim().to_string() }),
-                },
-            )
-        }
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 /// Load a saved OAuth client from tenant meta, falling back to any existing
@@ -249,34 +178,15 @@ fn load_saved_oauth_client(ctx: &TenantCtx, kind: &str) -> ApiResult<Option<Stor
             }
         }
     }
+    let Some(oauth) = providers::oauth_by_kind(kind) else {
+        return Ok(None);
+    };
     // Backfill from existing connected accounts so already-configured clients work immediately.
     let mut rows = ctx.store.account_rows()?;
     rows.reverse();
     for row in rows {
         let Ok(creds) = session::load_creds(ctx, &row) else { continue };
-        let found = match (kind, creds) {
-            ("gmail", AccountCredentials::GmailOauth { client_id, client_secret, .. })
-                if !client_id.trim().is_empty() && !client_secret.trim().is_empty() =>
-            {
-                Some(StoredOauthClient {
-                    client_id: client_id.trim().to_string(),
-                    client_secret: client_secret.trim().to_string(),
-                    tenant: None,
-                })
-            }
-            ("microsoft", AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, .. })
-                if !client_id.trim().is_empty()
-                    && client_secret.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) =>
-            {
-                Some(StoredOauthClient {
-                    client_id: client_id.trim().to_string(),
-                    client_secret: client_secret.unwrap_or_default().trim().to_string(),
-                    tenant: Some(if tenant.trim().is_empty() { "common".into() } else { tenant.trim().to_string() }),
-                })
-            }
-            _ => None,
-        };
-        if let Some(client) = found {
+        if let Some(client) = oauth.extract_client(&creds) {
             let _ = store_oauth_client(ctx, kind, &client);
             return Ok(Some(client));
         }
@@ -297,53 +207,16 @@ pub fn saved_oauth_clients(ctx: &TenantCtx) -> ApiResult<SavedOauthClients> {
 }
 
 fn resolve_saved_oauth_creds(ctx: &TenantCtx, creds: &AccountCredentials) -> ApiResult<AccountCredentials> {
-    match creds {
-        AccountCredentials::GmailOauth { client_id, client_secret, refresh_token } => {
-            let (id, sec) = (client_id.trim(), client_secret.trim());
-            if !id.is_empty() && !sec.is_empty() {
-                return Ok(AccountCredentials::GmailOauth {
-                    client_id: id.to_string(),
-                    client_secret: sec.to_string(),
-                    refresh_token: refresh_token.clone(),
-                });
-            }
-            if let Some(saved) = load_saved_oauth_client(ctx, "gmail")? {
-                return Ok(AccountCredentials::GmailOauth {
-                    client_id: if id.is_empty() { saved.client_id } else { id.to_string() },
-                    client_secret: if sec.is_empty() { saved.client_secret } else { sec.to_string() },
-                    refresh_token: refresh_token.clone(),
-                });
-            }
-            Ok(creds.clone())
-        }
-        AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, refresh_token } => {
-            let id = client_id.trim();
-            let sec = client_secret.as_deref().map(str::trim).unwrap_or("");
-            let t = tenant.trim();
-            if !id.is_empty() && !sec.is_empty() {
-                return Ok(AccountCredentials::MicrosoftOauth {
-                    client_id: id.to_string(),
-                    tenant: if t.is_empty() { "common".into() } else { t.to_string() },
-                    client_secret: Some(sec.to_string()),
-                    refresh_token: refresh_token.clone(),
-                });
-            }
-            if let Some(saved) = load_saved_oauth_client(ctx, "microsoft")? {
-                return Ok(AccountCredentials::MicrosoftOauth {
-                    client_id: if id.is_empty() { saved.client_id } else { id.to_string() },
-                    tenant: if !t.is_empty() {
-                        t.to_string()
-                    } else {
-                        saved.tenant.unwrap_or_else(|| "common".into())
-                    },
-                    client_secret: Some(if sec.is_empty() { saved.client_secret } else { sec.to_string() }),
-                    refresh_token: refresh_token.clone(),
-                });
-            }
-            Ok(creds.clone())
-        }
-        AccountCredentials::Password { .. } => Ok(creds.clone()),
+    let Some(oauth) = providers::oauth_for_creds(creds) else {
+        return Ok(creds.clone());
+    };
+    if let Some(complete) = oauth.extract_client(creds) {
+        return Ok(oauth.merge_saved_client(creds, &complete));
     }
+    if let Some(saved) = load_saved_oauth_client(ctx, oauth.kind())? {
+        return Ok(oauth.merge_saved_client(creds, &saved));
+    }
+    Ok(creds.clone())
 }
 
 /// Insert without side effects; returns the account and resolved credentials.
@@ -374,10 +247,8 @@ fn insert(ctx: &TenantCtx, na: &NewAccount) -> ApiResult<(Account, AccountCreden
 /// Start a consent round-trip for a BYO-client OAuth account; `None` for
 /// password accounts.
 async fn authorize_url(ctx: &TenantCtx, account: &Account, creds: &AccountCredentials) -> ApiResult<Option<String>> {
-    let kind = match creds {
-        AccountCredentials::GmailOauth { .. } => "gmail",
-        AccountCredentials::MicrosoftOauth { .. } => "microsoft",
-        AccountCredentials::Password { .. } => return Ok(None),
+    let Some(oauth) = providers::oauth_for_creds(creds) else {
+        return Ok(None);
     };
     let tenant = ctx.tenant_id().ok_or_else(|| ApiErr::internal("tenant not bound"))?;
     let state = random_token();
@@ -387,7 +258,7 @@ async fn authorize_url(ctx: &TenantCtx, account: &Account, creds: &AccountCreden
         .db
         .insert_oauth_state(&OAuthStateRow {
             state: state.clone(),
-            kind: kind.into(),
+            kind: oauth.kind().into(),
             user_id: Some(tenant),
             account_id: Some(account.id.clone()),
             verifier: verifier.clone(),
@@ -398,26 +269,13 @@ async fn authorize_url(ctx: &TenantCtx, account: &Account, creds: &AccountCreden
         })
         .await?;
     let challenge = pkce_challenge(&verifier);
-    Ok(Some(match creds {
-        AccountCredentials::MicrosoftOauth { client_id, tenant, .. } => microsoft_authorize_url(
-            tenant.trim(),
-            client_id.trim(),
-            &ctx.env.cfg.microsoft_redirect_uri(),
-            MICROSOFT_MAIL_SCOPES,
-            &state,
-            Some(&account.email),
-            Some(&challenge),
-        ),
-        AccountCredentials::GmailOauth { client_id, .. } => google_authorize_url(
-            client_id.trim(),
-            &ctx.env.cfg.gmail_redirect_uri(),
-            GMAIL_SCOPE,
-            &state,
-            Some(&account.email),
-            Some(&challenge),
-        ),
-        AccountCredentials::Password { .. } => unreachable!(),
-    }))
+    Ok(Some(oauth.authorize_url(
+        &ctx.env.cfg,
+        account,
+        creds,
+        &state,
+        &challenge,
+    )?))
 }
 
 fn kick_sync(ctx: &Rc<TenantCtx>, account_id: &str) {
@@ -473,58 +331,21 @@ pub async fn reauth(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<CreateAccountRes
 /// Internal: finish an OAuth consent (called by the router's callback).
 pub async fn finish_oauth(ctx: &Rc<TenantCtx>, kind: &str, account_id: &str, code: &str, verifier: &str) -> ApiResult<()> {
     let (account, creds) = load(ctx, account_id)?;
-    let (new_creds, tokens) = match (kind, creds) {
-        ("gmail", AccountCredentials::GmailOauth { client_id, client_secret, refresh_token: old }) => {
-            let body = google_code_exchange_body(
-                &client_id,
-                &client_secret,
-                code,
-                &ctx.env.cfg.gmail_redirect_uri(),
-                Some(verifier),
-            );
-            let tokens = exchange_code(&*ctx.env.http, body)
-                .await
-                .map_err(|e| ApiErr::auth_failed(format!("Google rejected the authorization: {e}")))?;
-            if !tokens.scope.as_deref().map(|s| s.split(' ').any(|x| x == GMAIL_SCOPE)).unwrap_or(true) {
-                ctx.store.set_account_status(
-                    account_id,
-                    &AccountStatus::AuthError {
-                        message: "Mail access was not granted. Allow full Gmail access and try again.".into(),
-                    },
-                )?;
-                return Err(ApiErr::auth_failed("Gmail scope not granted"));
+    let oauth = providers::oauth_by_kind(kind)
+        .filter(|o| providers::oauth_for_creds(&creds).is_some_and(|c| c.kind() == o.kind()))
+        .ok_or_else(|| ApiErr::bad_request("Account does not use this OAuth provider"))?;
+    let (token_url, body) = oauth.code_exchange_request(&ctx.env.cfg, &creds, code, verifier)?;
+    let tokens = token_request(&*ctx.env.http, &token_url, body)
+        .await
+        .map_err(|e| ApiErr::auth_failed(format!("{} rejected the authorization: {e}", oauth.display_name())))?;
+    let new_creds = match oauth.finish_creds(creds, &tokens) {
+        Ok(c) => c,
+        Err((status_msg, err)) => {
+            if let Some(message) = status_msg {
+                ctx.store.set_account_status(account_id, &AccountStatus::AuthError { message })?;
             }
-            let refresh = tokens.refresh_token.clone().or(old).ok_or_else(|| {
-                ApiErr::auth_failed(
-                    "Google did not return a refresh token. Remove WireShock at myaccount.google.com/permissions and connect again.",
-                )
-            })?;
-            (
-                AccountCredentials::GmailOauth { client_id, client_secret, refresh_token: Some(refresh) },
-                tokens,
-            )
+            return Err(err);
         }
-        ("microsoft", AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, refresh_token: old }) => {
-            let body = microsoft_code_exchange_body(
-                &client_id,
-                client_secret.as_deref(),
-                code,
-                &ctx.env.cfg.microsoft_redirect_uri(),
-                MICROSOFT_MAIL_SCOPES,
-                Some(verifier),
-            );
-            let tokens = token_request(&*ctx.env.http, &microsoft_token_url(tenant.trim()), body)
-                .await
-                .map_err(|e| ApiErr::auth_failed(format!("Microsoft rejected the authorization: {e}")))?;
-            let refresh = tokens.refresh_token.clone().or(old).ok_or_else(|| {
-                ApiErr::auth_failed("Microsoft did not return a refresh token (is offline_access allowed?)")
-            })?;
-            (
-                AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, refresh_token: Some(refresh) },
-                tokens,
-            )
-        }
-        _ => return Err(ApiErr::bad_request("Account does not use this OAuth provider")),
     };
     let blob = encrypt_creds(ctx, account_id, &new_creds)?;
     ctx.store.update_account(&account, Some(&blob))?;
@@ -647,40 +468,8 @@ pub async fn test(ctx: &TenantCtx, na: NewAccount) -> ApiResult<TestAccountResul
         });
     }
     let account = build_account("acc_test", &na, 0, PALETTE[0].into());
-    let creds = &na.credentials;
-    let incoming = async {
-        let r = async {
-            match account.protocol {
-                Protocol::Imap => {
-                    let mut c = session::open_imap(ctx, &account, creds).await?;
-                    let _ = c.list().await?;
-                    let _ = c.logout().await;
-                }
-                Protocol::Pop3 => {
-                    let mut c = session::open_pop3(ctx, &account, creds).await?;
-                    let _ = c.stat().await?;
-                    let _ = c.quit().await;
-                }
-            }
-            Ok::<_, sync::SyncError>(())
-        };
-        ctx.env.with_timeout(15_000, r).await.unwrap_or_else(|| Err(sync::SyncError::Net("Timed out".into())))
-    };
-    let outgoing = async {
-        let r = async {
-            let c = session::open_smtp(ctx, &account, creds).await?;
-            let _ = c.quit().await;
-            Ok::<_, sync::SyncError>(())
-        };
-        ctx.env.with_timeout(15_000, r).await.unwrap_or_else(|| Err(sync::SyncError::Net("Timed out".into())))
-    };
-    let (i, o) = futures_util::future::join(incoming, outgoing).await;
-    Ok(TestAccountResult {
-        incoming_ok: i.is_ok(),
-        outgoing_ok: o.is_ok(),
-        incoming_error: i.err().map(|e| e.to_string()),
-        outgoing_error: o.err().map(|e| e.to_string()),
-    })
+    let provider = providers::for_account(&account);
+    Ok(provider.test_connection(ctx, &account, &na.credentials).await)
 }
 
 pub fn export(ctx: &TenantCtx) -> ApiResult<AccountsExport> {

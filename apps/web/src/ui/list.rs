@@ -242,8 +242,10 @@ pub fn new_ctx(app: App) -> ListCtx {
                     app.messages.update(|map| {
                         for mut m in update.results.messages {
                             if let Some(existing) = map.get(&m.id) {
-                                if app.pending.with_untracked(|pending| pending.contains_key(&m.id)) {
+                                if sync::is_protected(app, m.id) {
                                     m.flags = existing.flags;
+                                    m.folder_id = existing.folder_id;
+                                    m.category = existing.category;
                                 }
                             }
                             map.insert(m.id, m);

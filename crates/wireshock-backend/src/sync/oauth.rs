@@ -1,15 +1,13 @@
-//! OAuth access tokens for bring-your-own-client accounts (Gmail and
-//! Microsoft): cached in memory and, encrypted, in `account_sync`; refreshed
-//! at the provider's token endpoint when expiring. Microsoft rotates refresh
-//! tokens, so a returned `refresh_token` replaces the stored one.
+//! OAuth access tokens for bring-your-own-client accounts: cached in memory
+//! and, encrypted, in `account_sync`; refreshed via the unified
+//! [`crate::providers::OAuthProvider`] framework when expiring, persisting
+//! rotated refresh tokens when the provider rotates them.
 
-use wireshock_mail::oauth::{
-    google_refresh_body, microsoft_refresh_body, microsoft_token_url, GOOGLE_TOKEN_URL, MICROSOFT_MAIL_SCOPES,
-};
 use wireshock_types::AccountCredentials;
 
 use super::SyncError;
 use crate::auth::google::token_request;
+use crate::providers;
 use crate::tenant::TenantCtx;
 use crate::util::now_ms;
 
@@ -50,27 +48,10 @@ pub async fn access_token(ctx: &TenantCtx, account_id: &str, creds: &AccountCred
         }
     }
 
-    let (provider, url, body) = match creds {
-        AccountCredentials::GmailOauth { client_id, client_secret, refresh_token } => {
-            let rt = refresh_token
-                .as_deref()
-                .ok_or_else(|| SyncError::NotReady("Google authorization pending".into()))?;
-            ("Google", GOOGLE_TOKEN_URL.to_string(), google_refresh_body(client_id, client_secret, rt))
-        }
-        AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, refresh_token } => {
-            let rt = refresh_token
-                .as_deref()
-                .ok_or_else(|| SyncError::NotReady("Microsoft authorization pending".into()))?;
-            (
-                "Microsoft",
-                microsoft_token_url(tenant.trim()),
-                microsoft_refresh_body(client_id, client_secret.as_deref(), rt, MICROSOFT_MAIL_SCOPES),
-            )
-        }
-        AccountCredentials::Password { .. } => {
-            return Err(SyncError::Internal("password account has no access token".into()))
-        }
-    };
+    let oauth = providers::oauth_for_creds(creds)
+        .ok_or_else(|| SyncError::Internal("password account has no access token".into()))?;
+    let (url, body) = oauth.refresh_request(creds)?;
+    let provider = oauth.display_name();
     let tr = match token_request(&*ctx.env.http, &url, body).await {
         Ok(t) => t,
         Err(e) if e.is_auth() => {
@@ -87,17 +68,9 @@ pub async fn access_token(ctx: &TenantCtx, account_id: &str, creds: &AccountCred
     st.token_expires_at = expires_at;
     let _ = ctx.store.save_sync_state(&st);
 
-    // Persist a rotated refresh token (Microsoft does this on every refresh).
-    if let (Some(new_rt), AccountCredentials::MicrosoftOauth { client_id, tenant, client_secret, refresh_token }) =
-        (tr.refresh_token.as_deref(), creds)
-    {
-        if refresh_token.as_deref() != Some(new_rt) {
-            let updated = AccountCredentials::MicrosoftOauth {
-                client_id: client_id.clone(),
-                tenant: tenant.clone(),
-                client_secret: client_secret.clone(),
-                refresh_token: Some(new_rt.to_string()),
-            };
+    // Persist a rotated refresh token if the provider rotated it.
+    if let Some(new_rt) = tr.refresh_token.as_deref() {
+        if let Some(updated) = oauth.rotate_refresh_token(creds, new_rt) {
             if let Some(account) = ctx.store.account_row(account_id)?.and_then(|r| r.account()) {
                 let json = serde_json::to_vec(&updated).map_err(|e| SyncError::Internal(e.to_string()))?;
                 let blob = cipher.encrypt(&json, account_id);

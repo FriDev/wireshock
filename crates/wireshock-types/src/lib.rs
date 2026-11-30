@@ -618,7 +618,7 @@ pub struct Changes {
 // Mutations
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageAction {
     MarkRead,
@@ -642,11 +642,26 @@ pub enum MessageAction {
 }
 
 /// `POST /api/messages/actions`
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ActionRequest {
     pub client_op_id: String,
     pub ids: Vec<MessageId>,
     pub action: MessageAction,
+}
+
+/// One operation inside a [`BatchActionRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionOp {
+    pub ids: Vec<MessageId>,
+    pub action: MessageAction,
+}
+
+/// `POST /api/messages/actions/batch` — apply multiple optimistic actions in a
+/// single round-trip (executed in order, coalesced per account).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchActionRequest {
+    pub client_op_id: String,
+    pub actions: Vec<ActionOp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -921,5 +936,19 @@ mod tests {
         let j = serde_json::to_string(&set).unwrap();
         let back: UpdateAccount = serde_json::from_str(&j).unwrap();
         assert_eq!(back.signature, Some(Some("Best,\nAlex".into())));
+    }
+
+    #[test]
+    fn batch_action_request_roundtrip() {
+        let req = BatchActionRequest {
+            client_op_id: "op_1".into(),
+            actions: vec![
+                ActionOp { ids: vec![1, 2], action: MessageAction::MarkRead },
+                ActionOp { ids: vec![1, 2, 3], action: MessageAction::Archive },
+            ],
+        };
+        let j = serde_json::to_string(&req).unwrap();
+        let back: BatchActionRequest = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, req);
     }
 }

@@ -11,11 +11,11 @@ use wireshock_types::*;
 use super::store::MsgRow;
 use super::TenantCtx;
 use crate::error::{ApiErr, ApiResult};
+use crate::providers;
 use crate::sync::{self, session, SyncError, SyncRequest};
 use crate::util::{b64, b64_decode, email_domain, is_plausible_email, now_ms};
 
 const MAX_RECIPIENTS: usize = 100;
-const SMTP_TIMEOUT_MS: i64 = 25_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ScheduledSend {
@@ -49,22 +49,16 @@ fn recipients(req: &SendRequest) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
-/// SMTP delivery of a pre-built message.
+/// Outgoing delivery of a pre-built message via the account's provider adapter.
 async fn deliver(ctx: &TenantCtx, account: &Account, creds: &AccountCredentials, raw: &[u8], rcpts: &[String]) -> Result<(), SyncError> {
-    let fut = async {
-        let mut c = session::open_smtp(ctx, account, creds).await?;
-        c.send(&account.email, rcpts, raw).await?;
-        let _ = c.quit().await;
-        Ok(())
-    };
-    ctx.env
-        .with_timeout(SMTP_TIMEOUT_MS, fut)
+    providers::for_account(account)
+        .send_message(ctx, account, creds, raw, rcpts)
         .await
-        .unwrap_or_else(|| Err(SyncError::Net("Outgoing server timed out".into())))
 }
 
-/// After a successful send: save to Sent (non-Gmail IMAP), flag the
-/// replied message `\Answered`, and delete any associated server draft.
+/// After a successful send: update local flags/drafts, then run provider
+/// post-send housekeeping (save to Sent when needed, mark `\Answered`,
+/// delete replaced server draft).
 async fn after_send(
     ctx: Rc<TenantCtx>,
     account: Account,
@@ -87,44 +81,20 @@ async fn after_send(
         let _ = ctx.store.delete_messages(&[d.id]);
         ctx.broadcast_changed();
     }
-    if account.protocol != Protocol::Imap {
-        return;
-    }
-    let sent = if session::is_gmail(&account) {
-        None
-    } else {
-        ctx.store.folder_by_role(&account.id, FolderRole::Sent).ok().flatten()
-    };
-    let work = async {
-        let mut c = session::open_imap(&ctx, &account, &creds).await?;
-        if let Some(sent) = &sent {
-            c.append(&sent.raw_path, &["\\Seen"], &raw).await?;
+    let provider = providers::for_account(&account);
+    match ctx
+        .env
+        .with_timeout(
+            25_000,
+            provider.after_send(&ctx, &account, &creds, &raw, reply.as_ref(), draft_row.as_ref()),
+        )
+        .await
+    {
+        Some(Ok(Some(sent_folder_id))) => {
+            let req = SyncRequest::folder(&ctx, &account.id, sent_folder_id);
+            sync::run_pass(ctx.clone(), req).await;
         }
-        if let Some(r) = reply.as_ref().filter(|r| r.uid > 0) {
-            if let Some(folder) = ctx.store.folder(r.folder_id)? {
-                c.select(&folder.raw_path, false, None).await?;
-                c.store_flags(&wireshock_mail::imap::UidSet(vec![r.uid as u32]), wireshock_mail::imap::StoreOp::Add, &["\\Answered"])
-                    .await?;
-            }
-        }
-        if let Some(d) = draft_row.as_ref().filter(|d| d.uid > 0) {
-            if let Some(folder) = ctx.store.folder(d.folder_id)? {
-                if folder.role() == FolderRole::Drafts {
-                    c.select(&folder.raw_path, false, None).await?;
-                    c.delete_uids(&wireshock_mail::imap::UidSet(vec![d.uid as u32])).await?;
-                }
-            }
-        }
-        let _ = c.logout().await;
-        Ok::<_, SyncError>(())
-    };
-    match ctx.env.with_timeout(25_000, work).await {
-        Some(Ok(())) => {
-            if let Some(sent) = sent {
-                let req = SyncRequest::folder(&ctx, &account.id, sent.id);
-                sync::run_pass(ctx.clone(), req).await;
-            }
-        }
+        Some(Ok(None)) => {}
         Some(Err(e)) => log::warn!("post-send steps failed for {}: {e}", account.id),
         None => log::warn!("post-send steps timed out for {}", account.id),
     }
@@ -283,7 +253,8 @@ pub async fn save_draft(ctx: &Rc<TenantCtx>, req: SaveDraftRequest) -> ApiResult
     let row = ctx.store.account_row(&req.account_id)?.ok_or_else(|| ApiErr::not_found("Account"))?;
     let account = row.account().ok_or_else(|| ApiErr::internal("corrupt account"))?;
     let creds = session::load_creds(ctx, &row)?;
-    if account.protocol != Protocol::Imap {
+    let provider = providers::for_account(&account);
+    if !provider.capabilities().drafts {
         return Err(ApiErr::bad_request("Draft sync is only available for IMAP accounts"));
     }
     let drafts_folder = ctx
@@ -345,17 +316,14 @@ pub async fn save_draft(ctx: &Rc<TenantCtx>, req: SaveDraftRequest) -> ApiResult
         date: now,
     });
 
-    let work = async {
-        let mut c = session::open_imap(ctx, &account, &creds).await?;
-        let new_uid = c.append(&drafts_folder.raw_path, &["\\Draft", "\\Seen"], &raw).await?;
-        if let Some(old) = old_draft.as_ref().filter(|d| d.uid > 0) {
-            c.select(&drafts_folder.raw_path, false, None).await?;
-            let _ = c.delete_uids(&wireshock_mail::imap::UidSet(vec![old.uid as u32])).await;
-        }
-        let _ = c.logout().await;
-        Ok::<_, SyncError>(new_uid)
-    };
-    let appended_uid = match ctx.env.with_timeout(20_000, work).await {
+    let appended_uid = match ctx
+        .env
+        .with_timeout(
+            20_000,
+            provider.save_draft(ctx, &account, &creds, &drafts_folder, &raw, old_draft.as_ref()),
+        )
+        .await
+    {
         Some(Ok(uid)) => uid,
         Some(Err(e)) => return Err(ApiErr::from(e)),
         None => return Err(ApiErr::connection_failed("Mail server timed out while saving draft")),

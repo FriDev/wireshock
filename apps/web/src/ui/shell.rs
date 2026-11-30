@@ -167,6 +167,27 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 app.navigate(Route::Mail { mailbox: mailbox.clone(), open: Some(id) });
             }
         };
+        let selected_ids = || -> Vec<MessageId> {
+            let sel = app.selected.get_untracked();
+            if sel.is_empty() {
+                return Vec::new();
+            }
+            ctx.rows()
+                .into_iter()
+                .filter(|r| sel.contains(&r.id))
+                .flat_map(|r| r.ids)
+                .collect()
+        };
+        let act_selected_or_open = |action: MessageAction| {
+            let sel_ids = selected_ids();
+            if !sel_ids.is_empty() {
+                app.clear_selection();
+                crate::sync::act(app, sel_ids, action);
+            } else if open.is_some() {
+                act_on_open(app, action);
+            }
+        };
+        let has_target = open.is_some() || app.selected.with_untracked(|s| !s.is_empty());
         let mut handled = true;
         match key.as_str() {
             "j" | "ArrowDown" if in_mail => go(match open { Some(o) => ctx.neighbor(o, 1), None => ctx.rows().first().map(|r| r.id) }),
@@ -199,13 +220,14 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 }
             }
             "z" if open.is_some() => app.toggle_fullscreen(),
-            "e" if open.is_some() => act_on_open(app, MessageAction::Archive),
-            "#" | "Delete" if open.is_some() => act_on_open(app, MessageAction::Trash),
-            "!" if open.is_some() => act_on_open(app, MessageAction::Spam),
-            "s" | "p" if open.is_some() => {
-                let ids = ctx.ids_for(open.unwrap());
+            "e" if in_mail && has_target => act_selected_or_open(MessageAction::Archive),
+            "#" | "Delete" if in_mail && has_target => act_selected_or_open(MessageAction::Trash),
+            "!" if in_mail && has_target => act_selected_or_open(MessageAction::Spam),
+            "s" | "p" if in_mail && has_target => {
+                let sel_ids = selected_ids();
+                let ids = if !sel_ids.is_empty() { sel_ids } else { ctx.ids_for(open.unwrap()) };
                 let flagged = app.messages.with_untracked(|m| ids.iter().any(|i| m.get(i).is_some_and(|x| x.flags.flagged)));
-                act_on_open(app, if flagged { MessageAction::Unpin } else { MessageAction::Pin });
+                act_selected_or_open(if flagged { MessageAction::Unpin } else { MessageAction::Pin });
             }
             "x" if in_mail && open.is_some() => {
                 let o = open.unwrap();
@@ -215,11 +237,18 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     }
                 });
             }
-            "u" if open.is_some() => {
-                act_on_open(app, MessageAction::MarkUnread);
-                app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+            "u" if in_mail && has_target => {
+                let had_sel = app.selected.with_untracked(|s| !s.is_empty());
+                act_selected_or_open(MessageAction::MarkUnread);
+                if !had_sel && open.is_some() {
+                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+                }
             }
-            "v" if open.is_some() => app.overlay.set(Overlay::Move(ctx.ids_for(open.unwrap()))),
+            "v" if in_mail && has_target => {
+                let sel_ids = selected_ids();
+                let ids = if !sel_ids.is_empty() { sel_ids } else { ctx.ids_for(open.unwrap()) };
+                app.overlay.set(Overlay::Move(ids));
+            }
             "r" | "a" | "f" if open.is_some() => {
                 let ids = ctx.ids_for(open.unwrap());
                 let last = app.messages.with_untracked(|m| ids.iter().filter_map(|i| m.get(i)).max_by_key(|x| x.date).map(|x| x.id)).unwrap_or(open.unwrap());

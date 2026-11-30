@@ -1105,6 +1105,15 @@ function route(method, path, rawBody) {
     }
     case "GET /api/messages": return ok(messagePage(q));
     case "POST /api/messages/actions": { const r = applyAction(parseBody(rawBody)); if (r) changed(); return OK(); }
+    case "POST /api/messages/actions/batch": {
+      const b = parseBody(rawBody);
+      let any = false;
+      for (const op of (b.actions || [])) {
+        if (applyAction({ ids: op.ids, action: op.action })) any = true;
+      }
+      if (any) changed();
+      return OK();
+    }
     case "POST /api/messages/recategorize": return ok({ updated: 0 });
     case "POST /api/send": return ok(send(parseBody(rawBody)));
     case "POST /api/drafts": return ok(saveDraft(parseBody(rawBody)));

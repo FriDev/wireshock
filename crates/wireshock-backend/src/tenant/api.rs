@@ -49,7 +49,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
 
     match (method, segs) {
         // -- internal (router → tenant only) -------------------------------------
-        (Method::POST, ["internal", "oauth", kind @ ("gmail" | "microsoft"), "finish"]) => {
+        (Method::POST, ["internal", "oauth", kind, "finish"]) if crate::providers::oauth_by_kind(kind).is_some() => {
             let b: OAuthFinish = req.json()?;
             accounts::finish_oauth(&ctx, kind, &b.account_id, &b.code, &b.verifier).await?;
             http::ok()
@@ -122,6 +122,10 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::POST, ["messages", "actions"]) => {
             let a: ActionRequest = req.json()?;
             json(&actions::handle(&ctx, a).await?)
+        }
+        (Method::POST, ["messages", "actions", "batch"]) => {
+            let b: BatchActionRequest = req.json()?;
+            json(&actions::handle_batch(&ctx, b).await?)
         }
         (Method::POST, ["messages", "recategorize"]) => {
             let updated = ctx.store.recategorize_all()?;

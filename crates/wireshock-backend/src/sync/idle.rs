@@ -11,9 +11,10 @@
 use std::rc::Rc;
 
 use futures_util::future::{abortable, AbortHandle};
-use wireshock_types::{Account, AccountStatus, FolderRole, Protocol};
+use wireshock_types::{Account, AccountStatus, FolderRole};
 
 use super::{session, SyncError, SyncRequest};
+use crate::providers;
 use crate::tenant::TenantCtx;
 use crate::util::now_ms;
 
@@ -40,7 +41,7 @@ fn fingerprint(a: &Account) -> String {
 }
 
 fn wants_idle(a: &Account) -> bool {
-    a.protocol == Protocol::Imap && !matches!(a.status, AccountStatus::AuthError { .. })
+    providers::for_account(a).capabilities().idle && !matches!(a.status, AccountStatus::AuthError { .. })
 }
 
 /// Start / restart / stop watchers so they match the current accounts.

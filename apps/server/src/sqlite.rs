@@ -223,4 +223,219 @@ mod tests {
         let ch = store.changes(before, 100).unwrap();
         assert_eq!(ch.settings, Some(s));
     }
+
+    #[test]
+    fn batch_actions_apply_sequentially_without_double_unread_and_are_atomic() {
+        use std::any::Any;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use async_trait::async_trait;
+        use futures_util::future::LocalBoxFuture;
+        use wireshock_backend::db::Db;
+        use wireshock_backend::platform::{GlobalSql, HttpClient, HttpRequest, HttpResponse, Net, Runtime, TenantHost, Transport};
+        use wireshock_backend::tenant::store::NewMsg;
+        use wireshock_backend::tenant::{actions, Tenant};
+        use wireshock_backend::{Config, Env, Plans, Signups, SyncPolicy};
+        use wireshock_types::*;
+
+        struct DummyGlobal;
+        #[async_trait(?Send)]
+        impl GlobalSql for DummyGlobal {
+            async fn query(&self, _: &str, _: &[SqlValue]) -> SqlResult<Vec<JsonRow>> { Ok(vec![]) }
+            async fn execute(&self, _: &str, _: &[SqlValue]) -> SqlResult<()> { Ok(()) }
+        }
+        struct DummyHttp;
+        #[async_trait(?Send)]
+        impl HttpClient for DummyHttp {
+            async fn fetch(&self, _: HttpRequest) -> Result<HttpResponse, String> { Err("unused".into()) }
+        }
+        struct DummyNet;
+        #[async_trait(?Send)]
+        impl Net for DummyNet {
+            async fn connect(&self, _: &str, _: u16, _: Transport) -> std::io::Result<wireshock_backend::platform::BoxStream> {
+                Err(std::io::Error::other("unused"))
+            }
+        }
+        struct DummyRt;
+        #[async_trait(?Send)]
+        impl Runtime for DummyRt {
+            async fn sleep(&self, _: u64) {}
+        }
+        struct TestHost {
+            broadcasts: RefCell<Vec<String>>,
+            spawned: RefCell<usize>,
+        }
+        #[async_trait(?Send)]
+        impl TenantHost for TestHost {
+            fn broadcast(&self, text: &str) { self.broadcasts.borrow_mut().push(text.to_string()); }
+            fn has_clients(&self) -> bool { false }
+            fn has_foreground_client(&self) -> bool { false }
+            fn close_sockets(&self, _: &str) {}
+            async fn get_alarm(&self) -> Option<i64> { None }
+            async fn set_alarm(&self, _: i64) {}
+            async fn delete_alarm(&self) {}
+            fn spawn(&self, _: LocalBoxFuture<'static, ()>) { *self.spawned.borrow_mut() += 1; }
+            async fn sync_permit(&self) -> Box<dyn Any> { Box::new(()) }
+            async fn destroy(&self) -> Result<(), String> { Ok(()) }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let cfg = Config {
+                app_origin: "http://localhost:8080".into(),
+                rp_id: "localhost".into(),
+                master_key: None,
+                dev_mode: true,
+                signups: Signups::Open,
+                instance_name: None,
+                version: "test".into(),
+                ehlo_name: "localhost".into(),
+                google_login: None,
+                vapid_private_key: None,
+                vapid_subject: String::new(),
+                sync: SyncPolicy::native(),
+                plans: Plans::unlimited(),
+            };
+            let env = Env {
+                cfg: Rc::new(cfg),
+                db: Db::new(Rc::new(DummyGlobal)),
+                http: Rc::new(DummyHttp),
+                net: Rc::new(DummyNet),
+                rt: Rc::new(DummyRt),
+                mailer: None,
+            };
+            let host = Rc::new(TestHost { broadcasts: RefCell::new(vec![]), spawned: RefCell::new(0) });
+            let c = Connection::open_in_memory().unwrap();
+            let tenant = Tenant::new(env, Rc::new(TenantDb(c)), host.clone());
+            tenant.ctx.bind_tenant("user_1").unwrap();
+
+            // Standard IMAP account with Inbox + Archive folders
+            let acc_imap = Account {
+                id: "acc_imap".into(),
+                email: "me@fastmail.com".into(),
+                display_name: "Me".into(),
+                color: "#1D6BF3".into(),
+                provider: Provider::Fastmail,
+                protocol: Protocol::Imap,
+                auth_kind: AuthKind::Password,
+                incoming: ServerConfig { host: "imap.fastmail.com".into(), port: 993, security: Security::Tls },
+                outgoing: ServerConfig { host: "smtp.fastmail.com".into(), port: 465, security: Security::Tls },
+                username: "me@fastmail.com".into(),
+                status: AccountStatus::Ok,
+                notify: NotifyMode::People,
+                signature: None,
+                sort_order: 0,
+                last_sync_at: None,
+                created_at: 0,
+            };
+            tenant.ctx.store.insert_account(&acc_imap, "enc").unwrap();
+            let inbox = tenant.ctx.store.upsert_folder("acc_imap", "INBOX", "INBOX", "Inbox", Some("/"), FolderRole::Inbox, true).unwrap();
+            let archive = tenant.ctx.store.upsert_folder("acc_imap", "Archive", "Archive", "Archive", Some("/"), FolderRole::Archive, true).unwrap();
+            tenant.ctx.store.set_folder_counts(inbox, 2, 2).unwrap();
+            tenant.ctx.store.set_folder_counts(archive, 0, 0).unwrap();
+
+            // Gmail account with Inbox + All Mail folders
+            let acc_gmail = Account {
+                id: "acc_gmail".into(),
+                email: "me@gmail.com".into(),
+                display_name: "Me".into(),
+                color: "#10B981".into(),
+                provider: Provider::Gmail,
+                protocol: Protocol::Imap,
+                auth_kind: AuthKind::GmailOauth,
+                incoming: ServerConfig { host: "imap.gmail.com".into(), port: 993, security: Security::Tls },
+                outgoing: ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: Security::Tls },
+                username: "me@gmail.com".into(),
+                status: AccountStatus::Ok,
+                notify: NotifyMode::People,
+                signature: None,
+                sort_order: 1,
+                last_sync_at: None,
+                created_at: 0,
+            };
+            tenant.ctx.store.insert_account(&acc_gmail, "enc").unwrap();
+            let g_inbox = tenant.ctx.store.upsert_folder("acc_gmail", "INBOX", "INBOX", "Inbox", Some("/"), FolderRole::Inbox, true).unwrap();
+            let _g_all = tenant.ctx.store.upsert_folder("acc_gmail", "[Gmail]/All Mail", "[Gmail]/All Mail", "All Mail", Some("/"), FolderRole::All, true).unwrap();
+            tenant.ctx.store.set_folder_counts(g_inbox, 1, 1).unwrap();
+
+            let mk = |acc: &str, fid: i64, uid: i64| NewMsg {
+                account_id: acc.into(),
+                folder_id: fid,
+                uid,
+                pop_uidl: None,
+                thread_id: format!("t:{uid}"),
+                message_id_hdr: Some(format!("{uid}@ex")),
+                from: Address { name: None, email: "a@b.c".into() },
+                to: vec![],
+                cc: vec![],
+                subject: "Subj".into(),
+                snippet: "Snip".into(),
+                date: uid * 1000,
+                flags: Flags::default(), // unseen
+                has_attachments: false,
+                category: Category::People,
+                size: 100,
+                modseq: None,
+                on_demand: false,
+            };
+            let (m1, _) = tenant.ctx.store.insert_message(&mk("acc_imap", inbox, 10)).unwrap();
+            let (m2, _) = tenant.ctx.store.insert_message(&mk("acc_imap", inbox, 11)).unwrap();
+            let (gm1, _) = tenant.ctx.store.insert_message(&mk("acc_gmail", g_inbox, 20)).unwrap();
+
+            // 1. Validation atomicity: invalid permanent Delete in Inbox must not mutate m1!
+            let err = actions::handle_batch(
+                &tenant.ctx,
+                BatchActionRequest {
+                    client_op_id: "op_bad".into(),
+                    actions: vec![
+                        ActionOp { ids: vec![m1], action: MessageAction::MarkRead },
+                        ActionOp { ids: vec![m2], action: MessageAction::Delete },
+                    ],
+                },
+            ).await;
+            assert!(err.is_err());
+            assert_eq!(tenant.ctx.store.message(m1).unwrap().unwrap().seen, 0);
+            assert_eq!(tenant.ctx.store.folder(inbox).unwrap().unwrap().unread, 2);
+
+            // 2. Sequential MarkRead + Archive across standard IMAP and Gmail in ONE batch:
+            //    - m1 is marked read AND archived -> Inbox unread drops by 1 (NOT 2!), Archive unread stays 0
+            //    - m2 is archived while unread -> Inbox unread drops by 1, Archive unread increases by 1
+            //    - gm1 (Gmail) is archived -> local inbox copy deleted (All Mail owns it), g_inbox unread drops to 0
+            let ok = actions::handle_batch(
+                &tenant.ctx,
+                BatchActionRequest {
+                    client_op_id: "op_batch_1".into(),
+                    actions: vec![
+                        ActionOp { ids: vec![m1], action: MessageAction::MarkRead },
+                        ActionOp { ids: vec![m1, m2, gm1], action: MessageAction::Archive },
+                    ],
+                },
+            ).await.unwrap();
+            assert!(ok.ok);
+            let m1_after = tenant.ctx.store.message(m1).unwrap().unwrap();
+            assert_eq!(m1_after.folder_id, archive);
+            assert_eq!(m1_after.seen, 1);
+            let m2_after = tenant.ctx.store.message(m2).unwrap().unwrap();
+            assert_eq!(m2_after.folder_id, archive);
+            assert_eq!(m2_after.seen, 0);
+            assert!(tenant.ctx.store.message(gm1).unwrap().is_none());
+            assert_eq!(tenant.ctx.store.folder(inbox).unwrap().unwrap().unread, 0);
+            assert_eq!(tenant.ctx.store.folder(archive).unwrap().unwrap().unread, 1);
+            assert_eq!(tenant.ctx.store.folder(g_inbox).unwrap().unwrap().unread, 0);
+            assert_eq!(*host.spawned.borrow(), 1);
+            assert_eq!(host.broadcasts.borrow().len(), 1);
+
+            // 3. Replaying the same client_op_id is a strict idempotent no-op.
+            let replay = actions::handle_batch(
+                &tenant.ctx,
+                BatchActionRequest {
+                    client_op_id: "op_batch_1".into(),
+                    actions: vec![ActionOp { ids: vec![m1], action: MessageAction::MarkUnread }],
+                },
+            ).await.unwrap();
+            assert!(replay.ok);
+            assert_eq!(*host.spawned.borrow(), 1);
+        });
+    }
 }

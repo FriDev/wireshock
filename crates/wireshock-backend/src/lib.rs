@@ -22,6 +22,7 @@ pub mod http;
 pub mod mailer;
 pub mod net;
 pub mod platform;
+pub mod providers;
 pub mod push;
 pub mod router;
 pub mod sync;

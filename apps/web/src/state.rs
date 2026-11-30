@@ -24,6 +24,7 @@ pub type Action = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub struct Toast {
     pub id: u32,
+    pub version: u32,
     pub text: String,
     pub kind: ToastKind,
     pub action: Option<(String, Action)>,
@@ -262,22 +263,54 @@ impl App {
     }
 
     pub fn push_toast(&self, text: String, kind: ToastKind, action: Option<(String, Action)>, ttl: u32) -> u32 {
-        let id = self.toast_seq.get_value();
-        self.toast_seq.set_value(id + 1);
-        self.toasts.update(|t| {
-            t.push(Toast { id, text, kind, action });
-            if t.len() > 3 {
-                t.remove(0);
-            }
-        });
+        self.upsert_toast(None, text, kind, action, ttl)
+    }
+
+    /// Update an existing toast in place (refreshing its text, action, and
+    /// auto-dismiss timer) or push a new one if `existing_id` is absent or gone.
+    pub fn upsert_toast(
+        &self,
+        existing_id: Option<u32>,
+        text: String,
+        kind: ToastKind,
+        action: Option<(String, Action)>,
+        ttl: u32,
+    ) -> u32 {
+        let mut target_id = 0;
+        let mut target_ver = 1;
+        let mut updated = false;
+        if let Some(eid) = existing_id {
+            self.toasts.update(|t| {
+                if let Some(existing) = t.iter_mut().find(|x| x.id == eid) {
+                    existing.version = existing.version.wrapping_add(1);
+                    existing.text = text.clone();
+                    existing.kind = kind;
+                    existing.action = action.clone();
+                    target_id = eid;
+                    target_ver = existing.version;
+                    updated = true;
+                }
+            });
+        }
+        if !updated {
+            target_id = self.toast_seq.get_value();
+            self.toast_seq.set_value(target_id + 1);
+            target_ver = 1;
+            self.toasts.update(|t| {
+                t.push(Toast { id: target_id, version: target_ver, text, kind, action });
+                if t.len() > 3 {
+                    t.remove(0);
+                }
+            });
+        }
         let toasts = self.toasts;
         if ttl > 0 {
             set_timeout(
-                move || toasts.update(|t| t.retain(|x| x.id != id)),
+                move || toasts.update(|t| t.retain(|x| !(x.id == target_id && x.version == target_ver))),
                 std::time::Duration::from_millis(ttl as u64),
             );
         }
-        id
+        target_id
     }
 
     pub fn dismiss_toast(&self, id: u32) {

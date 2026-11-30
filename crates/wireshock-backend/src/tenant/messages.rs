@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use wireshock_mail::{mime, MailError};
+use wireshock_mail::mime;
 use wireshock_types::*;
 
 use super::search;
@@ -16,7 +16,8 @@ use super::TenantCtx;
 use crate::error::{ApiErr, ApiResult};
 use crate::http::{Response, EVENT_STREAM};
 use crate::platform::SqlValue as V;
-use crate::sync::{self, session, SyncError};
+use crate::providers::{self, ProviderSearch};
+use crate::sync::{self, session};
 use crate::util::now_ms;
 
 const FETCH_TIMEOUT_MS: i64 = 20_000;
@@ -51,7 +52,7 @@ pub fn store_detail(ctx: &TenantCtx, row: &MsgRow, raw: &[u8]) -> SqlResult<Mess
     Ok(detail)
 }
 
-/// Download the raw RFC 822 message from the server.
+/// Download the raw RFC 822 message from the server via the account's provider adapter.
 pub async fn fetch_raw(ctx: &TenantCtx, row: &MsgRow) -> ApiResult<Vec<u8>> {
     let arow = ctx
         .store
@@ -59,40 +60,12 @@ pub async fn fetch_raw(ctx: &TenantCtx, row: &MsgRow) -> ApiResult<Vec<u8>> {
         .ok_or_else(|| ApiErr::not_found("Account"))?;
     let account = arow.account().ok_or_else(|| ApiErr::internal("corrupt account"))?;
     let creds = session::load_creds(ctx, &arow)?;
-    let fut = async {
-        match account.protocol {
-            Protocol::Imap => {
-                if row.uid <= 0 {
-                    return Err(SyncError::Net("This message is being moved; try again in a moment".into()));
-                }
-                let folder = ctx
-                    .store
-                    .folder(row.folder_id)?
-                    .ok_or_else(|| SyncError::Internal("folder missing".into()))?;
-                let mut c = session::open_imap(ctx, &account, &creds).await?;
-                let selected = c.select(&folder.raw_path, true, None).await?;
-                if let (Some(cached), Some(current)) = (folder.uid_validity, selected.uid_validity) {
-                    if cached != i64::from(current) {
-                        return Err(SyncError::Net("The mail folder changed. Sync and try again.".into()));
-                    }
-                }
-                let raw = c.fetch_raw(row.uid as u32).await?;
-                let _ = c.logout().await;
-                if raw.is_empty() {
-                    return Err(SyncError::Net("Message no longer exists on the server".into()));
-                }
-                Ok(raw)
-            }
-            Protocol::Pop3 => {
-                let uidl = row
-                    .pop_uidl
-                    .as_deref()
-                    .ok_or_else(|| SyncError::Internal("missing UIDL".into()))?;
-                sync::pop3::retrieve(ctx, &account, &creds, uidl).await
-            }
-        }
-    };
-    match ctx.env.with_timeout(FETCH_TIMEOUT_MS, fut).await {
+    let provider = providers::for_account(&account);
+    match ctx
+        .env
+        .with_timeout(FETCH_TIMEOUT_MS, provider.fetch_raw(ctx, &account, &creds, row))
+        .await
+    {
         Some(r) => r.map_err(ApiErr::from),
         None => Err(ApiErr::connection_failed("Mail server timed out")),
     }
@@ -208,15 +181,18 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
         rows = ctx.store.page("folder_id = ?", crate::p![fid], before, limit + 1)?;
 
         let account = ctx.store.account_row(&folder.account_id)?.and_then(|r| r.account());
-        let is_imap = account.as_ref().map(|a| a.protocol == Protocol::Imap).unwrap_or(false);
-        if rows.len() <= limit && before.is_some() && is_imap && folder.initial_done != 0 && folder.oldest_reached == 0 {
+        let supports_older = account
+            .as_ref()
+            .is_some_and(|a| providers::for_account(a).capabilities().fetch_older);
+        if rows.len() <= limit && before.is_some() && supports_older && folder.initial_done != 0 && folder.oldest_reached == 0 {
             if let (Some(account), Some(arow)) = (account, ctx.store.account_row(&folder.account_id)?) {
                 let creds = session::load_creds(ctx, &arow)?;
                 let want = limit + 1 - rows.len();
                 let deadline = now_ms() + 12_000;
+                let provider = providers::for_account(&account);
                 match ctx.env.with_timeout(
                     15_000,
-                    sync::imap::fetch_older(ctx, &account, &creds, &folder, want.max(25), deadline),
+                    provider.fetch_older(ctx, &account, &creds, &folder, want.max(25), deadline),
                 )
                 .await
                 {
@@ -400,14 +376,14 @@ async fn search_page(
             }
             keys.push("ALL");
         }
-        let criteria = ImapSearch {
+        let criteria = ProviderSearch {
             keys: keys.join(" "),
             terms: &terms,
             gmail_query: search::gmail_query(text),
             attachment: parsed.has_attachment,
             limit,
             publish: publish.map(|_| &publish_batch as &dyn Fn(&[MsgRow])),
-            cursor: cursor.as_ref(),
+            cursor_folders: cursor.as_ref().map(|c| &c.folders),
             folder_progress: &folder_progress,
         };
         let accounts = ctx.store.account_rows()?.into_iter()
@@ -417,10 +393,12 @@ async fn search_page(
             let (criteria, results) = (&criteria, &results);
             async move {
                 let Some(account) = row.account() else { return Ok(false) };
-                if account.protocol != Protocol::Imap {
+                let provider = providers::for_account(&account);
+                if !provider.capabilities().server_search {
                     return Ok(false);
                 }
-                search_account(ctx, &row, &account, criteria, results).await
+                let creds = session::load_creds(ctx, &row)?;
+                provider.search(ctx, &account, &creds, criteria, results).await
             }
         }).buffer_unordered(3);
         let work = async {
@@ -521,169 +499,6 @@ fn finish_search_page(
         None
     };
     Ok((search_snapshot(ctx, page, limit, incomplete), next))
-}
-
-struct ImapSearch<'a> {
-    keys: String,
-    terms: &'a [(&'a str, &'a str)],
-    gmail_query: String,
-    attachment: Option<bool>,
-    limit: usize,
-    publish: Option<&'a dyn Fn(&[MsgRow])>,
-    cursor: Option<&'a SearchCursor>,
-    folder_progress: &'a RefCell<HashMap<i64, (i64, u32)>>,
-}
-
-async fn search_account(
-    ctx: &TenantCtx,
-    row: &super::store::AccountRow,
-    account: &Account,
-    criteria: &ImapSearch<'_>,
-    results: &RefCell<&mut Vec<MsgRow>>,
-) -> Result<bool, SyncError> {
-    let creds = session::load_creds(ctx, row)?;
-    let mut client = session::open_imap(ctx, account, &creds).await?;
-    let gmail = client.capabilities().has("X-GM-EXT-1");
-    sync::imap::negotiate(&mut client).await;
-    let mut folders = sync::imap::list_folders(ctx, &mut client, account, false).await?;
-    folders.sort_by_key(|folder| match folder.role() {
-        FolderRole::All if gmail => 0,
-        FolderRole::Inbox => 1,
-        FolderRole::Archive | FolderRole::Sent | FolderRole::Drafts => 2,
-        _ => 3,
-    });
-    let mut complete = !folders.is_empty();
-    let mut covered_by_all_mail = false;
-    for folder in folders {
-        let role = folder.role();
-        if folder.selectable == 0
-            || matches!(role, FolderRole::Trash | FolderRole::Spam)
-            || (covered_by_all_mail && role != FolderRole::Drafts)
-        {
-            continue;
-        }
-        let search = async {
-            let selected = client.select(&folder.raw_path, true, None).await?;
-            let Some(validity) = selected.uid_validity.map(i64::from) else {
-                return Ok::<bool, SyncError>(false);
-            };
-            let bound = criteria.cursor.and_then(|cursor| cursor.folders.get(&folder.id))
-                .filter(|(previous, _)| *previous == validity).map(|(_, bound)| *bound);
-            if bound == Some(0) {
-                return Ok(true);
-            }
-            let range = bound.map(|uid| format!("UID 1:{uid}")).unwrap_or_default();
-            let keys = if range.is_empty() { criteria.keys.clone() }
-                else if criteria.keys.is_empty() { range.clone() }
-                else { format!("{range} {}", criteria.keys) };
-            let mut attachment = criteria.attachment;
-            let limit = criteria.limit;
-            let mut uids = if gmail {
-                match client.uid_search_terms(&range, &[("X-GM-RAW", &criteria.gmail_query)]).await {
-                    Ok(uids) => {
-                        attachment = None;
-                        uids
-                    }
-                    Err(MailError::Server(_)) => client.uid_search_terms(&keys, criteria.terms).await?,
-                    Err(e) => return Err(e.into()),
-                }
-            } else {
-                client.uid_search_terms(&keys, criteria.terms).await?
-            };
-            if let Some(bound) = bound {
-                uids.retain(|uid| *uid <= bound);
-            }
-            let cap = if attachment.is_some() { limit.max(100) * 4 } else { limit };
-            let mut count = 0;
-            let newest: Vec<_> = uids.iter().rev().take(cap).copied().collect();
-            let batch_size = if criteria.publish.is_some() { 20 } else { 50 };
-            let mut scanned = 0;
-            if criteria.cursor.is_some() && !uids.is_empty() {
-                // Keep an unconsumed folder resumable even if this request times out.
-                criteria.folder_progress.borrow_mut().insert(folder.id, (validity, uids[uids.len() - 1]));
-            }
-            for batch in newest.chunks(batch_size) {
-                let mut fetched = client.fetch_summaries(&wireshock_mail::imap::UidSet(batch.to_vec())).await?;
-                fetched.retain(|message| attachment.is_none_or(|want| want == message.has_attachments));
-                fetched.sort_by_key(|message| std::cmp::Reverse(message.uid));
-                let truncated = fetched.len() > limit - count;
-                fetched.truncate(limit - count);
-                let next_uid = if truncated {
-                    fetched.last().map(|message| message.uid)
-                } else if scanned + batch.len() < uids.len() {
-                    batch.last().copied()
-                } else {
-                    None
-                };
-                let previews = if criteria.publish.is_some() {
-                    HashMap::new()
-                } else {
-                    sync::imap::fetch_previews(&mut client, &fetched).await
-                };
-                // Validate against the current row after the network awaits, since sync may
-                // have deleted the folder or replaced its UID namespace in the meantime.
-                let Some(current) = ctx.store.folder(folder.id)? else { return Ok(false) };
-                if current.uid_validity.is_some_and(|v| v != validity)
-                    || folder.uid_validity.is_some_and(|v| v != validity)
-                {
-                    return Ok(false);
-                }
-                if current.uid_validity.is_none() {
-                    ctx.store.exec(
-                        "UPDATE folders SET uid_validity = ? WHERE id = ?",
-                        crate::p![validity, folder.id],
-                    )?;
-                }
-                let count_before = count;
-                for message in fetched {
-                    let new = sync::imap::to_new_msg(account, &folder, &message, previews.get(&message.uid), true);
-                    let id = ctx.store.insert_search_hit(&new)?;
-                    if let Some(mut hit) = ctx.store.message(id)? {
-                        // The wire flags are fresher unless an optimistic change is in flight.
-                        if hit.pending_until <= now_ms() {
-                            hit.seen = i64::from(new.flags.seen);
-                            hit.flagged = i64::from(new.flags.flagged);
-                            hit.answered = i64::from(new.flags.answered);
-                            hit.draft = i64::from(new.flags.draft);
-                        }
-                        results.borrow_mut().push(hit);
-                        count += 1;
-                    }
-                }
-                scanned += batch.len();
-                if criteria.cursor.is_some() {
-                    let next = next_uid.map_or(0, |uid| uid.saturating_sub(1));
-                    criteria.folder_progress.borrow_mut().insert(folder.id, (validity, next));
-                }
-                if let Some(publish) = criteria.publish.filter(|_| count > count_before) {
-                    publish(&results.borrow());
-                }
-                if count >= limit {
-                    return Ok(true);
-                }
-            }
-            if criteria.cursor.is_some() {
-                if uids.is_empty() {
-                    criteria.folder_progress.borrow_mut().insert(folder.id, (validity, 0));
-                }
-                Ok(true)
-            } else {
-                Ok(attachment.is_none() || uids.len() <= cap)
-            }
-        };
-        match search.await {
-            Ok(done) => {
-                complete &= done;
-                covered_by_all_mail |= gmail && role == FolderRole::All && done;
-            }
-            Err(e) => {
-                log::warn!("IMAP folder search failed: {e}");
-                complete = false;
-            }
-        }
-    }
-    let _ = client.logout().await;
-    Ok(complete)
 }
 
 fn search_cached(
