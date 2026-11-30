@@ -1034,6 +1034,7 @@ textarea:focus {
 .vlist {
   position: relative;
   width: 100%;
+  contain: layout style;
 }
 .list-foot {
   padding: 16px;
@@ -1052,6 +1053,8 @@ textarea:focus {
   align-items: flex-end;
   padding: 0 12px 6px 12px;
   gap: 6px;
+  contain: layout style paint;
+  backface-visibility: hidden;
 }
 .sec-toggle {
   flex: 1;
@@ -1172,7 +1175,8 @@ textarea:focus {
   top: 0;
   height: var(--row-h);
   overflow: hidden;
-  contain: layout paint;
+  contain: layout style paint;
+  backface-visibility: hidden;
 }
 .row {
   position: relative;
@@ -1509,6 +1513,7 @@ textarea:focus {
   flex: 1;
   overflow-y: auto;
   overscroll-behavior: contain;
+  contain: layout style;
   padding: 26px clamp(16px, 4vw, 44px) calc(40px + var(--sab));
 }
 .reader-head,
@@ -3674,13 +3679,13 @@ textarea:focus {
   gap: 0;
 }
 
+/* Full-viewport shell panes sit over soft static radial gradients: skip
+   redundant full-screen backdrop-filter blurs so 120Hz scrolling stays locked. */
 .sidebar,
 .list-pane,
 .reader-pane,
 .settings.pane,
 .onboard.pane {
-  -webkit-backdrop-filter: var(--blur);
-  backdrop-filter: var(--blur);
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -3702,11 +3707,9 @@ textarea:focus {
   background: var(--glass-reader);
 }
 
-/* Primary Prism gradient buttons & frosted secondary buttons */
+/* Primary Prism gradient buttons & crisp secondary buttons (no per-button blur layer) */
 .btn {
   background: var(--glass-strong);
-  -webkit-backdrop-filter: var(--blur-sm);
-  backdrop-filter: var(--blur-sm);
   border-color: var(--border-strong);
   box-shadow: var(--shadow-sm);
 }
@@ -4252,7 +4255,7 @@ textarea {
   background: color-mix(in srgb, var(--accent) 13%, transparent);
 }
 
-/* Desktop row hover quick-action pill */
+/* Desktop row hover quick-action pill (no nested backdrop-filter inside scroller) */
 .row-hover-actions {
   position: absolute;
   right: 10px;
@@ -4263,20 +4266,21 @@ textarea {
   gap: 2px;
   padding: 3px;
   border-radius: 10px;
-  background: var(--glass-strong);
-  -webkit-backdrop-filter: var(--blur-sm);
-  backdrop-filter: var(--blur-sm);
-  border: 1px solid var(--glass-border);
+  background: var(--raised);
+  border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-sm);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.13s var(--ease), transform 0.13s var(--ease);
+  transition: opacity 0.13s var(--ease), transform 0.13s var(--ease), visibility 0s linear 0.13s;
 }
 .row:hover .row-hover-actions,
 .row:focus-within .row-hover-actions {
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
   transform: translateY(-50%) translateX(0);
+  transition: opacity 0.13s var(--ease), transform 0.13s var(--ease), visibility 0s linear 0s;
 }
 .row:hover .row-meta {
   opacity: 0;

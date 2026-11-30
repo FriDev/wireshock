@@ -10,7 +10,9 @@ use crate::sync;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use wasm_bindgen::{closure::Closure, JsCast};
 use wireshock_types::*;
 
@@ -18,6 +20,15 @@ pub const SEC_PINNED: u8 = 0;
 pub const SEC_PEOPLE: u8 = 1;
 pub const SEC_NOTIF: u8 = 2;
 pub const SEC_NEWS: u8 = 3;
+
+/// Stable copyable identity key for virtualized `<For>` rows/headers.
+/// Excluding `top` prevents tearing down and remounting surviving rows
+/// whenever an item above is archived or a section is toggled.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ItemKey {
+    Header(u8),
+    Row(MessageId),
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Row {
@@ -47,13 +58,10 @@ pub enum Item {
 }
 
 impl Item {
-    pub fn key(&self) -> String {
+    pub fn item_key(&self) -> ItemKey {
         match self {
-            Item::Header { sec, count, unread, collapsed, .. } => format!("h{sec}:{count}:{unread}:{collapsed}"),
-            Item::Row(r) => format!(
-                "r{}:{}:{}:{}:{}:{}:{}:{:?}",
-                r.id, r.unread as u8, r.flagged as u8, r.pending as u8, r.count, r.color, r.snippet.len(), r.category
-            ),
+            Item::Header { sec, .. } => ItemKey::Header(*sec),
+            Item::Row(r) => ItemKey::Row(r.id),
         }
     }
 }
@@ -70,6 +78,8 @@ struct SearchPageUpdate {
 #[derive(Clone, Copy)]
 pub struct ListCtx {
     pub items: Memo<Vec<Item>>,
+    pub has_more_local: Memo<bool>,
+    pub display_limit: RwSignal<usize>,
     pub mailbox: Memo<Mailbox>,
     pub query: Memo<String>,
     search_request: Memo<Option<String>>,
@@ -278,9 +288,14 @@ pub fn new_ctx(app: App) -> ListCtx {
             active_search.set_value(None);
         }
     });
-    let items = Memo::new(move |_| compute(app, &mailbox.get(), &query.get(), &search_state.get()));
+    let display_limit = RwSignal::new(sync::PAGE_SIZE);
+    let computed = Memo::new(move |_| {
+        compute(app, &mailbox.get(), &query.get(), &search_state.get(), display_limit.get())
+    });
+    let items = Memo::new(move |_| computed.with(|c| c.0.clone()));
+    let has_more_local = Memo::new(move |_| computed.with(|c| c.1));
     let c = ListCtx {
-        items, mailbox, query, search_request, search_state, retry_search,
+        items, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,
         next_search_page, requested_search_page, loading_search_page, failed_search_page,
     };
     CTX.with(|x| x.set(Some(c)));
@@ -295,17 +310,27 @@ fn section_of(m: &MessageSummary) -> u8 {
     }
 }
 
-fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec<Item> {
+fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit: usize) -> (Vec<Item>, bool) {
     let settings = app.settings.get();
     let collapsed = app.collapsed.get();
     let pending = app.pending.get();
     let filter = app.list_filter.get();
     let colors: HashMap<AccountId, String> = app.accounts.with(|a| a.iter().map(|x| (x.id.clone(), x.color.clone())).collect());
-    let roles: HashMap<FolderId, (FolderRole, AccountId)> =
-        app.folders.with(|f| f.values().map(|x| (x.id, (x.role, x.account_id.clone()))).collect());
+    let roles: HashMap<FolderId, FolderRole> =
+        app.folders.with(|f| f.values().map(|x| (x.id, x.role)).collect());
     let q = search::parse(query);
     let searching = !query.is_empty();
-    let role_of = |fid: FolderId| roles.get(&fid).map(|r| r.0).unwrap_or(FolderRole::Other);
+    let search_ids: Option<HashSet<MessageId>> = if searching {
+        match state {
+            SearchState::Complete { ids, .. } | SearchState::Loading(ids) | SearchState::Failed(ids) => {
+                Some(ids.iter().copied().collect())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let role_of = |fid: FolderId| roles.get(&fid).copied().unwrap_or(FolderRole::Other);
 
     let include = |m: &MessageSummary| -> bool {
         let role = role_of(m.folder_id);
@@ -314,8 +339,12 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
                 return false;
             }
             return match state {
-                SearchState::Complete { ids, .. } | SearchState::Loading(ids) => ids.contains(&m.id),
-                SearchState::Failed(ids) => ids.contains(&m.id) || (!q.is_empty() && q.matches(m)),
+                SearchState::Complete { .. } | SearchState::Loading(_) => {
+                    search_ids.as_ref().is_some_and(|s| s.contains(&m.id))
+                }
+                SearchState::Failed(_) => {
+                    search_ids.as_ref().is_some_and(|s| s.contains(&m.id)) || (!q.is_empty() && q.matches(m))
+                }
                 _ => !q.is_empty() && q.matches(m),
             };
         }
@@ -334,17 +363,19 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
         }
     };
 
-    // Group into conversations (per account + thread), newest first.
+    // Group into conversations (per account + thread), newest first, borrowing
+    // keys directly from the store to avoid per-message String clones.
     let group = !matches!(mailbox, Mailbox::Role(FolderRole::Drafts));
-    let mut threads: HashMap<(AccountId, String), Vec<&MessageSummary>> = HashMap::new();
-    let mut singles: Vec<Vec<&MessageSummary>> = vec![];
+    let is_sent_or_drafts = matches!(mailbox, Mailbox::Role(FolderRole::Sent | FolderRole::Drafts));
     let msgs = app.messages.read();
+    let mut threads: HashMap<(&str, &str), Vec<&MessageSummary>> = HashMap::new();
+    let mut singles: Vec<Vec<&MessageSummary>> = Vec::new();
     for m in msgs.values() {
         if !include(m) {
             continue;
         }
         if group {
-            threads.entry((m.account_id.clone(), m.thread_id.clone())).or_default().push(m);
+            threads.entry((m.account_id.as_str(), m.thread_id.as_str())).or_default().push(m);
         } else {
             singles.push(vec![m]);
         }
@@ -354,26 +385,34 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
     let mut rows: Vec<(u8, Row)> = convs
         .into_iter()
         .map(|mut v| {
-            v.sort_by_key(|m| std::cmp::Reverse(m.date));
-            let latest = v[0];
-            // Show the latest incoming sender where possible.
-            let mut names: Vec<String> = vec![];
-            for m in v.iter().rev() {
-                let n = first_name(&m.from);
-                if !names.contains(&n) {
-                    names.push(n);
-                }
+            if v.len() > 1 {
+                v.sort_by_key(|m| std::cmp::Reverse(m.date));
             }
-            let who = if v.len() > 1 && names.len() > 1 {
-                let tail: Vec<String> = names.iter().rev().take(3).cloned().collect();
-                tail.into_iter().rev().collect::<Vec<_>>().join(", ")
-            } else if matches!(mailbox, Mailbox::Role(FolderRole::Sent | FolderRole::Drafts)) {
+            let latest = v[0];
+            let who = if v.len() > 1 {
+                let mut names: Vec<String> = Vec::with_capacity(v.len().min(4));
+                for m in v.iter().rev() {
+                    let n = first_name(&m.from);
+                    if !names.contains(&n) {
+                        names.push(n);
+                    }
+                }
+                if names.len() > 1 {
+                    let start = names.len().saturating_sub(3);
+                    names[start..].join(", ")
+                } else if is_sent_or_drafts {
+                    latest.to.first().map(|a| format!("To: {}", display_name(a))).unwrap_or_else(|| "(no recipients)".into())
+                } else {
+                    display_name(&latest.from)
+                }
+            } else if is_sent_or_drafts {
                 latest.to.first().map(|a| format!("To: {}", display_name(a))).unwrap_or_else(|| "(no recipients)".into())
             } else {
                 display_name(&latest.from)
             };
             let sec = section_of(latest);
             let ids: Vec<MessageId> = v.iter().map(|m| m.id).collect();
+            let latest_role = role_of(latest.folder_id);
             let row = Row {
                 id: latest.id,
                 pending: ids.iter().any(|i| pending.contains_key(i)),
@@ -386,9 +425,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
                 unread: v.iter().any(|m| !m.flags.seen),
                 flagged: v.iter().any(|m| m.flags.flagged),
                 attach: v.iter().any(|m| m.has_attachments),
-                draft: latest.flags.draft || role_of(latest.folder_id) == FolderRole::Drafts,
+                draft: latest.flags.draft || latest_role == FolderRole::Drafts,
                 category: latest.category,
-                role: role_of(latest.folder_id),
+                role: latest_role,
                 subject: if latest.subject.trim().is_empty() { "(no subject)".into() } else { latest.subject.clone() },
                 snippet: latest.snippet.clone(),
                 date: latest.date,
@@ -411,10 +450,37 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
         && !searching
         && filter == ListFilter::All
         && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
+
+    // Progressive infinite-loading window: only materialize the newest `limit`
+    // conversations by default (always keeping pinned conversations in Smart Inbox).
+    let has_more_local = if searching {
+        false
+    } else if smart {
+        let mut unpinned_seen = 0usize;
+        let mut truncated = false;
+        rows.retain(|(_, r)| {
+            if r.flagged {
+                true
+            } else if unpinned_seen < limit {
+                unpinned_seen += 1;
+                true
+            } else {
+                truncated = true;
+                false
+            }
+        });
+        truncated
+    } else if rows.len() > limit {
+        rows.truncate(limit);
+        true
+    } else {
+        false
+    };
+
     if !smart {
-        return rows.into_iter().map(|(_, r)| Item::Row(r)).collect();
+        return (rows.into_iter().map(|(_, r)| Item::Row(r)).collect(), has_more_local);
     }
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(rows.len() + 4);
     let mut buckets: [Vec<Row>; 4] = Default::default();
     for (sec, r) in rows {
         let s = if r.flagged { SEC_PINNED } else { sec };
@@ -427,23 +493,44 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
         let sec = sec as u8;
         let is_collapsed = collapsed.contains(&sec);
         let unread = rows.iter().filter(|r| r.unread).count();
-        let mut preview: Vec<String> = vec![];
-        for r in rows.iter() {
-            let n = display_name(&r.from);
-            if !preview.contains(&n) {
-                preview.push(n);
+        let preview = if is_collapsed {
+            let mut names: Vec<String> = Vec::with_capacity(4);
+            for r in rows.iter() {
+                let n = display_name(&r.from);
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+                if names.len() >= 4 {
+                    break;
+                }
             }
-            if preview.len() >= 4 {
-                break;
-            }
-        }
-        let ids: Vec<MessageId> = rows.iter().flat_map(|r| r.ids.clone()).collect();
-        out.push(Item::Header { sec, count: rows.len(), unread, collapsed: is_collapsed, preview: preview.join(", "), ids });
+            names.join(", ")
+        } else {
+            String::new()
+        };
+        let ids: Vec<MessageId> = rows.iter().flat_map(|r| r.ids.iter().copied()).collect();
+        out.push(Item::Header { sec, count: rows.len(), unread, collapsed: is_collapsed, preview, ids });
         if !is_collapsed {
             out.extend(rows.into_iter().map(Item::Row));
         }
     }
-    out
+    (out, has_more_local)
+}
+
+fn mailbox_page_query(app: App, mb: &Mailbox) -> Option<String> {
+    match mb {
+        Mailbox::All => Some("view=unified_inbox".to_string()),
+        Mailbox::Pinned => Some("view=pinned".to_string()),
+        Mailbox::Folder(f) => Some(format!("folder_id={f}")),
+        Mailbox::Account(a) => app.role_folder(a, FolderRole::Inbox).map(|f| format!("folder_id={f}")),
+        Mailbox::Role(FolderRole::Inbox) => Some("view=unified_inbox".to_string()),
+        Mailbox::Role(FolderRole::Sent) => Some("role=sent".to_string()),
+        Mailbox::Role(FolderRole::Drafts) => Some("role=drafts".to_string()),
+        Mailbox::Role(FolderRole::Archive | FolderRole::All) => Some("role=archive".to_string()),
+        Mailbox::Role(FolderRole::Trash) => Some("role=trash".to_string()),
+        Mailbox::Role(FolderRole::Spam) => Some("role=spam".to_string()),
+        Mailbox::Role(FolderRole::Other) | Mailbox::Search(_) => None,
+    }
 }
 
 pub fn mailbox_title(app: App, m: &Mailbox) -> String {
@@ -924,40 +1011,176 @@ fn VirtualList() -> impl IntoView {
             o
         })
     });
+    // Stable item-key → index map (only recomputes when items change, never on scroll).
+    let pos_map = Memo::new(move |_| {
+        ctx.items.with(|it| {
+            let mut map = HashMap::with_capacity(it.len());
+            for (idx, item) in it.iter().enumerate() {
+                map.insert(item.item_key(), idx);
+            }
+            map
+        })
+    });
+    // Generous overscan keeps 120Hz trackpad/ProMotion flings free of blank flashes.
     let range = Memo::new(move |_| {
         let top = scroll_top.get();
         let h = viewport.get();
         offsets.with(|o| {
             let n = o.len().saturating_sub(1);
-            let start_px = (top - 400.0).max(0.0);
-            let end_px = top + h + 600.0;
+            let start_px = (top - 900.0).max(0.0);
+            let end_px = top + h + 1100.0;
             let s = o.partition_point(|&y| y <= start_px).saturating_sub(1);
             let e = o.partition_point(|&y| y < end_px).min(n);
             (s.min(n), e)
         })
     });
-    let visible = Memo::new(move |_| {
+    let visible_keys = Memo::new(move |_| {
         let (s, e) = range.get();
-        ctx.items.with(|it| offsets.with(|o| (s..e.min(it.len())).map(|i| (o[i], it[i].clone())).collect::<Vec<_>>()))
+        ctx.items.with(|it| {
+            let end = e.min(it.len());
+            let mut keys = Vec::with_capacity(end.saturating_sub(s));
+            for item in &it[s.min(end)..end] {
+                keys.push(item.item_key());
+            }
+            keys
+        })
     });
     let total = Memo::new(move |_| offsets.with(|o| *o.last().unwrap_or(&0.0)));
 
+    // Shared reactive values lifted out of every MessageRow to eliminate ~25x duplicate Memos.
+    let multi_account = Memo::new(move |_| app.accounts.with(|a| a.len() > 1));
+    let account_emails = Memo::new(move |_| {
+        app.accounts.with(|a| a.iter().map(|x| (x.id.clone(), x.email.clone())).collect::<HashMap<_, _>>())
+    });
+    let open_id = Memo::new(move |_| match app.route.get() {
+        Route::Mail { open, .. } => open,
+        _ => None,
+    });
+
     let measure = move || {
         if let Some(el) = scroller.get_untracked() {
-            viewport.set(el.client_height() as f64);
+            let h = el.client_height() as f64;
+            if h > 0.0 {
+                viewport.set(h);
+            }
         }
     };
+
+    // Attach passive scroll + touch listeners directly to the scroller so the
+    // browser compositor never blocks 120Hz scroll startup on the main thread,
+    // and coalesce scroll_top reads to once per display vsync via rAF.
+    let listeners_attached = StoredValue::new(false);
     Effect::new(move |_| {
-        if scroller.get().is_some() {
-            measure();
+        let Some(el) = scroller.get() else { return };
+        measure();
+        if listeners_attached.get_value() {
+            return;
         }
+        listeners_attached.set_value(true);
+        let target: web_sys::EventTarget = el.clone().into();
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_passive(true);
+
+        let raf_pending = Rc::new(Cell::new(false));
+        let raf_pending_scroll = raf_pending.clone();
+        let scroll_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if raf_pending_scroll.replace(true) {
+                return;
+            }
+            let raf_flag = raf_pending_scroll.clone();
+            let cb = Closure::once_into_js(move || {
+                raf_flag.set(false);
+                if let Some(el) = scroller.get_untracked() {
+                    let top = el.scroll_top() as f64;
+                    scroll_top.set(top);
+                    let bottom = top + viewport.get_untracked();
+                    if top > 0.0
+                        && total.get_untracked() - bottom <= 240.0
+                        && app.online.get_untracked()
+                        && !ctx.failed_search_page.get_untracked()
+                    {
+                        ctx.load_search_page();
+                    }
+                }
+            });
+            if let Some(w) = web_sys::window() {
+                if w.request_animation_frame(cb.as_ref().unchecked_ref()).is_err() {
+                    raf_pending_scroll.set(false);
+                }
+            } else {
+                raf_pending_scroll.set(false);
+            }
+        });
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            "scroll",
+            scroll_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+
+        let touch_start_cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |ev: web_sys::TouchEvent| {
+            let at_top = scroller.get_untracked().map(|e| e.scroll_top() <= 0).unwrap_or(false);
+            if at_top {
+                if let Some(t) = ev.touches().get(0) {
+                    pull_start.set_value(Some(t.client_y() as f64));
+                }
+            }
+        });
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            "touchstart",
+            touch_start_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+
+        let touch_move_cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |ev: web_sys::TouchEvent| {
+            if let (Some(y0), Some(t)) = (pull_start.get_value(), ev.touches().get(0)) {
+                let dy = t.client_y() as f64 - y0;
+                if dy > 0.0 {
+                    pull.set((dy * 0.45).min(96.0));
+                } else {
+                    pull.set(0.0);
+                }
+            }
+        });
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            "touchmove",
+            touch_move_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+
+        let touch_end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if pull.get_untracked() > 64.0 {
+                refreshing.set(true);
+                crate::js::vibrate(8);
+                sync::sync_now(app);
+                set_timeout(move || refreshing.set(false), std::time::Duration::from_millis(900));
+            }
+            pull.set(0.0);
+            pull_start.set_value(None);
+        });
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            "touchend",
+            touch_end_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+
+        // Keep closures alive for the component lifetime, detaching on cleanup.
+        let held = StoredValue::new_local((target, scroll_cb, touch_start_cb, touch_move_cb, touch_end_cb));
+        on_cleanup(move || {
+            held.with_value(|(t, sc, ts, tm, te)| {
+                let _ = t.remove_event_listener_with_callback("scroll", sc.as_ref().unchecked_ref());
+                let _ = t.remove_event_listener_with_callback("touchstart", ts.as_ref().unchecked_ref());
+                let _ = t.remove_event_listener_with_callback("touchmove", tm.as_ref().unchecked_ref());
+                let _ = t.remove_event_listener_with_callback("touchend", te.as_ref().unchecked_ref());
+            });
+        });
     });
     let _ = window_event_listener(leptos::ev::resize, move |_| measure());
 
-    // Reset scroll when the mailbox changes.
+    // Reset scroll and progressive page window when the mailbox changes.
     Effect::new(move |prev: Option<Mailbox>| {
         let mb = ctx.mailbox.get();
         if prev.as_ref().is_some_and(|p| p != &mb) {
+            ctx.display_limit.set(sync::PAGE_SIZE);
             if let Some(el) = scroller.get_untracked() {
                 el.set_scroll_top(0);
                 scroll_top.set(0.0);
@@ -966,18 +1189,40 @@ fn VirtualList() -> impl IntoView {
         mb
     });
 
+    // Fetch the initial small page when opening a mailbox whose messages
+    // haven't been loaded from the server yet (e.g. Sent, Archive, Folder, Account).
+    Effect::new(move |_| {
+        let mb = ctx.mailbox.get();
+        let _folders_ready = app.folders.with(|f| f.len());
+        if !ctx.query.get().is_empty() || !app.online.get() || app.loading_older.get_untracked() {
+            return;
+        }
+        let Some(q) = mailbox_page_query(app, &mb) else { return };
+        let key = router::mailbox_path(&mb);
+        let already_paged = app.older.with_untracked(|o| o.contains_key(&key));
+        let local_count = ctx.items.with_untracked(|it| {
+            it.iter().filter(|i| matches!(i, Item::Row(_))).count()
+        });
+        if !already_paged && local_count < sync::PAGE_SIZE {
+            spawn_local(sync::load_older(app, key, q, None));
+        }
+    });
+
     // Keep the open row visible (keyboard navigation).
     Effect::new(move |_| {
-        let open = match app.route.get() {
-            Route::Mail { open: Some(id), .. } => id,
-            _ => return,
-        };
+        let Some(open) = open_id.get() else { return };
         let Some(el) = scroller.get_untracked() else { return };
-        let idx = ctx.items.with_untracked(|it| it.iter().position(|i| matches!(i, Item::Row(r) if r.id == open || r.ids.contains(&open))));
+        let idx = pos_map
+            .with_untracked(|p| p.get(&ItemKey::Row(open)).copied())
+            .or_else(|| {
+                ctx.items.with_untracked(|it| {
+                    it.iter().position(|i| matches!(i, Item::Row(r) if r.id == open || r.ids.contains(&open)))
+                })
+            });
         if let Some(i) = idx {
             let (y0, y1) = offsets.with_untracked(|o| (o[i], o[i + 1]));
             let top = el.scroll_top() as f64;
-            let h = el.client_height() as f64;
+            let h = viewport.get_untracked();
             if y0 < top {
                 el.set_scroll_top(y0 as i32);
             } else if y1 > top + h {
@@ -986,75 +1231,47 @@ fn VirtualList() -> impl IntoView {
         }
     });
 
-    // Older mail paging when the end is reached.
+    // Infinite loading: reveal the next local batch or fetch the next page from
+    // the server when scrolling near the bottom (or when rapid archiving drops
+    // the remaining rows below one viewport).
     Effect::new(move |_| {
-        let (_, e) = range.get();
-        let n = ctx.items.with(|it| it.len());
-        if n == 0 || e < n || !ctx.query.get_untracked().is_empty() {
+        let top = scroll_top.get();
+        let h = viewport.get();
+        let tot = total.get();
+        let more_local = ctx.has_more_local.get();
+        let _loading = app.loading_older.get();
+        if !ctx.query.get_untracked().is_empty() {
+            return;
+        }
+        let near_bottom = (top > 0.0 && tot - (top + h) <= 500.0)
+            || (top == 0.0 && tot > 0.0 && tot <= h + 100.0);
+        if !near_bottom {
+            return;
+        }
+        if more_local {
+            ctx.display_limit.update(|n| *n = n.saturating_add(sync::PAGE_SIZE));
+            return;
+        }
+        if app.loading_older.get_untracked() || !app.online.get_untracked() {
             return;
         }
         let mb = ctx.mailbox.get_untracked();
-        let q = match &mb {
-            Mailbox::All => "view=unified_inbox".to_string(),
-            Mailbox::Pinned => "view=pinned".to_string(),
-            Mailbox::Folder(f) => format!("folder_id={f}"),
-            Mailbox::Account(a) => match app.role_folder(a, FolderRole::Inbox) {
-                Some(f) => format!("folder_id={f}"),
-                None => return,
-            },
-            _ => return,
-        };
+        let Some(q) = mailbox_page_query(app, &mb) else { return };
         let key = router::mailbox_path(&mb);
         let exhausted = app.older.with_untracked(|o| matches!(o.get(&key), Some(None)));
-        if exhausted || !app.online.get_untracked() {
+        if exhausted {
             return;
         }
-        let oldest = app.older.with_untracked(|o| o.get(&key).cloned().flatten()).unwrap_or_else(|| {
-            ctx.items.with_untracked(|it| it.iter().filter_map(|i| if let Item::Row(r) = i { Some(r.date) } else { None }).min().unwrap_or(0))
+        let before = app.older.with_untracked(|o| o.get(&key).cloned().flatten()).or_else(|| {
+            ctx.items.with_untracked(|it| {
+                it.iter()
+                    .filter_map(|i| if let Item::Row(r) = i { Some(r.date) } else { None })
+                    .min()
+            })
         });
-        spawn_local(sync::load_older(app, key, q, oldest));
+        ctx.display_limit.update(|n| *n = n.saturating_add(sync::PAGE_SIZE));
+        spawn_local(sync::load_older(app, key, q, before));
     });
-
-    let on_scroll = move |_| {
-        if let Some(el) = scroller.get_untracked() {
-            let top = el.scroll_top() as f64;
-            scroll_top.set(top);
-            let bottom = top + el.client_height() as f64;
-            if top > 0.0 && total.get_untracked() - bottom <= 240.0
-                && app.online.get_untracked() && !ctx.failed_search_page.get_untracked()
-            {
-                ctx.load_search_page();
-            }
-        }
-    };
-    let on_touch_start = move |ev: leptos::ev::TouchEvent| {
-        let at_top = scroller.get_untracked().map(|e| e.scroll_top() <= 0).unwrap_or(false);
-        if at_top {
-            if let Some(t) = ev.touches().get(0) {
-                pull_start.set_value(Some(t.client_y() as f64));
-            }
-        }
-    };
-    let on_touch_move = move |ev: leptos::ev::TouchEvent| {
-        if let (Some(y0), Some(t)) = (pull_start.get_value(), ev.touches().get(0)) {
-            let dy = t.client_y() as f64 - y0;
-            if dy > 0.0 {
-                pull.set((dy * 0.45).min(96.0));
-            } else {
-                pull.set(0.0);
-            }
-        }
-    };
-    let on_touch_end = move |_| {
-        if pull.get_untracked() > 64.0 {
-            refreshing.set(true);
-            crate::js::vibrate(8);
-            sync::sync_now(app);
-            set_timeout(move || refreshing.set(false), std::time::Duration::from_millis(900));
-        }
-        pull.set(0.0);
-        pull_start.set_value(None);
-    };
 
     let empty = Memo::new(move |_| {
         let has_local_drafts = ctx.mailbox.get() == Mailbox::Role(FolderRole::Drafts)
@@ -1069,22 +1286,17 @@ fn VirtualList() -> impl IntoView {
             <span class="ptr-icon" class:spin=move || refreshing.get()
                   style:transform=move || format!("rotate({}deg)", pull.get() * 3.0)>{icon("refresh")}</span>
         </div>
-        <div class="scroller" node_ref=scroller on:scroll=on_scroll
-             on:touchstart=on_touch_start on:touchmove=on_touch_move on:touchend=on_touch_end
+        <div class="scroller" node_ref=scroller
              role="list" aria-label="Conversations" tabindex="-1">
             <Show when=move || empty.get() && !matches!(ctx.search_state.get(), SearchState::Loading(_)) fallback=|| ()>
                 <EmptyState />
             </Show>
             <div class="vlist" style:height=move || format!("{}px", total.get())>
-                <For each=move || visible.get() key=|(top, it)| format!("{top}:{}", it.key()) let:entry>
-                    {
-                        let (top, item) = entry;
-                        match item {
-                            Item::Header { sec, count, unread, collapsed, preview, ids } =>
-                                view! { <SectionHeader top sec count unread collapsed preview ids /> }.into_any(),
-                            Item::Row(r) => view! { <MessageRow top row=r /> }.into_any(),
-                        }
-                    }
+                <For each=move || visible_keys.get() key=|k| *k let:k>
+                    {match k {
+                        ItemKey::Header(sec) => view! { <SectionHeader sec pos_map offsets /> }.into_any(),
+                        ItemKey::Row(id) => view! { <MessageRow id pos_map offsets multi_account account_emails open_id /> }.into_any(),
+                    }}
                 </For>
             </div>
             <Show when=move || ctx.loading_search_page.get()>
@@ -1169,9 +1381,30 @@ fn EmptyState() -> impl IntoView {
 }
 
 #[component]
-fn SectionHeader(top: f64, sec: u8, count: usize, unread: usize, collapsed: bool, preview: String, ids: Vec<MessageId>) -> impl IntoView {
+fn SectionHeader(
+    sec: u8,
+    pos_map: Memo<HashMap<ItemKey, usize>>,
+    offsets: Memo<Vec<f64>>,
+) -> impl IntoView {
     let app = app();
+    let ctx = expect_context::<ListCtx>();
     let (label, ic) = sec_label(sec);
+    let idx = Memo::new(move |_| pos_map.with(|p| p.get(&ItemKey::Header(sec)).copied()));
+    let top = Memo::new(move |_| {
+        idx.get()
+            .and_then(|i| offsets.with(|o| o.get(i).copied()))
+            .unwrap_or(0.0)
+    });
+    let data = Memo::new(move |_| {
+        idx.get().and_then(|i| {
+            ctx.items.with(|it| match it.get(i) {
+                Some(Item::Header { count, unread, collapsed, preview, ids, .. }) => {
+                    Some((*count, *unread, *collapsed, preview.clone(), ids.clone()))
+                }
+                _ => None,
+            })
+        })
+    });
     let toggle = move |_| {
         app.collapsed.update(|c| {
             if !c.remove(&sec) {
@@ -1180,32 +1413,43 @@ fn SectionHeader(top: f64, sec: u8, count: usize, unread: usize, collapsed: bool
             persist_collapsed_sections(c);
         })
     };
-    let unread_ids: Vec<MessageId> = app.messages.with_untracked(|m| ids.iter().filter(|i| m.get(i).is_some_and(|x| !x.flags.seen)).cloned().collect());
     let mark_all = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
-        sync::act(app, unread_ids.clone(), MessageAction::MarkRead);
+        let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) else { return };
+        let unread_ids: Vec<MessageId> = app.messages.with_untracked(|m| {
+            ids.iter().filter(|i| m.get(i).is_some_and(|x| !x.flags.seen)).copied().collect()
+        });
+        sync::act(app, unread_ids, MessageAction::MarkRead);
     };
     let can_archive_all = matches!(sec, SEC_NOTIF | SEC_NEWS);
-    let all_ids = StoredValue::new(ids);
     let archive_all = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
-        sync::act(app, all_ids.get_value(), MessageAction::Archive);
+        if let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) {
+            sync::act(app, ids, MessageAction::Archive);
+        }
     };
     view! {
-        <div class="sec-head" class:collapsed=collapsed style=format!("transform:translateY({top}px)") role="presentation">
-            <button class="sec-toggle" aria-expanded=(!collapsed).to_string() on:click=toggle>
+        <div class="sec-head"
+             class:collapsed=move || data.with(|d| d.as_ref().is_some_and(|x| x.2))
+             style:transform=move || format!("translate3d(0,{}px,0)", top.get())
+             role="presentation">
+            <button class="sec-toggle"
+                    aria-expanded=move || (!data.with(|d| d.as_ref().is_some_and(|x| x.2))).to_string()
+                    on:click=toggle>
                 <span class=format!("sec-ic sec-{sec}")>{icon(ic)}</span>
                 <span class="sec-label">{label}</span>
-                <span class="sec-count">{count}</span>
-                {collapsed.then(|| view! { <span class="sec-preview">{preview.clone()}</span> })}
+                <span class="sec-count">{move || data.with(|d| d.as_ref().map(|x| x.0).unwrap_or(0))}</span>
+                <Show when=move || data.with(|d| d.as_ref().is_some_and(|x| x.2 && !x.3.is_empty()))>
+                    <span class="sec-preview">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
+                </Show>
                 <span class="sec-chev">{icon("chevron-down")}</span>
             </button>
             <div class="sec-actions">
-                {(unread > 0).then(|| view! {
+                <Show when=move || data.with(|d| d.as_ref().is_some_and(|x| x.1 > 0))>
                     <button class="sec-markall" on:click=mark_all title="Mark all as read">
-                        {icon("check-all")}<span>{format!("Read {unread}")}</span>
+                        {icon("check-all")}<span>{move || format!("Read {}", data.with(|d| d.as_ref().map(|x| x.1).unwrap_or(0)))}</span>
                     </button>
-                })}
+                </Show>
                 {can_archive_all.then(|| view! {
                     <button class="sec-markall sec-arch" on:click=archive_all title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
                         {icon("archive")}
@@ -1244,23 +1488,56 @@ fn swipe_visual(a: SwipeAction, r: &Row) -> (&'static str, &'static str, &'stati
 }
 
 #[component]
-fn MessageRow(top: f64, row: Row) -> impl IntoView {
+fn MessageRow(
+    id: MessageId,
+    pos_map: Memo<HashMap<ItemKey, usize>>,
+    offsets: Memo<Vec<f64>>,
+    multi_account: Memo<bool>,
+    account_emails: Memo<HashMap<AccountId, String>>,
+    open_id: Memo<Option<MessageId>>,
+) -> impl IntoView {
     let app = app();
     let ctx = expect_context::<ListCtx>();
+    let idx = Memo::new(move |_| pos_map.with(|p| p.get(&ItemKey::Row(id)).copied()));
+    let top = Memo::new(move |_| {
+        idx.get()
+            .and_then(|i| offsets.with(|o| o.get(i).copied()))
+            .unwrap_or(0.0)
+    });
+    // Memo with PartialEq: when an archive shifts rows above, `idx` and `top`
+    // change (updating only translate3d), while `row_sig` compares equal and
+    // skips every inner DOM update on surviving rows!
+    let row_sig = Memo::new(move |_| {
+        idx.get().and_then(|i| {
+            ctx.items.with(|it| match it.get(i) {
+                Some(Item::Row(r)) => Some(r.clone()),
+                _ => None,
+            })
+        })
+    });
+    let Some(init) = row_sig.get_untracked() else {
+        return ().into_any();
+    };
+
     let dx = RwSignal::new(0.0f64);
     let start = StoredValue::new(None::<(f64, f64)>);
     let swiping = StoredValue::new(false);
     let suppress_click = StoredValue::new(false);
     let settling = RwSignal::new(false);
-    let r = StoredValue::new(row.clone());
-    let id = row.id;
-    let ids = row.ids.clone();
-    let is_open = Memo::new(move |_| matches!(app.route.get(), Route::Mail { open: Some(o), .. } if o == id || ids.contains(&o)));
-    let multi_account = Memo::new(move |_| app.accounts.with(|a| a.len() > 1));
+    let is_open = Memo::new(move |_| {
+        let Some(o) = open_id.get() else { return false };
+        o == id || row_sig.with(|r| r.as_ref().is_some_and(|x| x.ids.contains(&o)))
+    });
     let href = move || router::to_hash(&Route::Mail { mailbox: ctx.mailbox.get(), open: Some(id) });
 
-    let (left_ic, left_label, left_cls) = swipe_visual(app.settings.with_untracked(|s| s.swipe_left), &row);
-    let (right_ic, right_label, right_cls) = swipe_visual(app.settings.with_untracked(|s| s.swipe_right), &row);
+    let swipe_left = Memo::new(move |_| {
+        let s = app.settings.with(|s| s.swipe_left);
+        row_sig.with(|r| r.as_ref().map(|x| swipe_visual(s, x)).unwrap_or(("x", "", "sw-none")))
+    });
+    let swipe_right = Memo::new(move |_| {
+        let s = app.settings.with(|s| s.swipe_right);
+        row_sig.with(|r| r.as_ref().map(|x| swipe_visual(s, x)).unwrap_or(("x", "", "sw-none")))
+    });
 
     let on_down = move |ev: leptos::ev::PointerEvent| {
         if ev.pointer_type() == "mouse" {
@@ -1298,14 +1575,15 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
             suppress_click.set_value(true);
             let d = dx.get_untracked();
             let s = app.settings.get_untracked();
-            let row = r.get_value();
             settling.set(true);
-            if d < -96.0 && s.swipe_left != SwipeAction::None {
-                crate::js::vibrate(10);
-                perform_swipe(app, s.swipe_left, &row);
-            } else if d > 96.0 && s.swipe_right != SwipeAction::None {
-                crate::js::vibrate(10);
-                perform_swipe(app, s.swipe_right, &row);
+            if let Some(row) = row_sig.get_untracked() {
+                if d < -96.0 && s.swipe_left != SwipeAction::None {
+                    crate::js::vibrate(10);
+                    perform_swipe(app, s.swipe_left, &row);
+                } else if d > 96.0 && s.swipe_right != SwipeAction::None {
+                    crate::js::vibrate(10);
+                    perform_swipe(app, s.swipe_right, &row);
+                }
             }
             dx.set(0.0);
             set_timeout(move || suppress_click.set_value(false), std::time::Duration::from_millis(60));
@@ -1347,8 +1625,9 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
             toggle_select(ev.shift_key());
             return;
         }
-        let row = r.get_value();
-        if row.draft && ctx.mailbox.get_untracked() == Mailbox::Role(FolderRole::Drafts) {
+        if row_sig.with_untracked(|r| r.as_ref().is_some_and(|x| x.draft))
+            && ctx.mailbox.get_untracked() == Mailbox::Role(FolderRole::Drafts)
+        {
             ev.prevent_default();
             open_compose_draft(app, id);
         }
@@ -1357,7 +1636,7 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
     let on_contextmenu = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
         ev.stop_propagation();
-        let row = r.get_value();
+        let Some(row) = row_sig.get_untracked() else { return };
         let sel = app.selected.get_untracked();
         if sel.len() > 1 && sel.contains(&id) {
             let sel_rows: Vec<Row> = ctx.rows().into_iter().filter(|x| sel.contains(&x.id)).collect();
@@ -1401,8 +1680,8 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
     let quick_act = move |ev: leptos::ev::MouseEvent, action: MessageAction| {
         ev.prevent_default();
         ev.stop_propagation();
-        let row = r.get_value();
-        let open_match = matches!(app.route.get_untracked(), Route::Mail { open: Some(o), .. } if row.ids.contains(&o));
+        let Some(row) = row_sig.get_untracked() else { return };
+        let open_match = open_id.get_untracked().is_some_and(|o| row.ids.contains(&o));
         let leaves = matches!(
             action,
             MessageAction::Archive | MessageAction::Trash | MessageAction::Delete | MessageAction::NotSpam | MessageAction::Spam
@@ -1414,31 +1693,46 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
         }
     };
 
-    let date = short_time(row.date);
-    let color = row.color.clone();
-    let wire_color = row.color.clone();
-    let account_title = app.account(&row.account_id).map(|a| a.email).unwrap_or_default();
-    let in_trash_like = matches!(row.role, FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts);
-    let in_archived = matches!(row.role, FolderRole::Archive | FolderRole::All | FolderRole::Trash | FolderRole::Spam);
-    let is_flagged = row.flagged;
-    let is_unread = row.unread;
-    let is_draft = row.draft;
+    let date_memo = Memo::new(move |_| {
+        row_sig.with(|r| r.as_ref().map(|x| short_time(x.date)).unwrap_or_default())
+    });
+    let account_id = StoredValue::new(init.account_id.clone());
+    let account_title = move || {
+        account_id.with_value(|aid| account_emails.with(|m| m.get(aid).cloned().unwrap_or_default()))
+    };
+    let is_unread = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.unread));
+    let is_flagged = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.flagged));
+    let is_draft = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.draft));
+    let in_trash_like = move || {
+        row_sig.with(|r| r.as_ref().is_some_and(|x| matches!(x.role, FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts)))
+    };
+    let in_archived = move || {
+        row_sig.with(|r| r.as_ref().is_some_and(|x| matches!(x.role, FolderRole::Archive | FolderRole::All | FolderRole::Trash | FolderRole::Spam)))
+    };
+
     view! {
-        <div class="row-wrap" style=format!("transform:translateY({top}px)") role="listitem">
-            <div class=format!("swipe-bg left {right_cls}") class:armed={move || dx.get() > 96.0} style:opacity={move || if dx.get() > 4.0 { "1" } else { "0" }}>
-                {icon(right_ic)}<span>{right_label}</span>
+        <div class="row-wrap" style:transform=move || format!("translate3d(0,{}px,0)", top.get()) role="listitem">
+            <div class=move || format!("swipe-bg left {}", swipe_right.get().2)
+                 class:armed={move || dx.get() > 96.0}
+                 style:opacity={move || if dx.get() > 4.0 { "1" } else { "0" }}>
+                {move || icon(swipe_right.get().0)}<span>{move || swipe_right.get().1}</span>
             </div>
-            <div class=format!("swipe-bg right {left_cls}") class:armed={move || dx.get() < -96.0} style:opacity={move || if dx.get() < -4.0 { "1" } else { "0" }}>
-                <span>{left_label}</span>{icon(left_ic)}
+            <div class=move || format!("swipe-bg right {}", swipe_left.get().2)
+                 class:armed={move || dx.get() < -96.0}
+                 style:opacity={move || if dx.get() < -4.0 { "1" } else { "0" }}>
+                <span>{move || swipe_left.get().1}</span>{move || icon(swipe_left.get().0)}
             </div>
             <a class="row" href=href
-               class:unread=row.unread class:open=move || is_open.get() class:selected=move || is_selected.get() class:settle=move || settling.get()
-               style:--wire-c=wire_color
-               style:transform=move || { let d = dx.get(); if d == 0.0 { String::new() } else { format!("translateX({d}px)") } }
+               class:unread=is_unread class:open=move || is_open.get() class:selected=move || is_selected.get() class:settle=move || settling.get()
+               style:--wire-c=move || row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default())
+               style:transform=move || { let d = dx.get(); if d == 0.0 { String::new() } else { format!("translate3d({d}px,0,0)") } }
                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up
                on:click=on_click on:contextmenu=on_contextmenu
                aria-current=move || is_open.get().then_some("true")
-               aria-label=format!("{}{}, {}, {}", if row.unread { "Unread, " } else { "" }, row.who, row.subject, date)>
+               aria-label=move || row_sig.with(|r| match r {
+                   Some(x) => format!("{}{}, {}, {}", if x.unread { "Unread, " } else { "" }, x.who, x.subject, date_memo.get()),
+                   None => String::new(),
+               })>
                 <span class="row-unread" aria-hidden="true"></span>
                 <button type="button" class="row-avatar-btn" aria-label="Select conversation"
                     aria-pressed=move || is_selected.get().to_string()
@@ -1447,59 +1741,67 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
                         ev.stop_propagation();
                         toggle_select(ev.shift_key());
                     }>
-                    <Avatar addr=row.from.clone() />
+                    <Avatar addr=init.from.clone() />
                     <span class="row-chk" class:on=move || is_selected.get()>{icon("check")}</span>
                 </button>
                 <span class="row-main">
                     <span class="row-top">
-                        <span class="row-who">{row.who.clone()}</span>
-                        {(row.count > 1).then(|| view! { <span class="row-count">{row.count}</span> })}
-                        {row.draft.then(|| view! { <span class="chip draft">"Draft"</span> })}
+                        <span class="row-who">{move || row_sig.with(|r| r.as_ref().map(|x| x.who.clone()).unwrap_or_default())}</span>
+                        <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.count > 1))>
+                            <span class="row-count">{move || row_sig.with(|r| r.as_ref().map(|x| x.count).unwrap_or(0))}</span>
+                        </Show>
+                        <Show when=is_draft>
+                            <span class="chip draft">"Draft"</span>
+                        </Show>
                         <span class="row-meta">
-                            {row.pending.then(|| view! { <span class="queued" title="Queued — will sync when online">{icon("clock")}</span> })}
-                            {row.attach.then(|| view! { <span class="meta-ic" title="Has attachments">{icon("paperclip")}</span> })}
-                            {row.flagged.then(|| view! {
+                            <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.pending))>
+                                <span class="queued" title="Queued — will sync when online">{icon("clock")}</span>
+                            </Show>
+                            <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.attach))>
+                                <span class="meta-ic" title="Has attachments">{icon("paperclip")}</span>
+                            </Show>
+                            <Show when=is_flagged>
                                 <button type="button" class="meta-ic pin pin-btn" title="Unpin" aria-label="Unpin"
                                     on:click=move |ev| quick_act(ev, MessageAction::Unpin)>{icon("pin")}</button>
-                            })}
-                            <Show when=move || multi_account.get()>
-                                <span title=account_title.clone()>{dot(color.clone())}</span>
                             </Show>
-                            <time>{date.clone()}</time>
+                            <Show when=move || multi_account.get()>
+                                <span title=account_title>{move || dot(row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default()))}</span>
+                            </Show>
+                            <time>{move || date_memo.get()}</time>
                         </span>
                     </span>
-                    <span class="row-subject">{row.subject.clone()}</span>
-                    <span class="row-snippet">{row.snippet.clone()}</span>
+                    <span class="row-subject">{move || row_sig.with(|r| r.as_ref().map(|x| x.subject.clone()).unwrap_or_default())}</span>
+                    <span class="row-snippet">{move || row_sig.with(|r| r.as_ref().map(|x| x.snippet.clone()).unwrap_or_default())}</span>
                 </span>
                 <div class="row-hover-actions" role="group" aria-label="Quick actions">
-                    {(!is_draft).then(|| view! {
+                    <Show when=move || !is_draft()>
                         <button type="button" class="icon-btn sm" class:pin-on=is_flagged
-                            title=if is_flagged { "Unpin (s)" } else { "Pin (s)" }
-                            aria-label=if is_flagged { "Unpin" } else { "Pin" }
-                            on:click=move |ev| quick_act(ev, if is_flagged { MessageAction::Unpin } else { MessageAction::Pin })>
+                            title=move || if is_flagged() { "Unpin (s)" } else { "Pin (s)" }
+                            aria-label=move || if is_flagged() { "Unpin" } else { "Pin" }
+                            on:click=move |ev| quick_act(ev, if is_flagged() { MessageAction::Unpin } else { MessageAction::Pin })>
                             {icon("pin")}
                         </button>
                         <button type="button" class="icon-btn sm"
-                            title=if is_unread { "Mark as read" } else { "Mark as unread (u)" }
-                            aria-label=if is_unread { "Mark as read" } else { "Mark as unread" }
-                            on:click=move |ev| quick_act(ev, if is_unread { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
-                            {icon(if is_unread { "mail-open" } else { "mail" })}
+                            title=move || if is_unread() { "Mark as read" } else { "Mark as unread (u)" }
+                            aria-label=move || if is_unread() { "Mark as read" } else { "Mark as unread" }
+                            on:click=move |ev| quick_act(ev, if is_unread() { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
+                            {move || icon(if is_unread() { "mail-open" } else { "mail" })}
                         </button>
                         <button type="button" class="icon-btn sm"
-                            title=if in_archived { "Move to Inbox" } else { "Archive (e)" }
-                            aria-label=if in_archived { "Move to Inbox" } else { "Archive" }
-                            on:click=move |ev| quick_act(ev, if in_archived { MessageAction::NotSpam } else { MessageAction::Archive })>
-                            {icon(if in_archived { "inbox" } else { "archive" })}
+                            title=move || if in_archived() { "Move to Inbox" } else { "Archive (e)" }
+                            aria-label=move || if in_archived() { "Move to Inbox" } else { "Archive" }
+                            on:click=move |ev| quick_act(ev, if in_archived() { MessageAction::NotSpam } else { MessageAction::Archive })>
+                            {move || icon(if in_archived() { "inbox" } else { "archive" })}
                         </button>
-                    })}
+                    </Show>
                     <button type="button" class="icon-btn sm"
-                        title=if in_trash_like { "Delete forever" } else { "Move to Trash (#)" }
-                        aria-label=if in_trash_like { "Delete forever" } else { "Trash" }
-                        on:click=move |ev| quick_act(ev, if in_trash_like { MessageAction::Delete } else { MessageAction::Trash })>
+                        title=move || if in_trash_like() { "Delete forever" } else { "Move to Trash (#)" }
+                        aria-label=move || if in_trash_like() { "Delete forever" } else { "Trash" }
+                        on:click=move |ev| quick_act(ev, if in_trash_like() { MessageAction::Delete } else { MessageAction::Trash })>
                         {icon("trash")}
                     </button>
                 </div>
             </a>
         </div>
-    }
+    }.into_any()
 }

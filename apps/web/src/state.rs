@@ -440,26 +440,9 @@ pub fn fmt_addr(a: &Address) -> String {
 }
 
 /// Compact list timestamp: time today, weekday this week, date otherwise.
+/// Uses cached JS `Intl.DateTimeFormat` singletons for fast 120Hz row mounting.
 pub fn short_time(ms: i64) -> String {
-    let now = crate::js::now();
-    let msf = ms as f64;
-    let p = crate::js::local_parts(msf);
-    let n = crate::js::local_parts(now);
-    if p.len() < 6 || n.len() < 6 {
-        return String::new();
-    }
-    if p[0] == n[0] && p[1] == n[1] && p[2] == n[2] {
-        return crate::js::fmt_time(msf);
-    }
-    let days = (now - msf) / 86_400_000.0;
-    if days < 1.5 && (n[5] - p[5] + 7) % 7 == 1 {
-        return "Yesterday".into();
-    }
-    if days < 6.0 {
-        const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        return WD[p[5].clamp(0, 6) as usize].into();
-    }
-    crate::js::fmt_date(msf, p[0] != n[0])
+    crate::js::fmt_short_time(ms as f64)
 }
 
 pub fn fmt_size(b: u32) -> String {

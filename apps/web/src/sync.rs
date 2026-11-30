@@ -14,6 +14,8 @@ use wasm_bindgen::prelude::*;
 use wireshock_types::*;
 
 const BODY_CACHE_MAX: u32 = 400;
+/// Default number of emails loaded per infinite-scroll page (and initial bootstrap).
+pub const PAGE_SIZE: usize = 25;
 const NON_DESTRUCTIVE_DEBOUNCE_MS: f64 = 450.0;
 const NON_DESTRUCTIVE_MAX_WAIT_MS: f64 = 2000.0;
 const DESTRUCTIVE_DEBOUNCE_MS: f64 = 3000.0;
@@ -549,7 +551,12 @@ pub async fn pull(app: App) {
                 break;
             }
             let since = app.cursor.get_value();
-            let ch = match api::get::<Changes>(&format!("/api/changes?since={since}&limit=500")).await {
+            let path = if since == 0 {
+                format!("/api/changes?since=0&bootstrap=1&limit={PAGE_SIZE}")
+            } else {
+                format!("/api/changes?since={since}&limit=500")
+            };
+            let ch = match api::get::<Changes>(&path).await {
                 Ok(c) => c,
                 Err(ApiErr::Unauthorized) => {
                     on_unauthorized(app).await;
@@ -568,6 +575,7 @@ pub async fn pull(app: App) {
                 app.accounts.set(vec![]);
                 app.folders.set(HashMap::new());
                 app.messages.set(HashMap::new());
+                app.older.set(HashMap::new());
                 app.cursor.set_value(0);
                 meta_set("cursor", &0i64).await;
                 if since == 0 {
@@ -673,19 +681,34 @@ async fn on_unauthorized(app: App) {
     }
 }
 
-/// Fetch older mail beyond the cached window for a mailbox.
-pub async fn load_older(app: App, key: String, query: String, before: i64) {
+/// Fetch a page of emails for a mailbox (initial newest page when `before` is
+/// `None`, or the next older page when `before` is `Some(ts)`).
+pub async fn load_older(app: App, key: String, query: String, before: Option<i64>) {
     if app.loading_older.get_untracked() {
         return;
     }
     app.loading_older.set(true);
-    match api::get::<MessagePage>(&format!("/api/messages?{query}&before={before}&limit=50")).await {
+    let url = match before {
+        Some(ts) => format!("/api/messages?{query}&before={ts}&limit={PAGE_SIZE}"),
+        None => format!("/api/messages?{query}&limit={PAGE_SIZE}"),
+    };
+    match api::get::<MessagePage>(&url).await {
         Ok(page) => {
-            app.messages.update(|map| {
-                for m in &page.messages {
-                    map.entry(m.id).or_insert_with(|| m.clone());
-                }
-            });
+            let buffered = buffered_ids();
+            let pending = app.pending.get_untracked();
+            let fresh: Vec<MessageSummary> = page
+                .messages
+                .into_iter()
+                .filter(|m| !pending.contains_key(&m.id) && !buffered.contains(&m.id))
+                .collect();
+            if !fresh.is_empty() {
+                app.messages.update(|map| {
+                    for m in &fresh {
+                        map.entry(m.id).or_insert_with(|| m.clone());
+                    }
+                });
+                idb_put("messages", &fresh).await;
+            }
             app.older.update(|o| {
                 o.insert(key, page.next_before);
             });
@@ -721,6 +744,19 @@ pub async fn load_body(app: App, id: MessageId) -> Result<MessageDetail, ApiErr>
     }
     cache_body(app, d.clone());
     Ok(d)
+}
+
+/// Warm a message body from IndexedDB into the in-memory cache (zero network)
+/// so stepping to the next message renders synchronously without a skeleton flash.
+pub async fn warm_body_from_idb(app: App, id: MessageId) {
+    if app.bodies.with_untracked(|b| b.contains_key(&id)) {
+        return;
+    }
+    if let Ok(v) = js::idb_body_get(id as f64).await {
+        if let Some(d) = v.as_string().and_then(|s| serde_json::from_str::<MessageDetail>(&s).ok()) {
+            cache_body(app, d);
+        }
+    }
 }
 
 fn cache_body(app: App, d: MessageDetail) {

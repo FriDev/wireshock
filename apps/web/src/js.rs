@@ -114,6 +114,8 @@ extern "C" {
     pub fn now() -> f64;
     #[wasm_bindgen(js_name = localParts)]
     pub fn local_parts(ms: f64) -> Vec<i32>;
+    #[wasm_bindgen(js_name = fmtShortTime)]
+    pub fn fmt_short_time(ms: f64) -> String;
     #[wasm_bindgen(js_name = fmtTime)]
     pub fn fmt_time(ms: f64) -> String;
     #[wasm_bindgen(js_name = fmtDate)]

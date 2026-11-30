@@ -99,7 +99,11 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::GET, ["changes"]) => {
             let since = q.get("since").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
             let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(500).clamp(1, 2000);
-            json(&ctx.store.changes(since, limit)?)
+            if since == 0 && q.get("bootstrap").is_some_and(|v| v == "1") {
+                json(&ctx.store.bootstrap_changes(limit.min(100))?)
+            } else {
+                json(&ctx.store.changes(since, limit)?)
+            }
         }
         (Method::POST, ["sync"]) => {
             let account = q.get("account_id").filter(|a| !a.is_empty()).cloned();

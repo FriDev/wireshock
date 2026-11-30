@@ -349,10 +349,21 @@ function isRemote(u) {
   return /^\s*(https?:)?\/\//i.test(u);
 }
 
-/// Returns { srcdoc, remote } (remote = number of blocked remote resources).
+const SRCDOC_CACHE = new Map();
+const SRCDOC_CACHE_MAX = 40;
+
+/// Returns { srcdoc, remote, paper } (remote = number of blocked remote resources).
 export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
+  const raw = String(html || "");
+  const cacheKey = `${messageId}|${allowRemote ? 1 : 0}|${dark ? 1 : 0}|${raw.length}|${cidMapJson || ""}`;
+  const cached = SRCDOC_CACHE.get(cacheKey);
+  if (cached) {
+    SRCDOC_CACHE.delete(cacheKey);
+    SRCDOC_CACHE.set(cacheKey, cached);
+    return cached;
+  }
   const cidMap = cidMapJson ? JSON.parse(cidMapJson) : {};
-  const doc = new DOMParser().parseFromString(String(html || ""), "text/html");
+  const doc = new DOMParser().parseFromString(raw, "text/html");
   doc.querySelectorAll(DROP).forEach((n) => n.remove());
   let remote = 0;
   const all = doc.querySelectorAll("*");
@@ -403,7 +414,6 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
 
   // Heuristic: emails that paint their own backgrounds keep a light "paper";
   // simple ones adopt the app's colors so they read well in dark mode.
-  const raw = String(html || "");
   const designed = /bgcolor\s*=|background(-color)?\s*:|<table/i.test(raw);
   const adapt = dark && !designed;
   const img = allowRemote ? "img-src data: blob: cid: https: http: 'self'" : "img-src data: blob: cid: 'self'";
@@ -424,33 +434,87 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const headStyles = Array.from(doc.head ? doc.head.querySelectorAll("style") : []).map((s) => s.outerHTML).join("");
   const bodyAttrs = doc.body ? Array.from(doc.body.attributes).filter((a) => ["bgcolor", "style", "class", "text", "link"].includes(a.name)).map((a) => `${a.name}="${a.value.replace(/"/g, "&quot;")}"`).join(" ") : "";
   const srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style>${headStyles}</head><body ${bodyAttrs}>${body}</body></html>`;
-  return { srcdoc, remote, paper: dark && designed };
+  const result = { srcdoc, remote, paper: dark && designed };
+  if (SRCDOC_CACHE.size >= SRCDOC_CACHE_MAX) {
+    SRCDOC_CACHE.delete(SRCDOC_CACHE.keys().next().value);
+  }
+  SRCDOC_CACHE.set(cacheKey, result);
+  return result;
 }
 
 /// Sizes an iframe to its content (requires allow-same-origin; scripts stay disabled).
 export function autoHeight(iframe) {
-  const fit = () => {
+  let lastH = -1;
+  let rafId = 0;
+  const fitNow = () => {
+    rafId = 0;
     try {
       const d = iframe.contentDocument;
       if (!d || !d.documentElement) return;
-      const h = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0);
-      iframe.style.height = h + 2 + "px";
+      const h = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0) + 2;
+      if (h !== lastH) {
+        lastH = h;
+        iframe.style.height = h + "px";
+      }
     } catch (_) {}
   };
+  const fit = () => {
+    if (!rafId) rafId = requestAnimationFrame(fitNow);
+  };
   iframe.addEventListener("load", () => {
-    fit();
+    if (iframe.__wsRo) {
+      try { iframe.__wsRo.disconnect(); } catch (_) {}
+      iframe.__wsRo = null;
+    }
+    fitNow();
     try {
       const d = iframe.contentDocument;
-      if (window.ResizeObserver && d && d.body) new ResizeObserver(fit).observe(d.body);
-      d.querySelectorAll("img").forEach((im) => im.addEventListener("load", fit));
+      if (window.ResizeObserver && d && d.body) {
+        const ro = new ResizeObserver(fit);
+        ro.observe(d.body);
+        iframe.__wsRo = ro;
+      }
+      d.querySelectorAll("img").forEach((im) => im.addEventListener("load", fit, { once: true }));
     } catch (_) {}
     setTimeout(fit, 300);
   });
 }
 
 // ---------------------------------------------------------------------------
-// misc
+// misc & cached date formatting (avoids per-row Intl.DateTimeFormat allocation)
 // ---------------------------------------------------------------------------
+const FMT_TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const FMT_DATE = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const FMT_DATE_YEAR = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric" });
+const FMT_FULL = new Intl.DateTimeFormat(undefined, { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+let dayCacheAt = 0;
+let todayStart = 0;
+let yesterdayStart = 0;
+let weekAgoStart = 0;
+let todayYear = 0;
+
+function refreshDayBounds(t) {
+  if (t - dayCacheAt < 60_000 && dayCacheAt !== 0) return;
+  dayCacheAt = t;
+  const d = new Date(t);
+  todayYear = d.getFullYear();
+  d.setHours(0, 0, 0, 0);
+  todayStart = d.getTime();
+  yesterdayStart = todayStart - 86_400_000;
+  weekAgoStart = todayStart - 5 * 86_400_000;
+}
+
+export function fmtShortTime(ms) {
+  const t = Date.now();
+  refreshDayBounds(t);
+  const d = new Date(ms);
+  if (ms >= todayStart && ms < todayStart + 86_400_000) return FMT_TIME.format(d);
+  if (ms >= yesterdayStart && ms < todayStart) return "Yesterday";
+  if (ms >= weekAgoStart && ms < todayStart) return WEEKDAYS[d.getDay()];
+  return d.getFullYear() === todayYear ? FMT_DATE.format(d) : FMT_DATE_YEAR.format(d);
+}
+
 export function now() {
   return Date.now();
 }
@@ -466,16 +530,15 @@ export function localParts(ms) {
 }
 
 export function fmtTime(ms) {
-  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return FMT_TIME.format(new Date(ms));
 }
 
 export function fmtDate(ms, withYear) {
-  const o = withYear ? { year: "numeric", month: "short", day: "numeric" } : { month: "short", day: "numeric" };
-  return new Date(ms).toLocaleDateString([], o);
+  return (withYear ? FMT_DATE_YEAR : FMT_DATE).format(new Date(ms));
 }
 
 export function fmtFull(ms) {
-  return new Date(ms).toLocaleString([], { weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return FMT_FULL.format(new Date(ms));
 }
 
 /// Timestamp (ms) for a local date/time offset: days from today at hh:mm.

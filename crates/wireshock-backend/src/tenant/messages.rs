@@ -172,7 +172,7 @@ fn folder_needs_refresh(ctx: &TenantCtx, f: &FolderRow) -> bool {
 }
 
 pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult<MessagePage> {
-    let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
+    let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(30).clamp(1, 200);
     let before = q.get("before").and_then(|b| b.parse::<i64>().ok());
     let mut rows;
     if let Some(fid) = q.get("folder_id") {
@@ -210,6 +210,26 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             let req = sync::SyncRequest::folder(ctx, &folder.account_id, folder.id);
             ctx.spawn(async move { sync::run_pass(c, req).await });
         }
+    } else if let Some(role) = q.get("role") {
+        let (cond, needs_dedupe) = match role.as_str() {
+            "archive" => ("folder_id IN (SELECT id FROM folders WHERE role IN ('archive', 'all'))", true),
+            "sent" => ("folder_id IN (SELECT id FROM folders WHERE role = 'sent')", false),
+            "drafts" => ("folder_id IN (SELECT id FROM folders WHERE role = 'drafts')", false),
+            "trash" => ("folder_id IN (SELECT id FROM folders WHERE role = 'trash')", false),
+            "spam" => ("folder_id IN (SELECT id FROM folders WHERE role = 'spam')", false),
+            "inbox" => ("folder_id IN (SELECT id FROM folders WHERE role = 'inbox')", false),
+            _ => return Err(ApiErr::bad_request("Unknown folder role")),
+        };
+        let mut cond = cond.to_string();
+        let mut params: Vec<V> = vec![];
+        if let Some(acc) = q.get("account_id") {
+            cond.push_str(" AND account_id = ?");
+            params.push(V::Text(acc.clone()));
+        }
+        rows = ctx.store.page(&cond, params, before, limit + 1)?;
+        if needs_dedupe {
+            rows = dedupe(ctx, rows);
+        }
     } else {
         let view = q.get("view").map(String::as_str).unwrap_or("unified_inbox");
         let mut cond = match view {
@@ -223,7 +243,48 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
         }
-        rows = ctx.store.page(&cond, params, before, limit + 1)?;
+        rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
+        if view == "unified_inbox" && rows.len() <= limit && before.is_some() {
+            // Pull the next page from remote inboxes that haven't reached their oldest message.
+            let inboxes: Vec<FolderRow> = ctx
+                .store
+                .rows(
+                    "SELECT * FROM folders WHERE role = 'inbox' AND initial_done != 0 AND oldest_reached = 0",
+                    crate::p![],
+                )
+                .unwrap_or_default();
+            let want = (limit + 1 - rows.len()).max(25);
+            let deadline = now_ms() + 12_000;
+            let mut fetched_any = false;
+            for folder in inboxes {
+                if q.get("account_id").is_some_and(|a| a != &folder.account_id) {
+                    continue;
+                }
+                let Some(arow) = ctx.store.account_row(&folder.account_id)? else { continue };
+                let Some(account) = arow.account() else { continue };
+                let provider = providers::for_account(&account);
+                if !provider.capabilities().fetch_older {
+                    continue;
+                }
+                let Ok(creds) = session::load_creds(ctx, &arow) else { continue };
+                if let Some(Ok(n)) = ctx
+                    .env
+                    .with_timeout(
+                        12_000,
+                        provider.fetch_older(ctx, &account, &creds, &folder, want, deadline),
+                    )
+                    .await
+                {
+                    if n > 0 {
+                        fetched_any = true;
+                    }
+                }
+            }
+            if fetched_any {
+                rows = ctx.store.page(&cond, params, before, limit + 1)?;
+                ctx.broadcast_changed();
+            }
+        }
         if view == "pinned" {
             rows = dedupe(ctx, rows);
         }

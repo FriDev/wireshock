@@ -180,16 +180,37 @@ fn Conversation(id: MessageId) -> impl IntoView {
         v.sort_by_key(|x| x.date);
         v
     });
+    // Track component liveness so rapid `e` / `j` / `k` navigation skips
+    // redundant thread fetches and avoids touching disposed signals.
+    let alive = StoredValue::new(true);
+    on_cleanup(move || alive.set_value(false));
+
     // Load the whole thread + mark read once per open.
     Effect::new(move |done: Option<bool>| {
         if done == Some(true) {
             return true;
         }
         let Some(h) = head.get() else { return false };
-        spawn_local(sync::load_thread(app, h.thread_id.clone()));
+        let tid = h.thread_id.clone();
+        spawn_local(async move {
+            sync::sleep(60).await;
+            if alive.try_get_value() == Some(true) {
+                sync::load_thread(app, tid).await;
+            }
+        });
         let unread: Vec<MessageId> = thread.get_untracked().iter().filter(|m| !m.flags.seen).map(|m| m.id).collect();
         if !unread.is_empty() {
             sync::act(app, unread, MessageAction::MarkRead);
+        }
+        // Softly warm the next conversation's body from IDB (zero network) for
+        // instant 0ms rendering when pressing `j` or `e`.
+        if let Some(next) = super::list::ctx().neighbor(id, 1) {
+            spawn_local(async move {
+                sync::sleep(120).await;
+                if alive.try_get_value() == Some(true) {
+                    sync::warm_body_from_idb(app, next).await;
+                }
+            });
         }
         true
     });
@@ -575,19 +596,28 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
 #[component]
 fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
     let app = app();
-    let detail = RwSignal::new(None::<MessageDetail>);
+    // Synchronous RAM hit: zero skeleton flash when cached or prefetched from IDB.
+    let initial = app.bodies.with_untracked(|b| b.get(&id).cloned());
+    let needs_load = initial.is_none();
+    let detail = RwSignal::new(initial);
     let error = RwSignal::new(None::<String>);
     let allow_once = RwSignal::new(false);
+    let alive = StoredValue::new(true);
+    on_cleanup(move || alive.set_value(false));
+
     let load = move || {
         error.set(None);
         spawn_local(async move {
             match sync::load_body(app, id).await {
-                Ok(d) => detail.set(Some(d)),
-                Err(e) => error.set(Some(e.message())),
+                Ok(d) if alive.try_get_value() == Some(true) => detail.set(Some(d)),
+                Err(e) if alive.try_get_value() == Some(true) => error.set(Some(e.message())),
+                _ => {}
             }
         });
     };
-    load();
+    if needs_load {
+        load();
+    }
 
     view! {
         <div class="tmsg-body">

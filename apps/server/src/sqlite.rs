@@ -438,4 +438,74 @@ mod tests {
             assert_eq!(*host.spawned.borrow(), 1);
         });
     }
+
+    #[test]
+    fn bootstrap_changes_limits_initial_window_to_newest_inbox_and_pinned() {
+        use std::rc::Rc;
+        use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};
+        use wireshock_types::*;
+
+        let c = Connection::open_in_memory().unwrap();
+        let store = Store::new(Rc::new(TenantDb(c)));
+        schema::migrate(&store).unwrap();
+        let inbox = store.upsert_folder("acc_1", "INBOX", "INBOX", "Inbox", Some("/"), FolderRole::Inbox, true).unwrap();
+        let sent = store.upsert_folder("acc_1", "Sent", "Sent", "Sent", Some("/"), FolderRole::Sent, true).unwrap();
+
+        for i in 1..=40i64 {
+            store.insert_message(&NewMsg {
+                account_id: "acc_1".into(),
+                folder_id: inbox,
+                uid: i,
+                pop_uidl: None,
+                thread_id: format!("t:{i}"),
+                message_id_hdr: Some(format!("{i}@ex")),
+                from: Address { name: None, email: "a@b.c".into() },
+                to: vec![],
+                cc: vec![],
+                subject: format!("Inbox {i}"),
+                snippet: String::new(),
+                date: i * 1000,
+                flags: Flags { flagged: i == 1, ..Flags::default() },
+                has_attachments: false,
+                category: Category::People,
+                size: 100,
+                modseq: None,
+                on_demand: false,
+            }).unwrap();
+        }
+        for i in 1..=15i64 {
+            store.insert_message(&NewMsg {
+                account_id: "acc_1".into(),
+                folder_id: sent,
+                uid: i,
+                pop_uidl: None,
+                thread_id: format!("s:{i}"),
+                message_id_hdr: Some(format!("s{i}@ex")),
+                from: Address { name: None, email: "me@b.c".into() },
+                to: vec![],
+                cc: vec![],
+                subject: format!("Sent {i}"),
+                snippet: String::new(),
+                date: (100 + i) * 1000,
+                flags: Flags::default(),
+                has_attachments: false,
+                category: Category::People,
+                size: 100,
+                modseq: None,
+                on_demand: false,
+            }).unwrap();
+        }
+
+        let boot = store.bootstrap_changes(10).unwrap();
+        assert!(!boot.more);
+        assert!(!boot.reset);
+        assert_eq!(boot.cursor, store.current_seq().unwrap());
+        assert_eq!(boot.folders.len(), 2);
+        // 10 newest inbox (dates 31..=40) + 1 older pinned inbox message (date 1); Sent messages excluded.
+        assert_eq!(boot.messages.len(), 11);
+        assert!(boot.messages.iter().all(|m| m.folder_id == inbox));
+        assert!(boot.messages.iter().any(|m| m.subject == "Inbox 40"));
+        assert!(boot.messages.iter().any(|m| m.subject == "Inbox 1" && m.flags.flagged));
+        assert!(!boot.messages.iter().any(|m| m.subject == "Inbox 15"));
+    }
 }

@@ -1101,7 +1101,8 @@ function route(method, path, rawBody) {
     }
     case "GET /api/changes": {
       const since = Number(q.get("since") || 0), limit = Math.max(1, Math.min(5000, Number(q.get("limit")) || 500));
-      return ok(changesSince(since, limit));
+      const bootstrap = since === 0 && q.get("bootstrap") === "1";
+      return ok(changesSince(since, limit, bootstrap));
     }
     case "GET /api/messages": return ok(messagePage(q));
     case "POST /api/messages/actions": { const r = applyAction(parseBody(rawBody)); if (r) changed(); return OK(); }
@@ -1300,10 +1301,27 @@ function syncNow(accountId) {
 // Sync / read paths
 // ---------------------------------------------------------------------------
 
-function changesSince(since, limit) {
+function changesSince(since, limit, bootstrap = false) {
   const cur = cursor();
   const empty = { accounts: [], folders: [], messages: [], deleted_accounts: [], deleted_folders: [], deleted_messages: [] };
   if (since !== 0 && (!Number.isFinite(since) || since < EPOCH || since > cur)) return { cursor: cur, more: false, reset: true, ...empty };
+  if (bootstrap) {
+    const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
+    const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
+    const inboxMsgs = [...msgs.values()].filter((m) => inboxes.has(m.folder_id)).sort((a, b) => b.date - a.date).slice(0, limit);
+    const pinnedMsgs = [...msgs.values()].filter((m) => m.flags.flagged && !hidden.has(m.folder_id)).sort((a, b) => b.date - a.date).slice(0, 20);
+    const seen = new Set();
+    const out = [];
+    for (const m of [...inboxMsgs, ...pinnedMsgs]) if (!seen.has(m.id)) { seen.add(m.id); out.push(sum(m)); }
+    return {
+      cursor: cur, more: false, reset: false,
+      accounts: [...accounts.values()].map(accOut),
+      folders: [...folders.values()].map(folOut),
+      messages: out,
+      deleted_accounts: [], deleted_folders: [], deleted_messages: [],
+      settings: clone(settings),
+    };
+  }
   const s = since === 0 ? 0 : since - EPOCH;
   const changedMsgs = [...msgs.values()].filter((x) => x.$seq > s).sort((a, b) => a.$seq - b.$seq);
   const page = changedMsgs.slice(0, limit), more = changedMsgs.length > limit;
@@ -1321,19 +1339,23 @@ function changesSince(since, limit) {
 
 function messagePage(q) {
   const before = q.get("before") ? Number(q.get("before")) : Infinity;
-  const limit = Math.max(1, Math.min(500, Number(q.get("limit")) || 50));
+  const limit = Math.max(1, Math.min(500, Number(q.get("limit")) || 25));
   let pred;
   if (q.get("folder_id")) {
     const fid = Number(q.get("folder_id"));
     if (!folders.has(fid)) fail(404, "not_found", "Folder not found");
     pred = (m) => m.folder_id === fid;
+  } else if (q.get("role")) {
+    const r = q.get("role");
+    const matching = new Set([...folders.values()].filter((f) => r === "archive" ? (f.role === "archive" || f.role === "all") : f.role === r).map((f) => f.id));
+    pred = (m) => matching.has(m.folder_id);
   } else if (q.get("view") === "unified_inbox") {
     const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
     pred = (m) => inboxes.has(m.folder_id);
   } else if (q.get("view") === "pinned") {
     const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
     pred = (m) => m.flags.flagged && !hidden.has(m.folder_id);
-  } else fail(400, "bad_request", "Pass folder_id or view=unified_inbox|pinned");
+  } else fail(400, "bad_request", "Pass folder_id, role or view=unified_inbox|pinned");
   const list = [...msgs.values()].filter((m) => pred(m) && m.date < before).sort((a, b) => b.date - a.date);
   const page = list.slice(0, limit);
   return { messages: page.map(sum), next_before: list.length > limit ? page[page.length - 1].date : null };

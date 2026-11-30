@@ -18,7 +18,7 @@ web-sys = { version = "0.3", features = [
   "Window", "Document", "Element", "HtmlElement", "HtmlInputElement", "HtmlTextAreaElement",
   "HtmlIFrameElement", "HtmlDivElement", "HtmlSelectElement", "Location", "History", "Navigator",
   "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent", "Touch", "TouchList", "Event",
-  "AbortController", "AbortSignal", "EventTarget", "FocusEvent", "InputEvent", "DomRect", "Storage", "MediaQueryList",
+  "AbortController", "AbortSignal", "AddEventListenerOptions", "EventTarget", "FocusEvent", "InputEvent", "DomRect", "Storage", "MediaQueryList",
   "ScrollToOptions", "ScrollBehavior", "ScrollIntoViewOptions", "ScrollLogicalPosition",
   "File", "FileList", "Blob", "Selection", "Node", "NodeList", "CssStyleDeclaration",
   "DataTransfer", "DragEvent", "ClipboardEvent", "VisibilityState", "HtmlDialogElement",

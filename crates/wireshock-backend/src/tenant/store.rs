@@ -1123,6 +1123,52 @@ impl Store {
 
     // -- changes feed -----------------------------------------------------------
 
+    /// Lightweight initial bootstrap (`GET /api/changes?since=0&bootstrap=1`):
+    /// returns all accounts, folders, settings, the current cursor, and only
+    /// the newest `limit` inbox messages (plus up to 20 pinned messages).
+    /// Older messages and other folders load incrementally via `/api/messages`.
+    pub fn bootstrap_changes(&self, limit: usize) -> SqlResult<Changes> {
+        let current = self.current_seq()?;
+        let accounts = self.accounts()?;
+        let folders: Vec<Folder> = self
+            .rows::<FolderRow>("SELECT * FROM folders ORDER BY id", p![])?
+            .into_iter()
+            .map(|f| f.to_api())
+            .collect();
+        let inbox_msgs = self.rows::<MsgRow>(
+            "SELECT * FROM messages
+             WHERE on_demand < 2 AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             ORDER BY date DESC, id DESC LIMIT ?",
+            p![limit as i64],
+        )?;
+        let pinned_msgs = self.rows::<MsgRow>(
+            "SELECT * FROM messages
+             WHERE on_demand < 2 AND flagged = 1
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))
+             ORDER BY date DESC, id DESC LIMIT 20",
+            p![],
+        )?;
+        let mut seen = std::collections::HashSet::with_capacity(inbox_msgs.len() + pinned_msgs.len());
+        let mut messages = Vec::with_capacity(inbox_msgs.len() + pinned_msgs.len());
+        for m in inbox_msgs.into_iter().chain(pinned_msgs) {
+            if seen.insert(m.id) {
+                messages.push(m.summary());
+            }
+        }
+        Ok(Changes {
+            cursor: current,
+            more: false,
+            reset: false,
+            accounts,
+            folders,
+            messages,
+            deleted_accounts: vec![],
+            deleted_folders: vec![],
+            deleted_messages: vec![],
+            settings: Some(self.settings()?),
+        })
+    }
+
     pub fn changes(&self, since: i64, limit: usize) -> SqlResult<Changes> {
         let current = self.current_seq()?;
         let floor = self.meta_i64("tombstone_floor")?;
