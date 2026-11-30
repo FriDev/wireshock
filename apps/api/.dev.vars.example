@@ -1,0 +1,30 @@
+# Copy to .dev.vars for `wrangler dev`; in production set each with
+#   npx wrangler secret put <NAME> --env production
+# Generate VAPID + MASTER_KEY values with:
+#   cargo test -p wireshock-api gen_vapid_keys -- --ignored --nocapture
+
+# 32+ random bytes, base64url. Encrypts account credentials (HKDF per tenant).
+# NEVER rotate without a re-encryption migration. Optional in DEV_MODE.
+MASTER_KEY=
+
+# Web Push (VAPID, RFC 8292). Raw P-256 keys, base64url.
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=mailto:support@wireshock.com
+
+# Sign in with Google (WireShock's own OAuth client, scopes: openid email profile).
+# Authorized redirect URI: <APP_ORIGIN>/api/auth/google/callback
+GOOGLE_LOGIN_CLIENT_ID=
+GOOGLE_LOGIN_CLIENT_SECRET=
+
+# Magic-link mail. Primary: Cloudflare Email Service via the `EMAIL`
+# send_email binding (wrangler.jsonc). Optional fallbacks below, used only
+# when the binding is absent: SMTP submission, then Resend.
+MAIL_FROM=WireShock <noreply@wireshock.com>
+SMTP_HOST=
+SMTP_PORT=465
+# tls | starttls | none (default: tls for 465, starttls otherwise)
+SMTP_SECURITY=
+SMTP_USER=
+SMTP_PASS=
+RESEND_API_KEY=

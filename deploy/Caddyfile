@@ -1,0 +1,6 @@
+# Caddy in front of WireShock: automatic HTTPS (Let's Encrypt), HTTP/2+3,
+# WebSockets (/api/events) proxied transparently. Point DNS for the domain at
+# this host and open ports 80 and 443.
+{$WIRESHOCK_DOMAIN:mail.example.com} {
+	reverse_proxy wireshock:8080
+}

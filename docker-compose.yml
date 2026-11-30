@@ -1,0 +1,52 @@
+# WireShock self-hosted.
+#
+#   docker compose up -d                  # server only, on http://127.0.0.1:8080
+#   docker compose --profile tls up -d    # + Caddy with automatic HTTPS
+#
+# Passkeys and push notifications need HTTPS: put WireShock behind Caddy
+# (profile "tls", edit WIRESHOCK_DOMAIN) or your own reverse proxy.
+
+services:
+  wireshock:
+    build: .
+    image: wireshock:latest
+    restart: unless-stopped
+    init: true
+    environment:
+      WIRESHOCK_PUBLIC_URL: https://${WIRESHOCK_DOMAIN:-mail.example.com}
+      WIRESHOCK_SIGNUPS: invite            # open | invite | closed
+      # WIRESHOCK_INSTANCE_NAME: Family mail
+      # Sign-in emails (magic links + codes). Without SMTP the links are logged.
+      # WIRESHOCK_SMTP_HOST: smtp.example.com
+      # WIRESHOCK_SMTP_PORT: "587"
+      # WIRESHOCK_SMTP_USERNAME: wireshock@example.com
+      # WIRESHOCK_SMTP_PASSWORD: change-me
+      # WIRESHOCK_SMTP_FROM: WireShock <wireshock@example.com>
+      # Optional "Sign in with Google" (your own OAuth client):
+      # WIRESHOCK_GOOGLE_CLIENT_ID: ...
+      # WIRESHOCK_GOOGLE_CLIENT_SECRET: ...
+    volumes:
+      - wireshock-data:/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  caddy:
+    image: caddy:2
+    profiles: ["tls"]
+    restart: unless-stopped
+    depends_on: [wireshock]
+    environment:
+      WIRESHOCK_DOMAIN: ${WIRESHOCK_DOMAIN:-mail.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  wireshock-data:
+  caddy-data:
+  caddy-config:

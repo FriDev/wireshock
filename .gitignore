@@ -1,0 +1,10 @@
+/target
+/target-*
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.env
+*.local
+.DS_Store
+apps/api/build/

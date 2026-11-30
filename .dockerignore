@@ -1,0 +1,16 @@
+# Build outputs and local state never go into the image context.
+.git
+target
+target-*
+**/node_modules
+apps/api/build
+**/.wrangler
+apps/web/dist
+data
+*.db
+*.db-wal
+*.db-shm
+secrets.toml
+.env
+.dev.vars
+**/*.local

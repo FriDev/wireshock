@@ -1,0 +1,218 @@
+//! HTTP surface of the tenant DO (requests arrive pre-authenticated from the
+//! worker router with the trusted `X-WS-User` header).
+
+use std::rc::Rc;
+
+use ::http::Method;
+use serde::Deserialize;
+use wireshock_types::*;
+
+use super::{accounts, actions, messages, notify, send, TenantCtx};
+use crate::error::{ApiErr, ApiResult};
+use crate::http::{self, json, percent_decode, Request, Response};
+use crate::sync::{self, SyncRequest};
+
+fn op_id(req: &Request) -> Option<String> {
+    // Header-based idempotency for mutating endpoints whose bodies carry no
+    // client_op_id (accounts, settings, push): `X-Client-Op-Id`.
+    req.header("x-client-op-id").filter(|i| !i.is_empty() && i.len() <= 128)
+}
+
+fn remember<T: serde::Serialize>(ctx: &TenantCtx, req_op: Option<String>, value: &T) -> ApiResult<Response> {
+    if let Some(id) = req_op {
+        ctx.store
+            .put_op(&format!("h:{id}"), &serde_json::to_string(value).unwrap_or_default())?;
+    }
+    json(value)
+}
+
+#[derive(Deserialize)]
+struct OAuthFinish {
+    account_id: String,
+    code: String,
+    verifier: String,
+}
+
+pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
+    let method = req.method.clone();
+    let segs: Vec<&str> = req.segments();
+    let segs: &[&str] = &segs;
+    let q = &req.query;
+    let op_id = op_id(&req);
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH | Method::DELETE) {
+        if let Some(id) = &op_id {
+            if let Some(body) = ctx.store.op_result(&format!("h:{id}"))? {
+                return Ok(http::raw_json(body, 200));
+            }
+        }
+    }
+
+    match (method, segs) {
+        // -- internal (router → tenant only) -------------------------------------
+        (Method::POST, ["internal", "oauth", kind @ ("gmail" | "microsoft"), "finish"]) => {
+            let b: OAuthFinish = req.json()?;
+            accounts::finish_oauth(&ctx, kind, &b.account_id, &b.code, &b.verifier).await?;
+            http::ok()
+        }
+        (Method::POST, ["internal", "destroy"]) => {
+            ctx.host.close_sockets("account deleted");
+            sync::idle::stop_all(&ctx);
+            ctx.host.delete_alarm().await;
+            ctx.store.wipe()?;
+            ctx.host
+                .destroy()
+                .await
+                .map_err(|e| ApiErr::internal(format!("could not delete tenant storage: {e}")))?;
+            http::ok()
+        }
+
+        // -- accounts -------------------------------------------------------------
+        (Method::GET, ["accounts"]) => json(&accounts::list(&ctx)?),
+        (Method::POST, ["accounts", "test"]) => {
+            let na: NewAccount = req.json()?;
+            json(&accounts::test(&ctx, na).await?)
+        }
+        (Method::POST, ["accounts"]) => {
+            let na: NewAccount = req.json()?;
+            let r = accounts::create(&ctx, na).await?;
+            remember(&ctx, op_id, &r)
+        }
+        (Method::GET, ["accounts", "export"]) => json(&accounts::export(&ctx)?),
+        (Method::POST, ["accounts", "import"]) => {
+            let data: AccountsExport = req.json()?;
+            let created = accounts::import(&ctx, data).await?;
+            remember(&ctx, op_id, &created)
+        }
+        (Method::PATCH, ["accounts", id]) => {
+            let u: UpdateAccount = req.json()?;
+            json(&accounts::update(&ctx, id, u).await?)
+        }
+        (Method::DELETE, ["accounts", id]) => {
+            accounts::delete(&ctx, id).await?;
+            remember(&ctx, op_id, &OkResponse { ok: true })
+        }
+        (Method::POST, ["accounts", id, "reauth"]) => json(&accounts::reauth(&ctx, id).await?),
+
+        // -- sync / changes ----------------------------------------------------------
+        (Method::GET, ["changes"]) => {
+            let since = q.get("since").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+            let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(500).clamp(1, 2000);
+            json(&ctx.store.changes(since, limit)?)
+        }
+        (Method::POST, ["sync"]) => {
+            let account = q.get("account_id").filter(|a| !a.is_empty()).cloned();
+            if let Some(a) = &account {
+                if ctx.store.account_row(a)?.is_none() {
+                    return Err(ApiErr::not_found("Account"));
+                }
+            }
+            let c = ctx.clone();
+            let mut sr = SyncRequest::manual(&ctx, account.map(|a| vec![a]));
+            sr.relist = true;
+            ctx.spawn(async move {
+                sync::run_pass(c.clone(), sr).await;
+                c.reschedule().await;
+            });
+            http::ok()
+        }
+        // -- messages ------------------------------------------------------------------
+        (Method::GET, ["messages"]) => json(&messages::page(&ctx, q).await?),
+        (Method::POST, ["messages", "actions"]) => {
+            let a: ActionRequest = req.json()?;
+            json(&actions::handle(&ctx, a).await?)
+        }
+        (Method::GET, ["messages", id]) => {
+            let id = parse_id(id)?;
+            json(&messages::detail(&ctx, id).await?)
+        }
+        (Method::GET, ["messages", id, "attachments", part]) => {
+            let id = parse_id(id)?;
+            let inline = q.get("inline").map(|v| v == "1" || v == "true").unwrap_or(false);
+            messages::attachment(&ctx, id, part, inline).await
+        }
+        (Method::GET, ["threads", tid]) => {
+            let tid = percent_decode(tid);
+            json(&messages::thread(&ctx, &tid)?)
+        }
+        (Method::GET, ["search"]) => json(&messages::search(&ctx, q)?),
+        (Method::POST, ["send"]) => {
+            let s: SendRequest = req.json()?;
+            json(&send::handle(&ctx, s).await?)
+        }
+
+        // -- usage -----------------------------------------------------------------
+        (Method::GET, ["me", "usage"]) => {
+            let (plan, limits) = ctx.plan();
+            json(&Usage {
+                plan,
+                limits,
+                accounts: ctx.store.account_rows()?.len() as u32,
+                cache_bytes: ctx.store.body_cache_bytes()?.max(0) as u64,
+            })
+        }
+
+        // -- settings ------------------------------------------------------------------
+        (Method::GET, ["settings"]) => json(&ctx.store.settings()?),
+        (Method::PUT, ["settings"]) => {
+            let s: Settings = req.json()?;
+            if s.undo_send_seconds > 60 {
+                return Err(ApiErr::bad_request("undo_send_seconds must be ≤ 60"));
+            }
+            ctx.store.set_settings(&s)?;
+            json(&s)
+        }
+
+        // -- push -----------------------------------------------------------------------
+        (Method::POST, ["push", "subscribe"]) => {
+            let s: PushSubscription = req.json()?;
+            if !s.endpoint.starts_with("https://") || s.endpoint.len() > 2048 {
+                return Err(ApiErr::bad_request("Invalid push endpoint"));
+            }
+            let p256dh = crate::util::b64url_decode(&s.keys.p256dh).unwrap_or_default();
+            let auth = crate::util::b64url_decode(&s.keys.auth).unwrap_or_default();
+            if p256dh.len() != 65 || auth.len() != 16 {
+                return Err(ApiErr::bad_request("Invalid push subscription keys"));
+            }
+            ctx.store.upsert_push_sub(&s)?;
+            ctx.ensure_alarm_within(ctx.env.cfg.sync.push_ms).await;
+            http::ok()
+        }
+        (Method::POST, ["push", "unsubscribe"]) => {
+            #[derive(Deserialize)]
+            struct U {
+                endpoint: String,
+            }
+            let u: U = req.json()?;
+            ctx.store.delete_push_sub(&u.endpoint)?;
+            http::ok()
+        }
+        (Method::POST, ["push", "test"]) => {
+            if ctx.env.vapid().is_none() {
+                return Err(ApiErr::not_configured("Web Push"));
+            }
+            if !ctx.store.has_push_subs()? {
+                return Err(ApiErr::bad_request("No push subscriptions on this account yet"));
+            }
+            let payload = PushPayload {
+                title: "WireShock".into(),
+                body: "Notifications are working.".into(),
+                tag: "test".into(),
+                url: "/#/inbox".into(),
+                account_id: String::new(),
+                message_id: None,
+                unread_total: ctx.store.unread_inbox_total()?,
+            };
+            let (ok, failed) = notify::send_all(&ctx, &payload, "normal").await;
+            if ok == 0 && failed > 0 {
+                return Err(ApiErr::connection_failed("Push service rejected the notification"));
+            }
+            http::ok()
+        }
+
+        _ => Err(ApiErr::not_found("Endpoint")),
+    }
+}
+
+fn parse_id(s: &str) -> ApiResult<i64> {
+    s.parse().map_err(|_| ApiErr::bad_request("Invalid id"))
+}

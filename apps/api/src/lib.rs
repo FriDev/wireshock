@@ -1,0 +1,68 @@
+//! WireShock hosted backend on Cloudflare Workers — a thin adapter around
+//! `wireshock-backend` (see docs/ARCHITECTURE.md):
+//!
+//! * `/api/*` → core router (auth, sessions, CSRF) with D1 as the global DB;
+//!   tenant-scoped requests go to the user's `Tenant` Durable Object.
+//! * everything else is served by the static assets binding (`apps/web/dist`).
+
+pub mod config;
+pub mod logging;
+pub mod platform;
+pub mod tenant;
+
+use wireshock_backend::http::Upgrade;
+use worker::{event, Context, Env, Headers, Request, RequestInit, Response, Result, ScheduleContext, ScheduledEvent};
+
+pub use tenant::Tenant;
+
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    logging::init();
+    let path = req.path();
+    if path == "/api" || path.starts_with("/api/") {
+        return api(req, env).await;
+    }
+    // Normally unreachable: assets are served before the worker except for
+    // `run_worker_first` paths. Fall back to the assets binding regardless.
+    env.assets("ASSETS")?.fetch_request(req).await
+}
+
+async fn api(mut req: Request, env: Env) -> Result<Response> {
+    let core_env = platform::core_env(&env)?;
+    // Kept for WebSocket upgrades, which are forwarded to the DO as-is.
+    let url = req.url()?;
+    let headers = req.headers().clone();
+    let creq = platform::to_core(&mut req).await?;
+    let tenants = platform::CfTenants(env.clone());
+    let resp = wireshock_backend::router::handle(&core_env, &tenants, creq).await;
+    match &resp.upgrade {
+        Some(Upgrade::Events { user_id }) => {
+            let fwd = Headers::new();
+            for (k, v) in headers.entries() {
+                if !k.to_ascii_lowercase().starts_with("x-ws-") {
+                    fwd.append(&k, &v)?;
+                }
+            }
+            fwd.set(wireshock_backend::router::USER_HEADER, user_id)?;
+            let mut init = RequestInit::new();
+            init.with_headers(fwd);
+            let wreq = Request::new_with_init(url.as_str(), &init)?;
+            platform::tenant_stub(&env, user_id)?.fetch_with_request(wreq).await
+        }
+        None => Ok(platform::to_worker(resp)),
+    }
+}
+
+/// Daily housekeeping of the global D1 (expired sessions, links, states).
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    logging::init();
+    match platform::core_env(&env) {
+        Ok(e) => {
+            if let Err(err) = e.db.cleanup().await {
+                worker::console_error!("D1 cleanup failed: {err}");
+            }
+        }
+        Err(e) => worker::console_error!("D1 unavailable: {e}"),
+    }
+}

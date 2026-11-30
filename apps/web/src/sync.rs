@@ -1,0 +1,919 @@
+//! Offline-first data layer: IndexedDB cache, delta sync, optimistic actions
+//! with an outbox, live events.
+use crate::api::{self, ApiErr};
+use crate::js;
+use crate::router::{self, Route};
+use crate::state::*;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::time::Duration;
+use wasm_bindgen::prelude::*;
+use wireshock_types::*;
+
+const BODY_CACHE_MAX: u32 = 400;
+
+thread_local! {
+    static PULLING: Cell<bool> = const { Cell::new(false) };
+    static PULL_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct OutboxItem {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub body: String,
+    pub created_at: f64,
+    #[serde(default)]
+    pub ids: Vec<MessageId>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LocalDraft {
+    pub id: String,
+    pub account_id: Option<AccountId>,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub html: String,
+    pub reply_to_id: Option<MessageId>,
+    pub forward_of_id: Option<MessageId>,
+    pub updated_at: f64,
+}
+
+// ---------------------------------------------------------------------------
+// IDB helpers
+// ---------------------------------------------------------------------------
+
+async fn idb_all<T: for<'a> Deserialize<'a>>(store: &str) -> Vec<T> {
+    match js::idb_get_all(store).await {
+        Ok(v) => v.as_string().and_then(|s| serde_json::from_str::<Vec<T>>(&s).ok()).unwrap_or_default(),
+        Err(_) => vec![],
+    }
+}
+
+async fn idb_put<T: Serialize>(store: &str, items: &[T]) {
+    if items.is_empty() {
+        return;
+    }
+    if let Ok(s) = serde_json::to_string(items) {
+        let _ = js::idb_put_many(store, &s).await;
+    }
+}
+
+async fn idb_del<K: Serialize>(store: &str, keys: &[K]) {
+    if keys.is_empty() {
+        return;
+    }
+    if let Ok(s) = serde_json::to_string(keys) {
+        let _ = js::idb_delete_many(store, &s).await;
+    }
+}
+
+pub async fn meta_get<T: for<'a> Deserialize<'a>>(key: &str) -> Option<T> {
+    js::idb_meta_get(key).await.ok()?.as_string().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub async fn meta_set<T: Serialize>(key: &str, v: &T) {
+    if let Ok(s) = serde_json::to_string(v) {
+        let _ = js::idb_meta_set(key, &s).await;
+    }
+}
+
+pub async fn drafts_all() -> Vec<LocalDraft> {
+    let mut d: Vec<LocalDraft> = idb_all("drafts").await;
+    d.sort_by(|a, b| b.updated_at.partial_cmp(&a.updated_at).unwrap_or(std::cmp::Ordering::Equal));
+    d
+}
+pub async fn draft_put(d: &LocalDraft) {
+    idb_put("drafts", std::slice::from_ref(d)).await;
+}
+pub async fn draft_delete(id: &str) {
+    idb_del("drafts", &[id.to_string()]).await;
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+pub fn boot(app: App) {
+    // Route tracking.
+    let set_route = move || {
+        let r = router::parse(&router::current_hash());
+        if r == Route::Compose {
+            app.compose.set(Some(ComposeInit::blank()));
+            router::replace(&Route::default());
+            return;
+        }
+        app.route.set(r);
+    };
+    set_route();
+    let _ = window_event_listener(leptos::ev::hashchange, move |_| set_route());
+
+    // Connectivity.
+    app.online.set(js::online_now());
+    let _ = window_event_listener(leptos::ev::online, move |_| {
+        app.online.set(true);
+        if app.phase.get_untracked() == Phase::Ready {
+            spawn_local(async move {
+                drain_outbox(app).await;
+                pull(app).await;
+            });
+        }
+    });
+    let _ = window_event_listener(leptos::ev::offline, move |_| app.online.set(false));
+
+    // Share target → compose.
+    if let Some(s) = js::share_params() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            let mut c = ComposeInit::blank();
+            c.subject = v["title"].as_str().unwrap_or_default().to_string();
+            c.html = html_escape(v["text"].as_str().unwrap_or_default()).replace('\n', "<br>");
+            app.compose.set(Some(c));
+        }
+    }
+
+    // Service worker: updates + messages.
+    let on_update = Closure::<dyn FnMut()>::new(move || app.update_ready.set(true));
+    let on_msg = Closure::<dyn FnMut(String)>::new(move |s: String| on_sw_message(app, &s));
+    js::sw_register(&on_update, &on_msg);
+    on_update.forget();
+    on_msg.forget();
+
+    spawn_local(start(app));
+}
+
+fn on_sw_message(app: App, s: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else { return };
+    match v["type"].as_str() {
+        Some("NAVIGATE") => {
+            if let Some(url) = v["url"].as_str() {
+                let hash = url.split_once('#').map(|(_, h)| format!("#{h}")).unwrap_or_else(|| "#/".into());
+                if let Some(w) = web_sys::window() {
+                    let _ = w.location().set_hash(&hash);
+                }
+            }
+        }
+        Some("DRAIN_OUTBOX") => spawn_local(drain_outbox(app)),
+        Some("PUSH") => {
+            if let Ok(p) = serde_json::from_value::<PushPayload>(v["payload"].clone()) {
+                let url = p.url.clone();
+                app.toast_action(format!("{} — {}", p.title, p.body), "Open", 6000, move || {
+                    if let Some((_, h)) = url.split_once('#') {
+                        if let Some(w) = web_sys::window() {
+                            let _ = w.location().set_hash(h);
+                        }
+                    }
+                });
+                spawn_local(pull(app));
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn start(app: App) {
+    let mut demo = js::demo_requested();
+    loop {
+        js::set_demo(demo);
+        app.demo.set(demo);
+        js::idb_use(if demo { "wireshock-demo" } else { "wireshock" });
+        load_cache(app).await;
+        load_server_info(app).await;
+        match api::get::<SessionInfo>("/api/auth/session").await {
+            Ok(s) => {
+                app.methods.set(s.methods.clone());
+                match s.user {
+                    Some(u) => {
+                        meta_set("user", &u).await;
+                        app.user.set(Some(u));
+                        app.phase.set(Phase::Ready);
+                        after_sign_in(app).await;
+                    }
+                    None => {
+                        if app.user.get_untracked().is_some() {
+                            wipe_local(app).await;
+                        }
+                        app.phase.set(Phase::SignedOut);
+                    }
+                }
+                return;
+            }
+            Err(e) => {
+                let probe_failed = matches!(e, ApiErr::Decode(_) | ApiErr::Http { status: 404, .. } | ApiErr::Http { status: 405, .. })
+                    || (e.is_offline() && app.user.get_untracked().is_none());
+                if !demo && js::is_local_host() && probe_failed {
+                    // Local dev without a backend: fall back to the demo backend.
+                    demo = true;
+                    continue;
+                }
+                if app.user.get_untracked().is_some() {
+                    // Offline (or server hiccup) with a cached session: run from cache.
+                    app.phase.set(Phase::Ready);
+                    wire_live(app);
+                } else {
+                    app.phase.set(Phase::SignedOut);
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// `GET /api/info`: instance name + signup policy (cached for offline starts).
+async fn load_server_info(app: App) {
+    match api::get::<ServerInfo>("/api/info").await {
+        Ok(i) => {
+            meta_set("server_info", &i).await;
+            app.server_info.set(Some(i));
+        }
+        Err(_) => app.server_info.set(meta_get::<ServerInfo>("server_info").await),
+    }
+}
+
+/// Plan + usage meters (`GET /api/me/usage`); absent on older servers.
+pub async fn refresh_usage(app: App) {
+    if let Ok(u) = api::get::<Usage>("/api/me/usage").await {
+        app.usage.set(Some(u));
+    }
+}
+
+async fn load_cache(app: App) {
+    if let Some(s) = meta_get::<Settings>("settings").await {
+        app.settings.set(s);
+    }
+    let user = meta_get::<User>("user").await;
+    let cursor = meta_get::<i64>("cursor").await.unwrap_or(0);
+    app.cursor.set_value(cursor);
+    let mut accounts: Vec<Account> = idb_all("accounts").await;
+    accounts.sort_by_key(|a| a.sort_order);
+    let folders: Vec<Folder> = idb_all("folders").await;
+    let messages: Vec<MessageSummary> = idb_all("messages").await;
+    let outbox: Vec<OutboxItem> = idb_all("outbox").await;
+    app.accounts.set(accounts);
+    app.folders.set(folders.into_iter().map(|f| (f.id, f)).collect());
+    app.messages.set(messages.into_iter().map(|m| (m.id, m)).collect());
+    set_pending(app, &outbox);
+    prime_unread(app);
+    if user.is_some() {
+        app.user.set(user);
+        app.phase.set(Phase::Ready);
+    }
+}
+
+pub async fn after_sign_in(app: App) {
+    if matches!(app.route.get_untracked(), Route::Signup(_) | Route::Login(_)) {
+        router::replace(&Route::default());
+    }
+    spawn_local(refresh_usage(app));
+    if let Ok(s) = api::get::<Settings>("/api/settings").await {
+        meta_set("settings", &s).await;
+        app.settings.set(s);
+    }
+    wire_live(app);
+    drain_outbox(app).await;
+    pull(app).await;
+    // A pull may already have been running (socket open); wait for it.
+    let mut n = 0;
+    while PULLING.with(|p| p.get()) && n < 100 {
+        sleep(100).await;
+        n += 1;
+    }
+    if app.accounts.with_untracked(|a| a.is_empty())
+        && matches!(app.route.get_untracked(), Route::Mail { .. }) {
+            router::replace(&Route::AddAccount);
+        }
+}
+
+thread_local! {
+    static LIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn wire_live(app: App) {
+    if LIVE.with(|l| l.replace(true)) {
+        return;
+    }
+    let on_msg = Closure::<dyn FnMut(String)>::new(move |s: String| {
+        if let Ok(ev) = serde_json::from_str::<ServerEvent>(&s) {
+            on_event(app, ev);
+        }
+    });
+    let on_state = Closure::<dyn FnMut(String)>::new(move |s: String| {
+        if s == "open" {
+            send_visibility();
+            spawn_local(pull(app));
+        }
+    });
+    js::events_connect(&on_msg, &on_state);
+    on_msg.forget();
+    on_state.forget();
+
+    let _ = window_event_listener(leptos::ev::visibilitychange, move |_| {
+        send_visibility();
+        if is_visible() {
+            spawn_local(async move {
+                drain_outbox(app).await;
+                pull(app).await;
+            });
+        }
+    });
+
+    // Badge = total unread in inboxes.
+    Effect::new(move |_| {
+        let n: u32 = app.folders.with(|f| f.values().filter(|f| f.role == FolderRole::Inbox).map(|f| f.unread).sum());
+        js::set_badge(n);
+    });
+
+    // Periodic safety-net poll (the socket nudges us normally).
+    set_interval(
+        move || {
+            if is_visible() {
+                spawn_local(pull(app));
+            }
+        },
+        Duration::from_secs(120),
+    );
+}
+
+fn is_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .map(|d| d.visibility_state() == web_sys::VisibilityState::Visible)
+        .unwrap_or(true)
+}
+
+fn send_visibility() {
+    let ev = if is_visible() { ClientEvent::Foreground } else { ClientEvent::Background };
+    if let Ok(s) = serde_json::to_string(&ev) {
+        js::events_send(&s);
+    }
+}
+
+pub fn sync_now(app: App) {
+    if let Ok(s) = serde_json::to_string(&ClientEvent::SyncNow { account_id: None }) {
+        js::events_send(&s);
+    }
+    spawn_local(async move {
+        let _ = api::raw("POST", "/api/sync", Some("{}".into())).await;
+        pull(app).await;
+    });
+}
+
+fn on_event(app: App, ev: ServerEvent) {
+    match ev {
+        ServerEvent::Changed { cursor } => {
+            if cursor > app.cursor.get_value() {
+                spawn_local(pull(app));
+            }
+        }
+        ServerEvent::NewMail { account_id: _, messages } => {
+            app.messages.update(|map| {
+                for m in &messages {
+                    map.entry(m.id).or_insert_with(|| m.clone());
+                }
+            });
+            let focused = web_sys::window().and_then(|w| w.document()).and_then(|d| d.has_focus().ok()).unwrap_or(false);
+            if focused || is_visible() {
+                if let Some(m) = messages.first() {
+                    let id = m.id;
+                    let text = if messages.len() > 1 {
+                        format!("{} new messages", messages.len())
+                    } else {
+                        format!("{}: {}", display_name(&m.from), if m.subject.is_empty() { "(no subject)" } else { &m.subject })
+                    };
+                    app.toast_action(text, "Open", 6000, move || {
+                        app.navigate(Route::Mail { mailbox: router::Mailbox::All, open: Some(id) });
+                    });
+                }
+            }
+            spawn_local(pull(app));
+        }
+        ServerEvent::AccountStatus { account_id, status } => {
+            app.accounts.update(|a| {
+                if let Some(acc) = a.iter_mut().find(|x| x.id == account_id) {
+                    acc.status = status;
+                }
+            });
+        }
+    }
+}
+
+pub async fn wipe_local(app: App) {
+    let _ = js::idb_clear(r#"["accounts","folders","messages","bodies","meta","outbox","drafts"]"#).await;
+    app.accounts.set(vec![]);
+    app.folders.set(HashMap::new());
+    app.messages.set(HashMap::new());
+    app.bodies.set(HashMap::new());
+    app.pending.set(HashMap::new());
+    app.cursor.set_value(0);
+    app.user.set(None);
+    app.usage.set(None);
+}
+
+// ---------------------------------------------------------------------------
+// Delta sync
+// ---------------------------------------------------------------------------
+
+pub async fn pull(app: App) {
+    if PULLING.with(|p| p.replace(true)) {
+        PULL_AGAIN.with(|p| p.set(true));
+        return;
+    }
+    app.syncing.set(true);
+    loop {
+        PULL_AGAIN.with(|p| p.set(false));
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > 200 {
+                break;
+            }
+            let since = app.cursor.get_value();
+            let ch = match api::get::<Changes>(&format!("/api/changes?since={since}&limit=500")).await {
+                Ok(c) => c,
+                Err(ApiErr::Unauthorized) => {
+                    on_unauthorized(app).await;
+                    break;
+                }
+                Err(e) => {
+                    if e.is_offline() {
+                        app.online.set(false);
+                    }
+                    break;
+                }
+            };
+            app.online.set(js::online_now());
+            if ch.reset {
+                let _ = js::idb_clear(r#"["accounts","folders","messages"]"#).await;
+                app.accounts.set(vec![]);
+                app.folders.set(HashMap::new());
+                app.messages.set(HashMap::new());
+                app.cursor.set_value(0);
+                meta_set("cursor", &0i64).await;
+                if since == 0 {
+                    break;
+                }
+                continue;
+            }
+            apply_changes(app, &ch).await;
+            app.cursor.set_value(ch.cursor);
+            meta_set("cursor", &ch.cursor).await;
+            if !ch.more {
+                break;
+            }
+        }
+        if !PULL_AGAIN.with(|p| p.get()) {
+            break;
+        }
+    }
+    PULLING.with(|p| p.set(false));
+    app.syncing.set(false);
+}
+
+async fn apply_changes(app: App, ch: &Changes) {
+    let pending = app.pending.get_untracked();
+    if !ch.accounts.is_empty() || !ch.deleted_accounts.is_empty() {
+        app.accounts.update(|list| {
+            for a in &ch.accounts {
+                match list.iter_mut().find(|x| x.id == a.id) {
+                    Some(x) => *x = a.clone(),
+                    None => list.push(a.clone()),
+                }
+            }
+            list.retain(|x| !ch.deleted_accounts.contains(&x.id));
+            list.sort_by_key(|a| a.sort_order);
+        });
+    }
+    if !ch.folders.is_empty() || !ch.deleted_folders.is_empty() {
+        app.folders.update(|map| {
+            for f in &ch.folders {
+                map.insert(f.id, f.clone());
+            }
+            for id in &ch.deleted_folders {
+                map.remove(id);
+            }
+        });
+    }
+    let msgs: Vec<&MessageSummary> = ch.messages.iter().filter(|m| !pending.contains_key(&m.id)).collect();
+    if !msgs.is_empty() || !ch.deleted_messages.is_empty() || !ch.deleted_accounts.is_empty() {
+        app.messages.update(|map| {
+            for m in &msgs {
+                map.insert(m.id, (*m).clone());
+            }
+            for id in &ch.deleted_messages {
+                map.remove(id);
+            }
+            if !ch.deleted_accounts.is_empty() {
+                map.retain(|_, m| !ch.deleted_accounts.contains(&m.account_id));
+            }
+        });
+    }
+    prime_unread(app);
+    idb_put("accounts", &ch.accounts).await;
+    idb_put("folders", &ch.folders).await;
+    idb_put("messages", &ch.messages).await;
+    idb_del("accounts", &ch.deleted_accounts).await;
+    idb_del("folders", &ch.deleted_folders).await;
+    idb_del("messages", &ch.deleted_messages).await;
+}
+
+async fn on_unauthorized(app: App) {
+    if app.phase.get_untracked() == Phase::Ready {
+        wipe_local(app).await;
+        app.phase.set(Phase::SignedOut);
+        app.toast("Your session ended. Sign in to continue.");
+    }
+}
+
+/// Fetch older mail beyond the cached window for a mailbox.
+pub async fn load_older(app: App, key: String, query: String, before: i64) {
+    if app.loading_older.get_untracked() {
+        return;
+    }
+    app.loading_older.set(true);
+    match api::get::<MessagePage>(&format!("/api/messages?{query}&before={before}&limit=50")).await {
+        Ok(page) => {
+            app.messages.update(|map| {
+                for m in &page.messages {
+                    map.entry(m.id).or_insert_with(|| m.clone());
+                }
+            });
+            app.older.update(|o| {
+                o.insert(key, page.next_before);
+            });
+        }
+        Err(e) => {
+            if !e.is_offline() {
+                app.older.update(|o| {
+                    o.insert(key, None);
+                });
+            }
+        }
+    }
+    app.loading_older.set(false);
+}
+
+// ---------------------------------------------------------------------------
+// Bodies
+// ---------------------------------------------------------------------------
+
+pub async fn load_body(app: App, id: MessageId) -> Result<MessageDetail, ApiErr> {
+    if let Some(d) = app.bodies.with_untracked(|b| b.get(&id).cloned()) {
+        return Ok(d);
+    }
+    if let Ok(v) = js::idb_body_get(id as f64).await {
+        if let Some(d) = v.as_string().and_then(|s| serde_json::from_str::<MessageDetail>(&s).ok()) {
+            cache_body(app, d.clone());
+            return Ok(d);
+        }
+    }
+    let d = api::get::<MessageDetail>(&format!("/api/messages/{id}")).await?;
+    if let Ok(s) = serde_json::to_string(&d) {
+        let _ = js::idb_body_put(id as f64, &s, BODY_CACHE_MAX).await;
+    }
+    cache_body(app, d.clone());
+    Ok(d)
+}
+
+fn cache_body(app: App, d: MessageDetail) {
+    app.bodies.update(|b| {
+        if b.len() > 60 {
+            let drop: Vec<MessageId> = b.keys().take(20).cloned().collect();
+            for k in drop {
+                b.remove(&k);
+            }
+        }
+        b.insert(d.summary.id, d);
+    });
+}
+
+pub async fn load_thread(app: App, thread_id: String) {
+    if let Ok(t) = api::get::<Thread>(&format!("/api/threads/{}", api::enc(&thread_id))).await {
+        app.messages.update(|map| {
+            for m in t.messages {
+                map.entry(m.id).or_insert(m);
+            }
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optimistic actions + outbox
+// ---------------------------------------------------------------------------
+
+fn set_pending(app: App, items: &[OutboxItem]) {
+    let mut p: HashMap<MessageId, u32> = HashMap::new();
+    for it in items {
+        for id in &it.ids {
+            *p.entry(*id).or_default() += 1;
+        }
+    }
+    app.pending.set(p);
+    app.outbox_count.set(items.len());
+}
+
+/// Apply an action locally, then queue it. Destructive actions (archive,
+/// trash, spam, move) wait a few seconds so "Undo" never hits the server.
+pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
+    if ids.is_empty() {
+        return;
+    }
+    let snapshot: Vec<MessageSummary> = app.messages.with_untracked(|m| ids.iter().filter_map(|i| m.get(i).cloned()).collect());
+    apply_local(app, &ids, &action);
+    let destructive = matches!(
+        action,
+        MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::Move { .. } | MessageAction::Delete | MessageAction::NotSpam
+    );
+    let req = ActionRequest { client_op_id: js::random_id(), ids: ids.clone(), action: action.clone() };
+    if !destructive {
+        spawn_local(enqueue(app, req));
+        return;
+    }
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c2 = cancelled.clone();
+    let n = snapshot.iter().map(|m| (&m.account_id, &m.thread_id)).collect::<std::collections::HashSet<_>>().len().max(1);
+    let label = match &action {
+        MessageAction::Archive => "Archived",
+        MessageAction::Trash => "Moved to Trash",
+        MessageAction::Spam => "Marked as spam",
+        MessageAction::NotSpam => "Moved to Inbox",
+        MessageAction::Delete => "Deleted forever",
+        _ => "Moved",
+    };
+    let text = if n > 1 { format!("{label} · {n} conversations") } else { label.to_string() };
+    let tid = app.toast_action(text, "Undo", 5000, move || {
+        c2.store(true, std::sync::atomic::Ordering::Relaxed);
+        restore(app, snapshot.clone());
+    });
+    let req2 = req.clone();
+    set_timeout(
+        move || {
+            if !cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                spawn_local(enqueue(app, req2));
+            }
+        },
+        Duration::from_millis(4800),
+    );
+    // If the page is being hidden, flush immediately.
+    let _ = tid;
+}
+
+fn restore(app: App, snapshot: Vec<MessageSummary>) {
+    app.messages.update(|map| {
+        for m in &snapshot {
+            map.insert(m.id, m.clone());
+        }
+    });
+    recount_folders(app);
+}
+
+fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
+    let target_for = |acc: &str, role: FolderRole| app.role_folder(acc, role);
+    app.messages.update(|map| {
+        for id in ids {
+            let Some(m) = map.get_mut(id) else { continue };
+            match action {
+                MessageAction::MarkRead => m.flags.seen = true,
+                MessageAction::MarkUnread => m.flags.seen = false,
+                MessageAction::Pin => m.flags.flagged = true,
+                MessageAction::Unpin => m.flags.flagged = false,
+                MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::NotSpam => {
+                    let role = match action {
+                        MessageAction::Archive => FolderRole::Archive,
+                        MessageAction::Trash => FolderRole::Trash,
+                        MessageAction::Spam => FolderRole::Spam,
+                        _ => FolderRole::Inbox,
+                    };
+                    match target_for(&m.account_id, role) {
+                        Some(f) => m.folder_id = f,
+                        None => {
+                            map.remove(id);
+                        }
+                    }
+                }
+                MessageAction::Move { folder_id } => m.folder_id = *folder_id,
+                MessageAction::Delete => {
+                    map.remove(id);
+                }
+            }
+        }
+    });
+    recount_folders(app);
+    let changed: Vec<MessageSummary> = app.messages.with_untracked(|m| ids.iter().filter_map(|i| m.get(i).cloned()).collect());
+    let removed: Vec<MessageId> = app.messages.with_untracked(|m| ids.iter().filter(|i| !m.contains_key(i)).cloned().collect());
+    spawn_local(async move {
+        idb_put("messages", &changed).await;
+        idb_del("messages", &removed).await;
+    });
+}
+
+/// Recompute unread counts for folders whose messages we hold locally.
+/// Only adjusts by the delta between cached-unread before/after so server
+/// totals for uncached mail are preserved.
+fn recount_folders(app: App) {
+    let counts: HashMap<FolderId, u32> = app.messages.with_untracked(|m| {
+        let mut c: HashMap<FolderId, u32> = HashMap::new();
+        for x in m.values() {
+            if !x.flags.seen {
+                *c.entry(x.folder_id).or_default() += 1;
+            }
+        }
+        c
+    });
+    let prev = LOCAL_UNREAD.with(|p| p.replace(Some(counts.clone())));
+    app.folders.update(|f| {
+        for (id, folder) in f.iter_mut() {
+            let now = counts.get(id).copied().unwrap_or(0) as i64;
+            let before = match &prev {
+                Some(p) => p.get(id).copied().unwrap_or(0) as i64,
+                None => now,
+            };
+            let delta = now - before;
+            if delta != 0 {
+                folder.unread = (folder.unread as i64 + delta).max(0) as u32;
+            }
+        }
+    });
+}
+
+thread_local! {
+    static LOCAL_UNREAD: std::cell::RefCell<Option<HashMap<FolderId, u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Prime the local unread baseline (call after loading/pulling).
+pub fn prime_unread(app: App) {
+    let counts: HashMap<FolderId, u32> = app.messages.with_untracked(|m| {
+        let mut c: HashMap<FolderId, u32> = HashMap::new();
+        for x in m.values() {
+            if !x.flags.seen {
+                *c.entry(x.folder_id).or_default() += 1;
+            }
+        }
+        c
+    });
+    LOCAL_UNREAD.with(|p| *p.borrow_mut() = Some(counts));
+}
+
+async fn enqueue(app: App, req: ActionRequest) {
+    let item = OutboxItem {
+        id: req.client_op_id.clone(),
+        kind: "action".into(),
+        path: "/api/messages/actions".into(),
+        body: serde_json::to_string(&req).unwrap_or_default(),
+        created_at: js::now(),
+        ids: req.ids.clone(),
+    };
+    push_outbox(app, item).await;
+}
+
+pub async fn enqueue_send(app: App, req: SendRequest) {
+    let item = OutboxItem {
+        id: req.client_op_id.clone(),
+        kind: "send".into(),
+        path: "/api/send".into(),
+        body: serde_json::to_string(&req).unwrap_or_default(),
+        created_at: js::now(),
+        ids: vec![],
+    };
+    push_outbox(app, item).await;
+}
+
+async fn push_outbox(app: App, item: OutboxItem) {
+    idb_put("outbox", std::slice::from_ref(&item)).await;
+    app.pending.update(|p| {
+        for id in &item.ids {
+            *p.entry(*id).or_default() += 1;
+        }
+    });
+    app.outbox_count.update(|c| *c += 1);
+    drain_outbox(app).await;
+}
+
+pub async fn drain_outbox(app: App) {
+    if DRAINING.with(|d| d.replace(true)) {
+        return;
+    }
+    let mut items: Vec<OutboxItem> = idb_all("outbox").await;
+    items.sort_by(|a, b| a.created_at.partial_cmp(&b.created_at).unwrap_or(std::cmp::Ordering::Equal));
+    let mut remaining = items.clone();
+    let mut sent_any = false;
+    for it in items {
+        match api::post_raw(&it.path, it.body.clone()).await {
+            Ok(()) => {
+                idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                remaining.retain(|x| x.id != it.id);
+                if it.kind == "send" {
+                    sent_any = true;
+                    let scheduled = serde_json::from_str::<SendRequest>(&it.body).ok().and_then(|r| r.send_at).is_some();
+                    app.toast_ok(if scheduled { "Scheduled" } else { "Sent" });
+                }
+            }
+            Err(e) if e.retryable() => {
+                app.online.set(!e.is_offline());
+                let _ = js::request_bg_sync().await;
+                break;
+            }
+            Err(ApiErr::Unauthorized) => break,
+            Err(e) => {
+                idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                remaining.retain(|x| x.id != it.id);
+                let what = if it.kind == "send" { "Couldn't send your message" } else { "Couldn't apply that change" };
+                app.toast_err(format!("{what}: {}", e.message()));
+            }
+        }
+    }
+    set_pending(app, &remaining);
+    DRAINING.with(|d| d.set(false));
+    if sent_any || remaining.is_empty() {
+        spawn_local(pull(app));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+pub fn save_settings(app: App, f: impl FnOnce(&mut Settings)) {
+    app.settings.update(f);
+    let s = app.settings.get_untracked();
+    spawn_local(async move {
+        meta_set("settings", &s).await;
+        if let Err(e) = api::send::<_, Settings>("PUT", "/api/settings", &s).await {
+            if !e.is_offline() {
+                app.toast_err(format!("Couldn't save settings: {}", e.message()));
+            }
+        }
+    });
+}
+
+pub async fn refresh_accounts(app: App) {
+    if let Ok(mut list) = api::get::<Vec<Account>>("/api/accounts").await {
+        list.sort_by_key(|a| a.sort_order);
+        idb_put("accounts", &list).await;
+        app.accounts.set(list);
+    }
+}
+
+pub async fn remove_account_local(app: App, id: &str) {
+    app.accounts.update(|a| a.retain(|x| x.id != id));
+    let gone_f: Vec<FolderId> = app.folders.with_untracked(|f| f.values().filter(|x| x.account_id == id).map(|x| x.id).collect());
+    let gone_m: Vec<MessageId> = app.messages.with_untracked(|m| m.values().filter(|x| x.account_id == id).map(|x| x.id).collect());
+    app.folders.update(|f| f.retain(|_, x| x.account_id != id));
+    app.messages.update(|m| m.retain(|_, x| x.account_id != id));
+    idb_del("accounts", &[id.to_string()]).await;
+    idb_del("folders", &gone_f).await;
+    idb_del("messages", &gone_m).await;
+}
+
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+pub async fn sleep(ms: i32) {
+    let p = js_sys::Promise::new(&mut |res, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&res, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+}
+
+/// `PATCH /api/accounts/:id`, updating the local copy.
+pub async fn update_account(app: App, id: &str, upd: UpdateAccount) -> Result<Account, String> {
+    let acc = api::send::<_, Account>("PATCH", &format!("/api/accounts/{}", api::enc(id)), &upd).await.map_err(|e| e.message())?;
+    app.accounts.update(|l| {
+        if let Some(x) = l.iter_mut().find(|x| x.id == acc.id) {
+            *x = acc.clone();
+        }
+        l.sort_by_key(|a| a.sort_order);
+    });
+    idb_put("accounts", std::slice::from_ref(&acc)).await;
+    Ok(acc)
+}
+
+pub async fn delete_account(app: App, id: &str) -> Result<(), String> {
+    api::delete::<OkResponse>(&format!("/api/accounts/{}", api::enc(id))).await.map_err(|e| e.message())?;
+    remove_account_local(app, id).await;
+    spawn_local(refresh_usage(app));
+    Ok(())
+}
+
+/// Reconnect an account whose credentials stopped working: OAuth accounts
+/// go through the provider again; password accounts return `Err("password")`.
+pub async fn reconnect(_app: App, id: &str) -> Result<(), String> {
+    let r = api::post::<_, CreateAccountResponse>(&format!("/api/accounts/{}/reauth", api::enc(id)), &serde_json::json!({})).await.map_err(|e| e.message())?;
+    let Some(u) = r.authorize_url else { return Err("password".into()) };
+    if let Some(w) = web_sys::window() {
+        if u.starts_with("/#") || u.starts_with('#') {
+            let _ = w.location().set_hash(u.trim_start_matches('/'));
+        } else {
+            let _ = w.location().set_href(&u);
+        }
+    }
+    Ok(())
+}

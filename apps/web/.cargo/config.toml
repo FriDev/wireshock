@@ -1,0 +1,5 @@
+[profile.release.package.wireshock-web]
+opt-level = "z"
+
+[profile.release]
+panic = "abort"

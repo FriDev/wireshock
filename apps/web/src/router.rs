@@ -1,0 +1,151 @@
+//! Minimal hash router (`/#/...`) — works with static hosting and keeps the
+//! OAuth return route `/#/accounts/<id>?connected=1` intact.
+use crate::api::enc;
+use wireshock_types::{AccountId, FolderId, FolderRole, MessageId};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mailbox {
+    All,
+    Pinned,
+    Role(FolderRole),
+    Account(AccountId),
+    Folder(FolderId),
+    Search(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    Mail { mailbox: Mailbox, open: Option<MessageId> },
+    Settings(String),
+    AddAccount,
+    Connected(AccountId),
+    Compose,
+    /// `#/signup?invite=<code>` (invite links from the admin settings).
+    Signup(Option<String>),
+    /// `#/login?error=<code>` (server redirects after a failed link/Google sign-in).
+    Login(Option<String>),
+}
+
+impl Default for Route {
+    fn default() -> Self {
+        Route::Mail { mailbox: Mailbox::All, open: None }
+    }
+}
+
+fn dec(s: &str) -> String {
+    js_sys::decode_uri_component(s).ok().and_then(|v| v.as_string()).unwrap_or_else(|| s.to_string())
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| dec(v)).filter(|v| !v.trim().is_empty())
+}
+
+pub fn parse(hash: &str) -> Route {
+    let h = hash.trim_start_matches('#').trim_start_matches('/');
+    let (path, query) = h.split_once('?').unwrap_or((h, ""));
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let (mb_parts, open) = match parts.iter().position(|p| *p == "m") {
+        Some(i) if i + 1 < parts.len() => (&parts[..i], parts[i + 1].parse::<i64>().ok()),
+        _ => (&parts[..], None),
+    };
+    let mailbox = |p: &[&str]| -> Option<Mailbox> {
+        Some(match p {
+            [] | ["all"] => Mailbox::All,
+            ["pinned"] => Mailbox::Pinned,
+            ["sent"] => Mailbox::Role(FolderRole::Sent),
+            ["drafts"] => Mailbox::Role(FolderRole::Drafts),
+            ["archive"] => Mailbox::Role(FolderRole::Archive),
+            ["trash"] => Mailbox::Role(FolderRole::Trash),
+            ["spam"] => Mailbox::Role(FolderRole::Spam),
+            ["acc", id] => Mailbox::Account(dec(id)),
+            ["folder", id] => Mailbox::Folder(id.parse().ok()?),
+            ["search", q] => Mailbox::Search(dec(q)),
+            _ => return None,
+        })
+    };
+    match parts.as_slice() {
+        ["settings"] => Route::Settings(String::new()),
+        ["settings", s] => Route::Settings(s.to_string()),
+        ["add-account"] => Route::AddAccount,
+        ["compose"] => Route::Compose,
+        ["signup"] => Route::Signup(query_param(query, "invite")),
+        ["login"] => Route::Login(query_param(query, "error")),
+        ["accounts", id] if query.contains("connected") => Route::Connected(dec(id)),
+        ["accounts", id] => Route::Mail { mailbox: Mailbox::Account(dec(id)), open: None },
+        ["message", id] => Route::Mail { mailbox: Mailbox::All, open: id.parse().ok() },
+        _ => match mailbox(mb_parts) {
+            Some(mailbox) => Route::Mail { mailbox, open },
+            None => Route::default(),
+        },
+    }
+}
+
+pub fn mailbox_path(m: &Mailbox) -> String {
+    match m {
+        Mailbox::All => "all".into(),
+        Mailbox::Pinned => "pinned".into(),
+        Mailbox::Role(r) => match r {
+            FolderRole::Sent => "sent",
+            FolderRole::Drafts => "drafts",
+            FolderRole::Archive | FolderRole::All => "archive",
+            FolderRole::Trash => "trash",
+            FolderRole::Spam => "spam",
+            _ => "all",
+        }
+        .into(),
+        Mailbox::Account(a) => format!("acc/{}", enc(a)),
+        Mailbox::Folder(f) => format!("folder/{f}"),
+        Mailbox::Search(q) => format!("search/{}", enc(q)),
+    }
+}
+
+pub fn to_hash(r: &Route) -> String {
+    match r {
+        Route::Mail { mailbox, open } => match open {
+            Some(id) => format!("#/{}/m/{id}", mailbox_path(mailbox)),
+            None => format!("#/{}", mailbox_path(mailbox)),
+        },
+        Route::Settings(s) if s.is_empty() => "#/settings".into(),
+        Route::Settings(s) => format!("#/settings/{s}"),
+        Route::AddAccount => "#/add-account".into(),
+        Route::Connected(id) => format!("#/accounts/{}?connected=1", enc(id)),
+        Route::Compose => "#/compose".into(),
+        Route::Signup(Some(c)) => format!("#/signup?invite={}", enc(c)),
+        Route::Signup(None) => "#/signup".into(),
+        Route::Login(Some(e)) => format!("#/login?error={}", enc(e)),
+        Route::Login(None) => "#/login".into(),
+    }
+}
+
+pub fn current_hash() -> String {
+    web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default()
+}
+
+pub fn navigate(r: &Route) {
+    let h = to_hash(r);
+    if let Some(w) = web_sys::window() {
+        let _ = w.location().set_hash(&h);
+    }
+}
+
+/// Replace the current history entry (no back-stack growth).
+pub fn replace(r: &Route) {
+    let h = to_hash(r);
+    if let Some(w) = web_sys::window() {
+        if let Ok(hist) = w.history() {
+            let _ = hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&h));
+            // replaceState doesn't fire hashchange; notify manually.
+            if let Ok(ev) = web_sys::Event::new("hashchange") {
+                let _ = w.dispatch_event(&ev);
+            }
+        }
+    }
+}
+
+pub fn back() {
+    if let Some(w) = web_sys::window() {
+        if let Ok(h) = w.history() {
+            let _ = h.back();
+        }
+    }
+}

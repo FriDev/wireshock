@@ -1,0 +1,507 @@
+//! Conversation reader: thread view, sandboxed HTML bodies, attachments and
+//! quick actions.
+use super::{dot, icon, Avatar};
+use crate::js;
+use crate::router::{Mailbox, Route};
+use crate::state::*;
+use crate::sync;
+use leptos::html;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use std::collections::HashSet;
+use wireshock_types::*;
+
+pub fn is_narrow() -> bool {
+    web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).map(|w| w < 768.0).unwrap_or(false)
+}
+
+/// Run an action on the open conversation, then advance (desktop) or go
+/// back to the list (mobile).
+pub fn act_on_open(app: App, action: MessageAction) {
+    let ctx = super::list::ctx();
+    let Route::Mail { mailbox, open: Some(id) } = app.route.get_untracked() else { return };
+    let ids = ctx.ids_for(id);
+    let leaves = matches!(action, MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::Move { .. } | MessageAction::Delete | MessageAction::NotSpam);
+    let next = if leaves { ctx.neighbor(id, 1).or_else(|| ctx.neighbor(id, -1)) } else { None };
+    sync::act(app, ids, action);
+    if leaves {
+        let open = if is_narrow() { None } else { next };
+        crate::router::replace(&Route::Mail { mailbox, open });
+    }
+}
+
+pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
+    spawn_local(async move {
+        let detail = sync::load_body(app, id).await.ok();
+        let Some(m) = app.messages.with_untracked(|map| map.get(&id).cloned()).or_else(|| detail.as_ref().map(|d| d.summary.clone())) else {
+            return;
+        };
+        let account = app.account(&m.account_id);
+        let own = account.as_ref().map(|a| a.email.to_lowercase()).unwrap_or_default();
+        let mut c = ComposeInit::blank();
+        c.mode = mode.clone();
+        c.account_id = Some(m.account_id.clone());
+        let reply_to = detail.as_ref().map(|d| d.reply_to.clone()).unwrap_or_default();
+        let from_me = m.from.email.to_lowercase() == own;
+        let quoted_body = match &detail {
+            Some(d) => match &d.html {
+                Some(h) => strip_dangerous(h),
+                None => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
+            },
+            None => sync::html_escape(&m.snippet),
+        };
+        let when = js::fmt_full(m.date as f64);
+        match mode {
+            ComposeMode::Reply | ComposeMode::ReplyAll => {
+                c.subject = if m.subject.to_lowercase().starts_with("re:") { m.subject.clone() } else { format!("Re: {}", m.subject) };
+                c.to = if from_me { m.to.clone() } else if !reply_to.is_empty() { reply_to } else { vec![m.from.clone()] };
+                if mode == ComposeMode::ReplyAll {
+                    let mut seen: HashSet<String> = c.to.iter().map(|a| a.email.to_lowercase()).collect();
+                    seen.insert(own.clone());
+                    for a in m.to.iter().chain(m.cc.iter()) {
+                        if seen.insert(a.email.to_lowercase()) {
+                            c.cc.push(a.clone());
+                        }
+                    }
+                }
+                c.reply_to_id = Some(m.id);
+                c.quote_html = format!(
+                    "<p>On {}, {} wrote:</p><blockquote>{}</blockquote>",
+                    sync::html_escape(&when),
+                    sync::html_escape(&fmt_addr(&m.from)),
+                    quoted_body
+                );
+            }
+            ComposeMode::Forward => {
+                c.subject = if m.subject.to_lowercase().starts_with("fwd:") { m.subject.clone() } else { format!("Fwd: {}", m.subject) };
+                c.forward_of_id = Some(m.id);
+                let to: Vec<String> = m.to.iter().map(fmt_addr).collect();
+                c.quote_html = format!(
+                    "<p>---------- Forwarded message ----------<br>From: {}<br>Date: {}<br>Subject: {}<br>To: {}</p>{}",
+                    sync::html_escape(&fmt_addr(&m.from)),
+                    sync::html_escape(&when),
+                    sync::html_escape(&m.subject),
+                    sync::html_escape(&to.join(", ")),
+                    quoted_body
+                );
+            }
+            ComposeMode::New => {}
+        }
+        app.compose.set(Some(c));
+    });
+}
+
+/// Very small cleanup for quoting HTML into the editor (the editor is our own
+/// document, so drop active content).
+fn strip_dangerous(h: &str) -> String {
+    let lower = h.to_lowercase();
+    let body = match (lower.find("<body"), lower.rfind("</body>")) {
+        (Some(s), Some(e)) => {
+            let s2 = h[s..].find('>').map(|x| s + x + 1).unwrap_or(s);
+            &h[s2..e]
+        }
+        _ => h,
+    };
+    let mut out = body.to_string();
+    for tag in ["script", "style", "iframe", "object", "embed", "form"] {
+        loop {
+            let l = out.to_lowercase();
+            let Some(s) = l.find(&format!("<{tag}")) else { break };
+            let close = format!("</{tag}>");
+            let e = l[s..].find(&close).map(|x| s + x + close.len()).unwrap_or_else(|| l[s..].find('>').map(|x| s + x + 1).unwrap_or(l.len()));
+            out.replace_range(s..e, "");
+        }
+    }
+    out.replace(" on", " data-x-on")
+}
+
+#[component]
+pub fn Reader() -> impl IntoView {
+    let app = app();
+    let open = Memo::new(move |_| match app.route.get() {
+        Route::Mail { open, .. } => open,
+        _ => None,
+    });
+    view! {
+        <section class="pane reader-pane" aria-label="Reader" id="main">
+            {move || match open.get() {
+                Some(id) => view! { <Conversation id /> }.into_any(),
+                None => view! { <ReaderEmpty /> }.into_any(),
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn ReaderEmpty() -> impl IntoView {
+    let app = app();
+    let unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Inbox).map(|x| x.unread).sum::<u32>()));
+    view! {
+        <div class="reader-empty">
+            {super::logo("reader-empty-logo")}
+            <p class="reader-empty-title">{move || {
+                let n = unread.get();
+                if n == 0 { "Nothing unread. Enjoy the quiet.".to_string() } else { format!("{n} unread across your inboxes") }
+            }}</p>
+            <p class="reader-empty-hint"><kbd>"j"</kbd>" / "<kbd>"k"</kbd>" to move · "<kbd>"c"</kbd>" to compose · "<kbd>"?"</kbd>" for all shortcuts"</p>
+        </div>
+    }
+}
+
+#[component]
+fn Conversation(id: MessageId) -> impl IntoView {
+    let app = app();
+    let fetched_missing = RwSignal::new(false);
+    // Make sure the open message exists locally (e.g. opened from a push link).
+    if app.messages.with_untracked(|m| !m.contains_key(&id)) {
+        spawn_local(async move {
+            if let Ok(d) = sync::load_body(app, id).await {
+                app.messages.update(|m| {
+                    m.insert(d.summary.id, d.summary.clone());
+                });
+            }
+            fetched_missing.set(true);
+        });
+    }
+    let head = Memo::new(move |_| app.messages.with(|m| m.get(&id).cloned()));
+    let thread = Memo::new(move |_| {
+        let Some(h) = head.get() else { return vec![] };
+        let roles = app.folders.with(|f| f.iter().map(|(k, v)| (*k, v.role)).collect::<std::collections::HashMap<_, _>>());
+        let role = |f: FolderId| roles.get(&f).copied().unwrap_or(FolderRole::Other);
+        let head_bad = matches!(role(h.folder_id), FolderRole::Trash | FolderRole::Spam);
+        let mut v: Vec<MessageSummary> = app.messages.with(|m| {
+            m.values()
+                .filter(|x| x.account_id == h.account_id && x.thread_id == h.thread_id)
+                .filter(|x| head_bad || !matches!(role(x.folder_id), FolderRole::Trash | FolderRole::Spam))
+                .cloned()
+                .collect()
+        });
+        v.sort_by_key(|x| x.date);
+        v
+    });
+    // Load the whole thread + mark read once per open.
+    Effect::new(move |done: Option<bool>| {
+        if done == Some(true) {
+            return true;
+        }
+        let Some(h) = head.get() else { return false };
+        spawn_local(sync::load_thread(app, h.thread_id.clone()));
+        let unread: Vec<MessageId> = thread.get_untracked().iter().filter(|m| !m.flags.seen).map(|m| m.id).collect();
+        if !unread.is_empty() {
+            sync::act(app, unread, MessageAction::MarkRead);
+        }
+        true
+    });
+    // Expanded state: last + initially unread.
+    let expanded = RwSignal::new(HashSet::<MessageId>::new());
+    Effect::new(move |init: Option<bool>| {
+        if init == Some(true) {
+            return true;
+        }
+        let t = thread.get();
+        if t.is_empty() {
+            return false;
+        }
+        let mut s = HashSet::new();
+        for m in &t {
+            if !m.flags.seen {
+                s.insert(m.id);
+            }
+        }
+        if let Some(l) = t.last() {
+            s.insert(l.id);
+        }
+        s.insert(id);
+        expanded.set(s);
+        true
+    });
+
+    let flagged = Memo::new(move |_| thread.with(|t| t.iter().any(|m| m.flags.flagged)));
+    let account = Memo::new(move |_| head.get().and_then(|h| app.accounts.with(|a| a.iter().find(|x| x.id == h.account_id).cloned())));
+    let in_trash = Memo::new(move |_| head.get().map(|h| matches!(app.folder_role(h.folder_id), FolderRole::Trash | FolderRole::Spam)).unwrap_or(false));
+    let last_id = Memo::new(move |_| thread.with(|t| t.last().map(|m| m.id)).unwrap_or(id));
+    let unsub = Memo::new(move |_| {
+        let l = last_id.get();
+        app.bodies.with(|b| b.get(&l).and_then(|d| d.list_unsubscribe.clone()))
+    });
+
+    let go_back = move || {
+        let mb = match app.route.get_untracked() {
+            Route::Mail { mailbox, .. } => mailbox,
+            _ => Mailbox::All,
+        };
+        crate::router::navigate(&Route::Mail { mailbox: mb, open: None });
+    };
+    let back = move |_| go_back();
+
+    let do_unsub = move |_| {
+        let Some(u) = unsub.get_untracked() else { return };
+        let links: Vec<String> = u.split(',').map(|s| s.trim().trim_start_matches('<').trim_end_matches('>').to_string()).collect();
+        if let Some(http) = links.iter().find(|l| l.starts_with("https://") || l.starts_with("http://")) {
+            if let Some(w) = web_sys::window() {
+                let _ = w.open_with_url_and_target(http, "_blank");
+            }
+            app.toast("Opened the sender's unsubscribe page");
+        } else if let Some(mail) = links.iter().find(|l| l.starts_with("mailto:")) {
+            let addr = mail.trim_start_matches("mailto:");
+            let (email, _q) = addr.split_once('?').unwrap_or((addr, ""));
+            let mut c = ComposeInit::blank();
+            c.account_id = head.get_untracked().map(|h| h.account_id);
+            c.to = vec![Address { name: None, email: email.to_string() }];
+            c.subject = "unsubscribe".into();
+            c.html = "Please unsubscribe me from this list.".into();
+            app.compose.set(Some(c));
+        }
+    };
+
+    view! {
+        <Show when=move || head.get().is_some() fallback=move || view! {
+            <div class="reader-loading">
+                {move || if fetched_missing.get() { view!{ <p>"This message isn't available. It may have been moved or deleted."</p> }.into_any() } else { view!{ <div class="skeleton-lines"><span></span><span></span><span></span></div> }.into_any() }}
+            </div>
+        }>
+            <div class="reader">
+                <div class="reader-bar" role="toolbar" aria-label="Message actions">
+                    <button class="icon-btn only-mobile-tablet back" aria-label="Back to list" on:click=back>{icon("chevron-left")}</button>
+                    <div class="bar-group">
+                        <button class="icon-btn" title="Archive (e)" aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}</button>
+                        <button class="icon-btn" title=move || if in_trash.get() { "Delete forever (#)" } else { "Trash (#)" } aria-label="Trash"
+                            on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}</button>
+                        <button class="icon-btn" title="Move to…" aria-label="Move" on:click=move |_| {
+                            let ids = super::list::ctx().ids_for(id);
+                            app.overlay.set(Overlay::Move(ids));
+                        }>{icon("move")}</button>
+                        <button class="icon-btn hide-mobile" title="Spam" aria-label="Mark as spam" on:click=move |_| act_on_open(app, MessageAction::Spam)>{icon("shield")}</button>
+                    </div>
+                    <div class="bar-group">
+                        <button class="icon-btn" class:active=move || flagged.get() title="Pin (s)" aria-label="Pin" aria-pressed=move || flagged.get().to_string()
+                            on:click=move |_| act_on_open(app, if flagged.get_untracked() { MessageAction::Unpin } else { MessageAction::Pin })>{icon("pin")}</button>
+                        <button class="icon-btn" title="Mark unread (u)" aria-label="Mark unread" on:click=move |_| {
+                            act_on_open(app, MessageAction::MarkUnread);
+                            if is_narrow() { go_back(); }
+                        }>{icon("mail")}</button>
+                        <Show when=move || unsub.get().is_some()>
+                            <button class="btn ghost sm hide-mobile" on:click=do_unsub>{icon("unsubscribe")}"Unsubscribe"</button>
+                        </Show>
+                    </div>
+                    <div class="bar-spacer"></div>
+                    <div class="bar-group hide-mobile">
+                        <button class="icon-btn" title="Reply (r)" aria-label="Reply" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}</button>
+                        <button class="icon-btn" title="Reply all (a)" aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}</button>
+                        <button class="icon-btn" title="Forward (f)" aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}</button>
+                    </div>
+                </div>
+                <div class="reader-scroll">
+                    <header class="reader-head">
+                        <h2 class="reader-subject">{move || head.get().map(|h| if h.subject.trim().is_empty() { "(no subject)".to_string() } else { h.subject }).unwrap_or_default()}</h2>
+                        <div class="reader-tags">
+                            {move || account.get().map(|a| view! { <span class="tag">{dot(a.color.clone())}{a.email.clone()}</span> })}
+                            {move || head.get().map(|h| {
+                                let (l, c) = match h.category { Category::People => ("People", "cat-people"), Category::Notification => ("Notification", "cat-notif"), Category::Newsletter => ("Newsletter", "cat-news") };
+                                view! { <span class=format!("tag {c}")>{l}</span> }
+                            })}
+                            {move || { let n = thread.with(|t| t.len()); (n > 1).then(|| view! { <span class="tag">{format!("{n} messages")}</span> }) }}
+                            <Show when=move || unsub.get().is_some()>
+                                <button class="tag tag-btn only-mobile" on:click=do_unsub>"Unsubscribe"</button>
+                            </Show>
+                        </div>
+                    </header>
+                    <ol class="thread">
+                        <For each=move || thread.get() key=|m| (m.id, m.flags.seen, m.flags.flagged) let:m>
+                            <ThreadMessage m=m.clone() expanded />
+                        </For>
+                    </ol>
+                    <div class="reply-row">
+                        <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}"Reply"</button>
+                        <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}"Reply all"</button>
+                        <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}"Forward"</button>
+                    </div>
+                </div>
+                <nav class="mobile-actions only-mobile" aria-label="Quick actions">
+                    <button aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}<span>"Archive"</span></button>
+                    <button aria-label="Trash" on:click=move |_| act_on_open(app, MessageAction::Trash)>{icon("trash")}<span>"Trash"</span></button>
+                    <button aria-label="Reply" class="primary" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}<span>"Reply"</span></button>
+                    <button aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}<span>"All"</span></button>
+                    <button aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}<span>"Forward"</span></button>
+                </nav>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>) -> impl IntoView {
+    let id = m.id;
+    let is_exp = Memo::new(move |_| expanded.with(|e| e.contains(&id)));
+    let toggle = move |_| {
+        expanded.update(|e| {
+            if !e.remove(&id) {
+                e.insert(id);
+            }
+        })
+    };
+    let from_name = display_name(&m.from);
+    let to_line = {
+        let mut v: Vec<String> = m.to.iter().map(display_name).collect();
+        v.extend(m.cc.iter().map(display_name));
+        if v.is_empty() { String::new() } else { format!("to {}", v.join(", ")) }
+    };
+    let date_short = short_time(m.date);
+    let date_full = js::fmt_full(m.date as f64);
+    let snippet = m.snippet.clone();
+    let email = m.from.email.clone();
+    view! {
+        <li class="tmsg" class:expanded=move || is_exp.get()>
+            <button class="tmsg-head" on:click=toggle aria-expanded=move || is_exp.get().to_string()>
+                <Avatar addr=m.from.clone() size=36 />
+                <span class="tmsg-who">
+                    <span class="tmsg-name">{from_name}<span class="tmsg-email">{format!(" <{email}>")}</span></span>
+                    <span class="tmsg-sub">
+                        {move || if is_exp.get() { to_line.clone() } else { snippet.clone() }}
+                    </span>
+                </span>
+                <time class="tmsg-date" title=date_full.clone()>{date_short}</time>
+            </button>
+            <Show when=move || is_exp.get()>
+                <MessageBody id />
+            </Show>
+        </li>
+    }
+}
+
+#[component]
+fn MessageBody(id: MessageId) -> impl IntoView {
+    let app = app();
+    let detail = RwSignal::new(None::<MessageDetail>);
+    let error = RwSignal::new(None::<String>);
+    let allow_once = RwSignal::new(false);
+    let load = move || {
+        error.set(None);
+        spawn_local(async move {
+            match sync::load_body(app, id).await {
+                Ok(d) => detail.set(Some(d)),
+                Err(e) => error.set(Some(e.message())),
+            }
+        });
+    };
+    load();
+
+    view! {
+        <div class="tmsg-body">
+            {move || {
+                if let Some(e) = error.get() {
+                    return view! {
+                        <div class="body-error">
+                            {icon("cloud-off")}<span>{e}</span>
+                            <button class="btn sm" on:click=move |_| load()>"Try again"</button>
+                        </div>
+                    }.into_any();
+                }
+                let Some(d) = detail.get() else {
+                    return view! { <div class="skeleton-lines"><span></span><span></span><span></span><span class="short"></span></div> }.into_any();
+                };
+                let atts: Vec<Attachment> = d.attachments.iter().filter(|a| !a.inline || a.content_id.is_none()).cloned().collect();
+                let body = match d.html.clone() {
+                    Some(h) if !h.trim().is_empty() => view! { <HtmlBody id html=h atts=d.attachments.clone() allow_once /> }.into_any(),
+                    _ => {
+                        let text = d.text.clone().unwrap_or_default();
+                        view! { <PlainBody text /> }.into_any()
+                    }
+                };
+                view! {
+                    {body}
+                    {(!atts.is_empty()).then(|| view! {
+                        <ul class="atts" aria-label="Attachments">
+                            {atts.into_iter().map(|a| {
+                                let name = a.filename.clone();
+                                let part = a.part_id.clone();
+                                let ext = name.rsplit('.').next().unwrap_or("").to_uppercase();
+                                let ext = if ext.len() > 4 || ext == name.to_uppercase() { "FILE".to_string() } else { ext };
+                                view! {
+                                    <li>
+                                        <button class="att" on:click=move |_| {
+                                            let (p, n) = (part.clone(), name.clone());
+                                            spawn_local(async move { let _ = js::download_attachment(id as f64, &p, &n).await; });
+                                        } title=format!("Download {}", a.filename)>
+                                            <span class="att-ext">{ext}</span>
+                                            <span class="att-meta"><span class="att-name">{a.filename.clone()}</span><span class="att-size">{fmt_size(a.size)}</span></span>
+                                            {icon("download")}
+                                        </button>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    })}
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn PlainBody(text: String) -> impl IntoView {
+    // Split off the quoted tail ("On … wrote:" / "> " lines) behind a toggle.
+    let lines: Vec<&str> = text.lines().collect();
+    let cut = lines
+        .iter()
+        .position(|l| {
+            let t = l.trim();
+            t.starts_with('>') || (t.starts_with("On ") && t.ends_with("wrote:")) || t.starts_with("-----Original Message")
+        })
+        .unwrap_or(lines.len());
+    let main = lines[..cut].join("\n").trim_end().to_string();
+    let quoted = lines[cut..].join("\n");
+    let show = RwSignal::new(false);
+    let has_quote = !quoted.trim().is_empty();
+    view! {
+        <div class="plain">{main}</div>
+        {has_quote.then(|| view! {
+            <button class="quote-toggle" aria-label="Show quoted text" aria-expanded=move || show.get().to_string() on:click=move |_| show.update(|s| *s = !*s)>{icon("more")}</button>
+            <Show when=move || show.get()>
+                <div class="plain quoted">{quoted.clone()}</div>
+            </Show>
+        })}
+    }
+}
+
+#[component]
+fn HtmlBody(id: MessageId, html: String, atts: Vec<Attachment>, allow_once: RwSignal<bool>) -> impl IntoView {
+    let app = app();
+    let frame = NodeRef::<html::Iframe>::new();
+    let cid_map: std::collections::HashMap<String, String> = atts
+        .iter()
+        .filter_map(|a| a.content_id.as_ref().map(|c| (c.trim_matches(|ch| ch == '<' || ch == '>').to_string(), a.part_id.clone())))
+        .collect();
+    let cid_json = serde_json::to_string(&cid_map).unwrap_or_else(|_| "{}".into());
+    let built = Memo::new(move |_| {
+        let allow = allow_once.get() || app.settings.with(|s| s.load_remote_images);
+        let dark = app.dark.get();
+        let r = js::build_srcdoc(&html, allow, id as f64, dark, &cid_json);
+        (
+            js::prop(&r, "srcdoc").as_string().unwrap_or_default(),
+            js::prop(&r, "remote").as_f64().unwrap_or(0.0) as u32,
+            js::prop(&r, "paper").as_bool().unwrap_or(false),
+        )
+    });
+    Effect::new(move |_| {
+        if let Some(f) = frame.get() {
+            js::auto_height(&f);
+        }
+    });
+    view! {
+        <Show when=move || built.with(|b| b.1 > 0)>
+            <div class="images-bar" role="status">
+                {icon("image")}
+                <span>"Remote images are hidden to protect your privacy."</span>
+                <button class="btn sm" on:click=move |_| allow_once.set(true)>"Load images"</button>
+                <a class="link sm" href="#/settings/general">"Always load"</a>
+            </div>
+        </Show>
+        <div class="html-wrap" class:paper=move || built.with(|b| b.2)>
+            <iframe node_ref=frame class="html-frame" title="Message content"
+                sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+                referrerpolicy="no-referrer"
+                prop:srcdoc=move || built.with(|b| b.0.clone())></iframe>
+        </div>
+    }
+}

@@ -1,0 +1,19 @@
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+
+[[hooks]]
+stage = "post_build"
+command = "node"
+command_arguments = ["scripts/precache.mjs"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+
+[[hooks]]
+stage = "post_build"
+command = "node"
+command_arguments = ["scripts/headers.mjs"]

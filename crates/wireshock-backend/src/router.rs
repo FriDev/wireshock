@@ -1,0 +1,225 @@
+//! `/api/*` router: CSRF + session checks, auth and admin endpoints, and
+//! forwarding of tenant-scoped requests to the user's tenant actor.
+
+use ::http::Method;
+use wireshock_types::ServerInfo;
+
+use crate::auth::{self, google, passkey, Authed};
+use crate::env::Env;
+use crate::error::{ApiErr, ApiResult};
+use crate::http::{self, Request, Response, Upgrade};
+use crate::platform::Tenants;
+
+/// Internal header carrying the authenticated user id to a tenant (used by
+/// adapters whose tenants live behind another fetch, e.g. Durable Objects).
+pub const USER_HEADER: &str = "x-ws-user";
+
+/// Handle one `/api/*` request.
+pub async fn handle(env: &Env, tenants: &dyn Tenants, req: Request) -> Response {
+    let mut resp = match route(env, tenants, req).await {
+        Ok(r) => r,
+        Err(e) => {
+            if e.status >= 500 {
+                log::error!("api error: {e}");
+            }
+            http::error_response(&e)
+        }
+    };
+    if resp.upgrade.is_none() && resp.status != 101 {
+        http::apply_security_headers(&mut resp.headers);
+    }
+    resp
+}
+
+fn is_mutating(m: &Method) -> bool {
+    matches!(*m, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+}
+
+/// CSRF: mutating requests need the custom `X-WireShock: 1` header (forces a
+/// CORS preflight for cross-origin callers, which we never grant) and must not
+/// come from another origin.
+fn check_csrf(req: &Request, env: &Env) -> ApiResult<()> {
+    if !is_mutating(&req.method) {
+        return Ok(());
+    }
+    if req.header("x-wireshock").as_deref() != Some("1") {
+        return Err(ApiErr::forbidden("Missing X-WireShock header"));
+    }
+    check_origin(req, env)
+}
+
+fn check_origin(req: &Request, env: &Env) -> ApiResult<()> {
+    if let Some(origin) = req.header("origin") {
+        if origin != env.cfg.app_origin {
+            return Err(ApiErr::forbidden("Cross-origin request rejected"));
+        }
+    }
+    if req.header("sec-fetch-site").as_deref() == Some("cross-site") {
+        return Err(ApiErr::forbidden("Cross-site request rejected"));
+    }
+    Ok(())
+}
+
+pub fn server_info(env: &Env) -> ServerInfo {
+    ServerInfo {
+        name: "WireShock".into(),
+        version: env.cfg.version.clone(),
+        signups: env.cfg.signups.as_str().into(),
+        instance_name: env.cfg.instance_name.clone(),
+        public_url: env.cfg.app_origin.clone(),
+        push: env.cfg.vapid_private_key.is_some(),
+    }
+}
+
+async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Response> {
+    check_csrf(&req, env)?;
+    let path = req.path.clone();
+    let rest = path.strip_prefix("/api/").unwrap_or("");
+    let segs: Vec<&str> = rest.split('/').collect();
+    let method = req.method.clone();
+
+    // Public endpoints (no session required).
+    match (&method, segs.as_slice()) {
+        (&Method::GET, ["info"]) => return http::json(&server_info(env)),
+        (&Method::GET, ["auth", "session"]) => {
+            let authed = auth::authenticate(env, &req).await?;
+            let resp = auth::get_session(env, authed.as_ref()).await?;
+            return finish(resp, authed.as_ref());
+        }
+        (&Method::POST, ["auth", "magic-link"]) => return auth::request_magic_link(env, &req).await,
+        (&Method::GET, ["auth", "magic", "verify"]) => return auth::verify_magic_link(env, &req).await,
+        (&Method::POST, ["auth", "email-code", "verify"]) => return auth::verify_email_code(env, &req).await,
+        (&Method::POST, ["auth", "passkey", "signup", "options"]) => return passkey::signup_options(env, &req).await,
+        (&Method::POST, ["auth", "passkey", "signup", "finish"]) => return passkey::signup_finish(env, &req).await,
+        (&Method::POST, ["auth", "passkey", "login", "options"]) => return passkey::login_options(env, &req).await,
+        (&Method::POST, ["auth", "passkey", "login", "finish"]) => return passkey::login_finish(env, &req).await,
+        (&Method::GET, ["auth", "google", "start"]) => return google::start(env, &req).await,
+        (&Method::GET, ["auth", "google", "callback"]) => return google::callback(env, &req).await,
+        (&Method::POST, ["auth", "logout"]) => {
+            let authed = auth::authenticate(env, &req).await?;
+            return auth::logout(env, authed.as_ref()).await;
+        }
+        (&Method::GET, ["push", "vapid"]) => {
+            let v = env.vapid().ok_or_else(|| ApiErr::not_configured("Web Push"))?;
+            return http::json(&wireshock_types::VapidKey { public_key: v.public_key });
+        }
+        _ => {}
+    }
+
+    // Everything else needs a session.
+    let Some(authed) = auth::authenticate(env, &req).await? else {
+        // Browser navigations (OAuth return) get a redirect, not a JSON 401.
+        if matches!(segs.as_slice(), ["oauth", _, "callback"]) {
+            return http::redirect("/#/login?error=session_expired");
+        }
+        return Err(ApiErr::unauthorized());
+    };
+    let user_id = authed.user.id.clone();
+    let resp = match (&method, segs.as_slice()) {
+        (&Method::POST, ["auth", "passkey", "register", "options"]) => {
+            passkey::register_options(env, &authed, &req).await?
+        }
+        (&Method::POST, ["auth", "passkey", "register", "finish"]) => {
+            passkey::register_finish(env, &authed, &req).await?
+        }
+        (&Method::GET, ["auth", "passkeys"]) => passkey::list(env, &authed).await?,
+        (&Method::DELETE, ["auth", "passkeys", id]) => passkey::delete(env, &authed, id).await?,
+        (&Method::DELETE, ["me"]) => delete_me(env, tenants, &authed).await?,
+        (&Method::GET, ["me", "usage"]) => forward(tenants, req, &user_id).await,
+        (&Method::GET, ["autoconfig"]) => crate::autoconfig::handle(env, &req).await?,
+        (&Method::GET, ["oauth", kind @ ("gmail" | "microsoft"), "callback"]) => {
+            oauth_callback(env, tenants, &authed, &req, kind).await?
+        }
+        (_, ["admin", ..]) => crate::admin::handle(env, &authed, &req, &segs[1..]).await?,
+        (&Method::GET, ["events"]) => {
+            if !req.is_websocket_upgrade() {
+                return Err(ApiErr::bad_request("Expected a WebSocket upgrade"));
+            }
+            check_origin(&req, env)?;
+            // The adapter accepts the socket and attaches it to the tenant.
+            let mut r = Response::new(101, Vec::new());
+            r.upgrade = Some(Upgrade::Events { user_id });
+            return Ok(r);
+        }
+        (_, [first, ..]) if is_tenant_route(first) => forward(tenants, req, &user_id).await,
+        _ => return Err(ApiErr::not_found("Endpoint")),
+    };
+    finish(resp, Some(&authed))
+}
+
+fn is_tenant_route(first: &str) -> bool {
+    matches!(
+        first,
+        "accounts" | "changes" | "messages" | "threads" | "send" | "search" | "sync" | "settings" | "push"
+    )
+}
+
+fn finish(resp: Response, authed: Option<&Authed>) -> ApiResult<Response> {
+    match authed.and_then(|a| a.refresh_cookie.as_deref()) {
+        Some(cookie) => auth::with_cookie(resp, cookie),
+        None => Ok(resp),
+    }
+}
+
+/// Forward a request to the user's tenant (client-supplied internal headers
+/// are stripped; adapters add the trusted identity themselves).
+pub async fn forward(tenants: &dyn Tenants, mut req: Request, user_id: &str) -> Response {
+    let internal: Vec<_> = req
+        .headers
+        .keys()
+        .filter(|k| k.as_str().starts_with("x-ws-"))
+        .cloned()
+        .collect();
+    for k in internal {
+        req.headers.remove(k);
+    }
+    tenants.fetch(user_id, req).await
+}
+
+/// Internal call into a tenant (path under `/internal/`).
+pub async fn tenant_internal(tenants: &dyn Tenants, user_id: &str, path: &str, body: serde_json::Value) -> Response {
+    tenants.fetch(user_id, Request::new(Method::POST, path).with_json(&body)).await
+}
+
+async fn delete_me(env: &Env, tenants: &dyn Tenants, authed: &Authed) -> ApiResult<Response> {
+    let resp = tenant_internal(tenants, &authed.user.id, "/internal/destroy", serde_json::json!({})).await;
+    if resp.status >= 300 {
+        log::error!("tenant destroy failed: {} {}", resp.status, resp.text());
+        return Err(ApiErr::internal("Could not delete tenant data"));
+    }
+    env.db.delete_user(&authed.user.id).await?;
+    auth::with_cookie(http::ok()?, &auth::clear_cookie(&env.cfg, auth::SESSION_COOKIE))
+}
+
+/// `GET /api/oauth/{gmail,microsoft}/callback?code&state` — finish a
+/// bring-your-own-client account connection.
+async fn oauth_callback(env: &Env, tenants: &dyn Tenants, authed: &Authed, req: &Request, kind: &str) -> ApiResult<Response> {
+    let q = &req.query;
+    let state = q.get("state").cloned().unwrap_or_default();
+    let Some(st) = env.db.take_oauth_state(&state, kind).await? else {
+        return http::redirect("/#/accounts?oauth_error=expired");
+    };
+    let account_id = st.account_id.clone().unwrap_or_default();
+    if st.user_id.as_deref() != Some(authed.user.id.as_str()) {
+        return http::redirect("/#/accounts?oauth_error=wrong_user");
+    }
+    if let Some(err) = q.get("error") {
+        let reason = if err == "access_denied" { "denied" } else { "failed" };
+        return http::redirect(&format!("/#/accounts/{account_id}?oauth_error={reason}"));
+    }
+    let Some(code) = q.get("code") else {
+        return http::redirect(&format!("/#/accounts/{account_id}?oauth_error=failed"));
+    };
+    let resp = tenant_internal(
+        tenants,
+        &authed.user.id,
+        &format!("/internal/oauth/{kind}/finish"),
+        serde_json::json!({ "account_id": account_id, "code": code, "verifier": st.verifier }),
+    )
+    .await;
+    if resp.status >= 300 {
+        log::warn!("{kind} oauth finish failed: {}", resp.text());
+        return http::redirect(&format!("/#/accounts/{account_id}?oauth_error=failed"));
+    }
+    http::redirect(&format!("/#/accounts/{account_id}?connected=1"))
+}

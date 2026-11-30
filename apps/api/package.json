@@ -1,0 +1,15 @@
+{
+  "name": "wireshock-api",
+  "private": true,
+  "description": "WireShock API worker (Rust, workers-rs). Build: worker-build --release",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy --env production",
+    "db:migrate:local": "wrangler d1 migrations apply wireshock-global --local",
+    "db:migrate:remote": "wrangler d1 migrations apply wireshock-global --remote --env production",
+    "tail": "wrangler tail --env production"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

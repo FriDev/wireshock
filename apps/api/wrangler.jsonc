@@ -1,0 +1,87 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // WireShock app: Rust API worker + the Leptos PWA as static assets.
+  "name": "wireshock-app",
+  "main": "build/worker/shim.mjs",
+  "compatibility_date": "2026-11-20",
+  "build": {
+    "command": "worker-build --release"
+  },
+
+  // apps/web/dist is served directly; only /api/* runs the worker.
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "wireshock-global",
+      "database_id": "52e69a2f-c7bf-421c-b248-85701d1d93f6",
+      "migrations_dir": "../../crates/wireshock-backend/migrations/global"
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [{ "name": "TENANT", "class_name": "Tenant" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Tenant"] }],
+
+  // Cloudflare Email Service: sign-in links + codes. Local dev uses the
+  // simulated binding (DEV_MODE also returns the link as `dev_link`); the
+  // production env below uses the real service (`remote: true`).
+  "send_email": [{ "name": "EMAIL" }],
+
+  // Daily D1 housekeeping (expired sessions, links, OAuth states, rate limits).
+  "triggers": { "crons": ["17 3 * * *"] },
+
+  "vars": {
+    "APP_ORIGIN": "http://localhost:8787",
+    "RP_ID": "localhost",
+    "DEV_MODE": "1",
+    "MAIL_FROM": "WireShock <noreply@wireshock.com>",
+    "VAPID_SUBJECT": "mailto:support@wireshock.com",
+    // Hosted edition: open signups (self-hosted servers default to "invite").
+    "SIGNUPS": "open",
+    // Plan limits (bytes / seconds). Any field may be omitted (code defaults).
+    "PLAN_FREE": "{\"max_accounts\":10,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
+    "PLAN_PRO": "{\"max_accounts\":50,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
+  },
+
+  "observability": { "enabled": true },
+
+  "env": {
+    "production": {
+      "name": "wireshock-app",
+      "routes": [{ "pattern": "app.wireshock.com", "custom_domain": true }],
+      "vars": {
+        "APP_ORIGIN": "https://app.wireshock.com",
+        "RP_ID": "wireshock.com",
+        "DEV_MODE": "0",
+        "MAIL_FROM": "WireShock <noreply@wireshock.com>",
+        "VAPID_SUBJECT": "mailto:support@wireshock.com",
+        "SIGNUPS": "open",
+        "PLAN_FREE": "{\"max_accounts\":10,\"cache_bytes\":524288000,\"background_sync_secs\":300,\"max_send_bytes\":26214400}",
+        "PLAN_PRO": "{\"max_accounts\":50,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "wireshock-global",
+          // Replace with the id from `wrangler d1 create wireshock-global`.
+          "database_id": "52e69a2f-c7bf-421c-b248-85701d1d93f6",
+          "migrations_dir": "../../crates/wireshock-backend/migrations/global"
+        }
+      ],
+      "durable_objects": {
+        "bindings": [{ "name": "TENANT", "class_name": "Tenant" }]
+      },
+      "send_email": [{ "name": "EMAIL", "remote": true }],
+      "triggers": { "crons": ["17 3 * * *"] },
+      "observability": { "enabled": true }
+    }
+  }
+}

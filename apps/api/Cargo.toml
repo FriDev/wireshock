@@ -1,0 +1,24 @@
+[package]
+name = "wireshock-api"
+description = "WireShock hosted backend: Cloudflare Workers adapter (Durable Objects + D1) for wireshock-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wireshock-types.workspace = true
+wireshock-mail.workspace = true
+wireshock-backend = { path = "../../crates/wireshock-backend" }
+worker = { version = "0.9", features = ["d1"] }
+serde.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+async-trait = "0.1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+http = "1"
+log = "0.4"
+getrandom = { version = "0.2", features = ["js"] }

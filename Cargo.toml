@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wireshock-types",
+    "crates/wireshock-mail",
+    "crates/wireshock-backend",
+    "apps/api",
+    "apps/server",
+    "apps/web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+repository = "https://github.com/FriDev/wireshock"
+
+[workspace.dependencies]
+wireshock-types = { path = "crates/wireshock-types" }
+wireshock-mail = { path = "crates/wireshock-mail" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+# Faster dev builds of heavy crypto deps
+[profile.dev.package."*"]
+opt-level = 1

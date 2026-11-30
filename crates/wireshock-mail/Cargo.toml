@@ -1,0 +1,29 @@
+[package]
+name = "wireshock-mail"
+description = "Runtime-agnostic IMAP / POP3 / SMTP clients, MIME helpers and smart-inbox classification for WireShock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+wireshock-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+base64.workspace = true
+mail-parser = "1"
+mail-builder = { version = "2", default-features = false }
+
+[features]
+# Multi-byte legacy charsets (Shift_JIS, ISO-2022-JP, GBK/GB18030, Big5,
+# EUC-KR...) via encoding_rs (pure Rust, wasm-friendly, ~+300 KB).
+default = ["full_encoding"]
+full_encoding = ["mail-parser/full_encoding"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt", "net", "time"] }
+# Only for the #[ignore]d live smoke test (tests/live_smoke.rs).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"

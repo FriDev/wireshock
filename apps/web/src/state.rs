@@ -1,0 +1,342 @@
+//! Global reactive application state (provided via context).
+use crate::router::Route;
+use leptos::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use wireshock_types::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Booting,
+    SignedOut,
+    Ready,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub type Action = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Toast {
+    pub id: u32,
+    pub text: String,
+    pub kind: ToastKind,
+    pub action: Option<(String, Action)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComposeMode {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposeInit {
+    pub mode: ComposeMode,
+    pub account_id: Option<AccountId>,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub html: String,
+    pub quote_html: String,
+    pub reply_to_id: Option<MessageId>,
+    pub forward_of_id: Option<MessageId>,
+    pub draft_id: Option<String>,
+    pub attachments: Vec<OutgoingAttachment>,
+}
+
+impl ComposeInit {
+    pub fn blank() -> Self {
+        Self {
+            mode: ComposeMode::New,
+            account_id: None,
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            subject: String::new(),
+            html: String::new(),
+            quote_html: String::new(),
+            reply_to_id: None,
+            forward_of_id: None,
+            draft_id: None,
+            attachments: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    None,
+    Help,
+    Palette,
+    Move(Vec<MessageId>),
+    Backup,
+    Restore,
+}
+
+#[derive(Clone, Copy)]
+pub struct App {
+    pub phase: RwSignal<Phase>,
+    pub user: RwSignal<Option<User>>,
+    pub methods: RwSignal<AuthMethods>,
+    pub accounts: RwSignal<Vec<Account>>,
+    pub folders: RwSignal<HashMap<FolderId, Folder>>,
+    pub messages: RwSignal<HashMap<MessageId, MessageSummary>>,
+    pub settings: RwSignal<Settings>,
+    pub route: RwSignal<Route>,
+    /// Message ids with queued (not yet acknowledged) mutations.
+    pub pending: RwSignal<HashMap<MessageId, u32>>,
+    pub outbox_count: RwSignal<usize>,
+    pub online: RwSignal<bool>,
+    pub syncing: RwSignal<bool>,
+    pub toasts: RwSignal<Vec<Toast>>,
+    pub compose: RwSignal<Option<ComposeInit>>,
+    pub search: RwSignal<String>,
+    pub search_remote: RwSignal<Vec<MessageId>>,
+    pub collapsed: RwSignal<HashSet<u8>>,
+    pub drawer: RwSignal<bool>,
+    pub overlay: RwSignal<Overlay>,
+    pub bodies: RwSignal<HashMap<MessageId, MessageDetail>>,
+    pub dark: RwSignal<bool>,
+    pub update_ready: RwSignal<bool>,
+    pub cursor: StoredValue<i64>,
+    pub demo: RwSignal<bool>,
+    /// Paging state for older mail per mailbox key: `Some(before)` or `None` when exhausted.
+    pub older: RwSignal<HashMap<String, Option<i64>>>,
+    pub loading_older: RwSignal<bool>,
+    pub toast_seq: StoredValue<u32>,
+    /// `GET /api/info` (instance name, signup policy, public URL).
+    pub server_info: RwSignal<Option<ServerInfo>>,
+    pub usage: RwSignal<Option<Usage>>,
+}
+
+impl App {
+    pub fn new() -> Self {
+        Self {
+            phase: RwSignal::new(Phase::Booting),
+            user: RwSignal::new(None),
+            methods: RwSignal::new(AuthMethods::default()),
+            accounts: RwSignal::new(vec![]),
+            folders: RwSignal::new(HashMap::new()),
+            messages: RwSignal::new(HashMap::new()),
+            settings: RwSignal::new(Settings::default()),
+            route: RwSignal::new(Route::default()),
+            pending: RwSignal::new(HashMap::new()),
+            outbox_count: RwSignal::new(0),
+            online: RwSignal::new(true),
+            syncing: RwSignal::new(false),
+            toasts: RwSignal::new(vec![]),
+            compose: RwSignal::new(None),
+            search: RwSignal::new(String::new()),
+            search_remote: RwSignal::new(vec![]),
+            collapsed: RwSignal::new(HashSet::new()),
+            drawer: RwSignal::new(false),
+            overlay: RwSignal::new(Overlay::None),
+            bodies: RwSignal::new(HashMap::new()),
+            dark: RwSignal::new(false),
+            update_ready: RwSignal::new(false),
+            cursor: StoredValue::new(0),
+            demo: RwSignal::new(false),
+            older: RwSignal::new(HashMap::new()),
+            loading_older: RwSignal::new(false),
+            toast_seq: StoredValue::new(1),
+            server_info: RwSignal::new(None),
+            usage: RwSignal::new(None),
+        }
+    }
+
+    pub fn toast(&self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Info, None, 4000);
+    }
+    pub fn toast_ok(&self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Success, None, 3500);
+    }
+    pub fn toast_err(&self, text: impl Into<String>) {
+        self.push_toast(text.into(), ToastKind::Error, None, 6000);
+    }
+    pub fn toast_action(&self, text: impl Into<String>, label: &str, ttl: u32, f: impl Fn() + Send + Sync + 'static) -> u32 {
+        self.push_toast(text.into(), ToastKind::Info, Some((label.to_string(), Arc::new(f))), ttl)
+    }
+
+    pub fn push_toast(&self, text: String, kind: ToastKind, action: Option<(String, Action)>, ttl: u32) -> u32 {
+        let id = self.toast_seq.get_value();
+        self.toast_seq.set_value(id + 1);
+        self.toasts.update(|t| {
+            t.push(Toast { id, text, kind, action });
+            if t.len() > 3 {
+                t.remove(0);
+            }
+        });
+        let toasts = self.toasts;
+        if ttl > 0 {
+            set_timeout(
+                move || toasts.update(|t| t.retain(|x| x.id != id)),
+                std::time::Duration::from_millis(ttl as u64),
+            );
+        }
+        id
+    }
+
+    pub fn dismiss_toast(&self, id: u32) {
+        self.toasts.update(|t| t.retain(|x| x.id != id));
+    }
+
+    pub fn account(&self, id: &str) -> Option<Account> {
+        self.accounts.with_untracked(|a| a.iter().find(|x| x.id == id).cloned())
+    }
+
+    pub fn folder_role(&self, folder_id: FolderId) -> FolderRole {
+        self.folders.with_untracked(|f| f.get(&folder_id).map(|f| f.role).unwrap_or(FolderRole::Other))
+    }
+
+    /// Folder of the given role for an account (Archive falls back to All Mail).
+    pub fn role_folder(&self, account_id: &str, role: FolderRole) -> Option<FolderId> {
+        self.folders.with_untracked(|f| {
+            let find = |r: FolderRole| f.values().find(|x| x.account_id == account_id && x.role == r).map(|x| x.id);
+            find(role).or_else(|| if role == FolderRole::Archive { find(FolderRole::All) } else { None })
+        })
+    }
+
+    pub fn instance_name(&self) -> Option<String> {
+        self.server_info.with(|i| i.as_ref().and_then(|i| i.instance_name.clone()).filter(|n| !n.trim().is_empty()))
+    }
+
+    pub fn navigate(&self, r: Route) {
+        crate::router::navigate(&r);
+    }
+}
+
+pub fn app() -> App {
+    expect_context::<App>()
+}
+
+// ---------------------------------------------------------------------------
+// Presentation helpers
+// ---------------------------------------------------------------------------
+
+pub const ACCOUNT_COLORS: [&str; 8] = ["#6D5CFF", "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#EC4899", "#14B8A6", "#8B5CF6"];
+
+pub fn display_name(a: &Address) -> String {
+    match &a.name {
+        Some(n) if !n.trim().is_empty() => n.trim().trim_matches('"').to_string(),
+        _ => a.email.split('@').next().unwrap_or(&a.email).to_string(),
+    }
+}
+
+pub fn first_name(a: &Address) -> String {
+    let n = display_name(a);
+    n.split_whitespace().next().unwrap_or(&n).to_string()
+}
+
+pub fn initials(a: &Address) -> String {
+    let n = display_name(a);
+    let mut it = n.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    let a1 = it.next();
+    let a2 = it.next_back();
+    match (a1, a2) {
+        (Some(x), Some(y)) => format!("{}{}", x.to_uppercase(), y.to_uppercase()),
+        (Some(x), None) => x.to_uppercase().to_string(),
+        _ => "?".into(),
+    }
+}
+
+/// Soft avatar hue from an email address.
+pub fn avatar_hue(email: &str) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in email.to_lowercase().bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    // Spread over a pleasant set of hues.
+    const HUES: [u32; 10] = [250, 215, 190, 160, 140, 35, 20, 345, 300, 275];
+    HUES[(h % HUES.len() as u32) as usize]
+}
+
+pub fn fmt_addr(a: &Address) -> String {
+    match &a.name {
+        Some(n) if !n.is_empty() => format!("{n} <{}>", a.email),
+        _ => a.email.clone(),
+    }
+}
+
+/// Compact list timestamp: time today, weekday this week, date otherwise.
+pub fn short_time(ms: i64) -> String {
+    let now = crate::js::now();
+    let msf = ms as f64;
+    let p = crate::js::local_parts(msf);
+    let n = crate::js::local_parts(now);
+    if p.len() < 6 || n.len() < 6 {
+        return String::new();
+    }
+    if p[0] == n[0] && p[1] == n[1] && p[2] == n[2] {
+        return crate::js::fmt_time(msf);
+    }
+    let days = (now - msf) / 86_400_000.0;
+    if days < 1.5 && (n[5] - p[5] + 7) % 7 == 1 {
+        return "Yesterday".into();
+    }
+    if days < 6.0 {
+        const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        return WD[p[5].clamp(0, 6) as usize].into();
+    }
+    crate::js::fmt_date(msf, p[0] != n[0])
+}
+
+pub fn fmt_size(b: u32) -> String {
+    let b = b as f64;
+    if b < 1024.0 {
+        format!("{b} B")
+    } else if b < 1024.0 * 1024.0 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    }
+}
+
+pub fn role_label(r: FolderRole) -> &'static str {
+    match r {
+        FolderRole::Inbox => "Inbox",
+        FolderRole::Sent => "Sent",
+        FolderRole::Drafts => "Drafts",
+        FolderRole::Archive => "Archive",
+        FolderRole::Trash => "Trash",
+        FolderRole::Spam => "Spam",
+        FolderRole::All => "All Mail",
+        FolderRole::Other => "Folder",
+    }
+}
+
+pub fn role_icon(r: FolderRole) -> &'static str {
+    match r {
+        FolderRole::Inbox => "inbox",
+        FolderRole::Sent => "send",
+        FolderRole::Drafts => "pencil",
+        FolderRole::Archive | FolderRole::All => "archive",
+        FolderRole::Trash => "trash",
+        FolderRole::Spam => "shield",
+        FolderRole::Other => "folder",
+    }
+}
+
+pub fn provider_label(p: Provider) -> &'static str {
+    match p {
+        Provider::Gmail => "Gmail",
+        Provider::Outlook => "Outlook",
+        Provider::Yahoo => "Yahoo Mail",
+        Provider::Icloud => "iCloud Mail",
+        Provider::Fastmail => "Fastmail",
+        Provider::Zoho => "Zoho Mail",
+        Provider::Aol => "AOL Mail",
+        Provider::Gmx => "GMX",
+        Provider::Proton => "Proton Mail (Bridge)",
+        Provider::Other => "IMAP / POP3",
+    }
+}

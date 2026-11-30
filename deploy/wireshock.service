@@ -1,0 +1,52 @@
+# systemd unit for a bare-binary install:
+#   sudo useradd --system --home-dir /var/lib/wireshock --shell /usr/sbin/nologin wireshock
+#   sudo install -m755 wireshock /usr/local/bin/wireshock
+#   sudo install -d -m750 /etc/wireshock && sudoedit /etc/wireshock/wireshock.env
+#   sudo cp wireshock.service /etc/systemd/system/ && sudo systemctl enable --now wireshock
+[Unit]
+Description=WireShock self-hosted mail server
+Documentation=https://github.com/FriDev/wireshock/blob/main/docs/SELF_HOSTING.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wireshock
+Group=wireshock
+# WIRESHOCK_PUBLIC_URL, WIRESHOCK_SIGNUPS, WIRESHOCK_SMTP_*, ... (see docs)
+EnvironmentFile=-/etc/wireshock/wireshock.env
+Environment=WIRESHOCK_DATA_DIR=/var/lib/wireshock
+Environment=WIRESHOCK_BIND=127.0.0.1
+Environment=WIRESHOCK_PORT=8080
+ExecStart=/usr/local/bin/wireshock serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+StateDirectory=wireshock
+StateDirectoryMode=0700
+UMask=0077
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

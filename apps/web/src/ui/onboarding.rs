@@ -1,0 +1,710 @@
+//! Add-account onboarding: autoconfig, IMAP/POP3 form with connection test,
+//! Gmail and Outlook / Microsoft 365 via the server's OAuth with
+//! bring-your-own-client guides, notifications prompt.
+use super::{icon, logo};
+use crate::api::{self, enc};
+use crate::js;
+use crate::router::{Mailbox, Route};
+use crate::state::*;
+use crate::sync;
+use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wireshock_types::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    Email,
+    GmailChoice,
+    OutlookChoice,
+    GoogleGuide,
+    MicrosoftGuide,
+    Manual,
+    Notify,
+}
+
+fn security_str(s: Security) -> &'static str {
+    match s {
+        Security::Tls => "tls",
+        Security::Starttls => "starttls",
+        Security::None => "none",
+    }
+}
+fn parse_security(s: &str) -> Security {
+    match s {
+        "starttls" => Security::Starttls,
+        "none" => Security::None,
+        _ => Security::Tls,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ServerForm {
+    host: RwSignal<String>,
+    port: RwSignal<String>,
+    security: RwSignal<Security>,
+}
+impl ServerForm {
+    fn new() -> Self {
+        Self { host: RwSignal::new(String::new()), port: RwSignal::new(String::new()), security: RwSignal::new(Security::Tls) }
+    }
+    fn set(&self, c: &ServerConfig) {
+        self.host.set(c.host.clone());
+        self.port.set(c.port.to_string());
+        self.security.set(c.security);
+    }
+    fn get(&self) -> ServerConfig {
+        ServerConfig { host: self.host.get_untracked().trim().to_string(), port: self.port.get_untracked().trim().parse().unwrap_or(0), security: self.security.get_untracked() }
+    }
+}
+
+pub async fn enable_push(app: App) -> Result<bool, String> {
+    if !js::push_supported() {
+        return Err("This browser doesn't support push notifications.".into());
+    }
+    let perm = js::request_notif_permission().await.map_err(|e| js::err_msg(&e))?.as_string().unwrap_or_default();
+    if perm != "granted" {
+        return Ok(false);
+    }
+    if app.demo.get_untracked() {
+        return Ok(true);
+    }
+    let key: VapidKey = api::get("/api/push/vapid").await.map_err(|e| e.message())?;
+    let sub = js::push_subscribe(&key.public_key).await.map_err(|e| js::err_msg(&e))?;
+    let sub: PushSubscription = serde_json::from_str(&sub.as_string().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let _: OkResponse = api::post("/api/push/subscribe", &sub).await.map_err(|e| e.message())?;
+    Ok(true)
+}
+
+#[component]
+fn CopyField(label: &'static str, value: String) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    let v = value.clone();
+    view! {
+        <div class="copy-field">
+            <span class="copy-label">{label}</span>
+            <code>{value.clone()}</code>
+            <button class="btn sm" on:click=move |_| {
+                let v = v.clone();
+                spawn_local(async move {
+                    let _ = js::copy_text(&v).await;
+                    copied.set(true);
+                    set_timeout(move || copied.set(false), std::time::Duration::from_millis(1600));
+                });
+            }>{move || if copied.get() { view!{ {icon("check")}"Copied" }.into_any() } else { view!{ {icon("copy")}"Copy" }.into_any() }}</button>
+        </div>
+    }
+}
+
+#[component]
+pub fn Onboarding() -> impl IntoView {
+    let app = app();
+    let connected = Memo::new(move |_| match app.route.get() {
+        Route::Connected(id) => Some(id),
+        _ => None,
+    });
+    let first_run = app.accounts.with_untracked(|a| a.is_empty());
+    let step = RwSignal::new(if connected.get_untracked().is_some() { Step::Notify } else { Step::Email });
+    let email = RwSignal::new(String::new());
+    let display_name = RwSignal::new(app.user.with_untracked(|u| u.as_ref().and_then(|u| u.name.clone())).unwrap_or_default());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let auto = RwSignal::new(None::<AutoConfig>);
+    let protocol = RwSignal::new(Protocol::Imap);
+    let incoming = ServerForm::new();
+    let outgoing = ServerForm::new();
+    let username = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let advanced = RwSignal::new(false);
+    let test = RwSignal::new(None::<TestAccountResult>);
+    let client_id = RwSignal::new(String::new());
+    let client_secret = RwSignal::new(String::new());
+    let tenant = RwSignal::new(String::new());
+    let new_account = RwSignal::new(None::<AccountId>);
+    let notify_state = RwSignal::new(js::notif_permission());
+
+    Effect::new(move |_| {
+        if let Some(id) = connected.get() {
+            new_account.set(Some(id));
+            step.set(Step::Notify);
+            spawn_local(async move {
+                sync::refresh_accounts(app).await;
+                sync::pull(app).await;
+            });
+        }
+    });
+    // Moving between steps clears stale errors and scrolls to the top.
+    Effect::new(move |_| {
+        step.track();
+        error.set(None);
+        if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".onboard").ok().flatten()) {
+            el.set_scroll_top(0);
+        }
+    });
+
+    let apply_protocol = move |p: Protocol| {
+        protocol.set(p);
+        if let Some(a) = auto.get_untracked() {
+            let c = if p == Protocol::Imap { a.imap } else { a.pop3 };
+            if let Some(c) = c {
+                incoming.set(&c);
+            }
+        }
+    };
+
+    let lookup = move || {
+        let em = email.get_untracked().trim().to_string();
+        if !em.contains('@') || em.ends_with('@') {
+            error.set(Some("Enter a full email address, like you@example.com.".into()));
+            return;
+        }
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match api::get::<AutoConfig>(&format!("/api/autoconfig?email={}", enc(&em))).await {
+                Ok(a) => {
+                    username.set(a.username.clone());
+                    if let Some(c) = &a.imap {
+                        incoming.set(c);
+                        protocol.set(Protocol::Imap);
+                    } else if let Some(c) = &a.pop3 {
+                        incoming.set(c);
+                        protocol.set(Protocol::Pop3);
+                    } else {
+                        let domain = em.split('@').nth(1).unwrap_or("");
+                        incoming.set(&ServerConfig { host: format!("imap.{domain}"), port: 993, security: Security::Tls });
+                        advanced.set(true);
+                    }
+                    match &a.smtp {
+                        Some(c) => outgoing.set(c),
+                        None => {
+                            let domain = em.split('@').nth(1).unwrap_or("");
+                            outgoing.set(&ServerConfig { host: format!("smtp.{domain}"), port: 465, security: Security::Tls });
+                            advanced.set(true);
+                        }
+                    }
+                    let next = match a.provider {
+                        Provider::Gmail => Step::GmailChoice,
+                        Provider::Outlook => Step::OutlookChoice,
+                        _ => Step::Manual,
+                    };
+                    auto.set(Some(a));
+                    step.set(next);
+                }
+                Err(e) => {
+                    if e.is_offline() {
+                        error.set(Some(e.message()));
+                    } else {
+                        let domain = em.split('@').nth(1).unwrap_or("").to_string();
+                        username.set(em.clone());
+                        incoming.set(&ServerConfig { host: format!("imap.{domain}"), port: 993, security: Security::Tls });
+                        outgoing.set(&ServerConfig { host: format!("smtp.{domain}"), port: 465, security: Security::Tls });
+                        advanced.set(true);
+                        step.set(Step::Manual);
+                    }
+                }
+            }
+            busy.set(false);
+        });
+    };
+
+    let build = move |creds: AccountCredentials| -> NewAccount {
+        let em = email.get_untracked().trim().to_string();
+        let provider = match &creds {
+            AccountCredentials::GmailOauth { .. } => Provider::Gmail,
+            AccountCredentials::MicrosoftOauth { .. } => Provider::Outlook,
+            _ => auto.get_untracked().map(|a| a.provider).unwrap_or(Provider::Other),
+        };
+        let n = app.accounts.with_untracked(|a| a.len());
+        let ms = matches!(creds, AccountCredentials::MicrosoftOauth { .. });
+        NewAccount {
+            email: em.clone(),
+            display_name: {
+                let d = display_name.get_untracked().trim().to_string();
+                if d.is_empty() { em.split('@').next().unwrap_or("").to_string() } else { d }
+            },
+            color: Some(ACCOUNT_COLORS[n % ACCOUNT_COLORS.len()].to_string()),
+            provider,
+            protocol: if matches!(creds, AccountCredentials::GmailOauth { .. } | AccountCredentials::MicrosoftOauth { .. }) { Protocol::Imap } else { protocol.get_untracked() },
+            incoming: if ms { ServerConfig { host: "outlook.office365.com".into(), port: 993, security: Security::Tls } } else { incoming.get() },
+            outgoing: if ms { ServerConfig { host: "smtp.office365.com".into(), port: 587, security: Security::Starttls } } else { outgoing.get() },
+            username: {
+                let u = username.get_untracked().trim().to_string();
+                if u.is_empty() { em } else { u }
+            },
+            credentials: creds,
+            notify: Some(NotifyMode::People),
+        }
+    };
+
+    let run_test = move || {
+        error.set(None);
+        test.set(None);
+        if password.get_untracked().is_empty() {
+            error.set(Some("Enter your password or app password.".into()));
+            return;
+        }
+        busy.set(true);
+        let acc = build(AccountCredentials::Password { password: password.get_untracked() });
+        spawn_local(async move {
+            match api::post::<_, TestAccountResult>("/api/accounts/test", &acc).await {
+                Ok(r) => test.set(Some(r)),
+                Err(e) => error.set(Some(e.message())),
+            }
+            busy.set(false);
+        });
+    };
+
+    // Server account creation (self-hosted / demo).
+    let create_with = move |acc: NewAccount| {
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match api::post::<_, CreateAccountResponse>("/api/accounts", &acc).await {
+                Ok(r) => {
+                    if let Some(url) = r.authorize_url {
+                        if url.starts_with("/#") || url.starts_with('#') {
+                            // Demo shortcut: no real OAuth round-trip.
+                            if let Some(w) = web_sys::window() {
+                                let _ = w.location().set_hash(url.trim_start_matches('/'));
+                            }
+                        } else {
+                            if let Some(w) = web_sys::window() { let _ = w.location().set_href(&url); }
+                        }
+                        busy.set(false);
+                        return;
+                    }
+                    new_account.set(Some(r.account.id.clone()));
+                    app.accounts.update(|a| {
+                        if !a.iter().any(|x| x.id == r.account.id) {
+                            a.push(r.account.clone());
+                        }
+                    });
+                    spawn_local(sync::pull(app));
+                    step.set(Step::Notify);
+                }
+                Err(e) => error.set(Some(match &e {
+                    api::ApiErr::Http { code, message, .. } if code == "auth_failed" => format!("Sign-in was rejected: {message}"),
+                    api::ApiErr::Http { code, message, .. } if code == "limit_reached" => limit_message(app, message),
+                    _ => e.message(),
+                })),
+            }
+            busy.set(false);
+        });
+    };
+    let create = move |creds: AccountCredentials| create_with(build(creds));
+
+    let finish = move || {
+        let target = match new_account.get_untracked() {
+            Some(id) => Route::Mail { mailbox: Mailbox::Account(id), open: None },
+            None => Route::default(),
+        };
+        crate::router::replace(&target);
+    };
+
+    let origin = web_sys::window().and_then(|w| w.location().origin().ok()).unwrap_or_default();
+    let public_url = app
+        .server_info
+        .with_untracked(|i| i.as_ref().map(|i| i.public_url.trim_end_matches('/').to_string()))
+        .filter(|u| !u.is_empty())
+        .unwrap_or(origin);
+    let public_url = StoredValue::new(public_url);
+
+    let back = move || match step.get_untracked() {
+        Step::GmailChoice | Step::OutlookChoice | Step::Manual => step.set(Step::Email),
+        Step::GoogleGuide if auto.get_untracked().is_some_and(|a| a.provider == Provider::Gmail) => step.set(Step::GmailChoice),
+        Step::MicrosoftGuide if auto.get_untracked().is_some_and(|a| a.provider == Provider::Outlook) => step.set(Step::OutlookChoice),
+        Step::GoogleGuide | Step::MicrosoftGuide => step.set(Step::Email),
+        _ => crate::router::back(),
+    };
+    let show_back = move || !first_run || !matches!(step.get(), Step::Email | Step::Notify);
+
+    view! {
+        <main class="pane onboard" id="main">
+            <div class="onboard-inner">
+                <div class="onboard-top">
+                    <Show when=show_back>
+                        <button class="btn ghost" on:click=move |_| back()>{icon("chevron-left")}"Back"</button>
+                    </Show>
+                    {first_run.then(|| view! { <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button> })}
+                </div>
+                {move || match step.get() {
+                    Step::Email => view! {
+                        <section class="ob-card">
+                            {logo("ob-logo")}
+                            <h1>{if first_run { "Let's bring in your mail" } else { "Add an account" }}</h1>
+                            <p class="ob-lead">"Gmail, Outlook, iCloud, Fastmail, or any IMAP or POP3 mailbox. We'll find the settings for you."</p>
+                            <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); lookup(); } novalidate>
+                                <label class="field">
+                                    <span>"Email address"</span>
+                                    <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus
+                                        prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) />
+                                </label>
+                                <label class="field">
+                                    <span>"Your name "<em class="muted">"(shown to people you email)"</em></span>
+                                    <input type="text" autocomplete="name" placeholder="Alex Rivera"
+                                        prop:value=move || display_name.get() on:input=move |ev| display_name.set(event_target_value(&ev)) />
+                                </label>
+                                <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                    {move || if busy.get() { "Looking up settings…" } else { "Continue" }}
+                                </button>
+                            </form>
+                            <div class="divider"><span>"or connect with your provider"</span></div>
+                            <div class="choice-list compact">
+                                <button class="choice" on:click=move |_| step.set(Step::GoogleGuide)>
+                                    <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
+                                    <span class="choice-text"><strong>"Gmail or Google Workspace"</strong><span>"Google sign-in with your own OAuth client."</span></span>
+                                    {icon("chevron-right")}
+                                </button>
+                                <button class="choice" on:click=move |_| step.set(Step::MicrosoftGuide)>
+                                    <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
+                                    <span class="choice-text"><strong>"Outlook or Microsoft 365"</strong><span>"Microsoft sign-in with your own app registration."</span></span>
+                                    {icon("chevron-right")}
+                                </button>
+                            </div>
+                            <p class="ob-fine">{icon("lock")}"Credentials are encrypted at rest and only used to sync your mail."</p>
+                        </section>
+                    }.into_any(),
+
+                    Step::GmailChoice => view! {
+                        <section class="ob-card">
+                            <h1>"Connect Gmail"</h1>
+                            <p class="ob-lead">{move || email.get()}</p>
+                            <div class="choice-list">
+                                <button class="choice" on:click=move |_| step.set(Step::GoogleGuide)>
+                                    <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
+                                    <span class="choice-text">
+                                        <strong>"Google sign-in "<span class="badge">"Recommended"</span></strong>
+                                        <span>"Use your own Google OAuth client. About 5 minutes, once. Your mail never touches anyone else's app."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
+                                <button class="choice" on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
+                                    <span class="choice-ic">{icon("lock")}</span>
+                                    <span class="choice-text">
+                                        <strong>"App password"</strong>
+                                        <span>"Quicker if you already use 2-Step Verification. Create one at myaccount.google.com/apppasswords."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
+                            </div>
+                        </section>
+                    }.into_any(),
+
+                    Step::OutlookChoice => view! {
+                        <section class="ob-card">
+                            <h1>"Connect Outlook"</h1>
+                            <p class="ob-lead">{move || email.get()}</p>
+                            <div class="choice-list">
+                                <button class="choice" on:click=move |_| step.set(Step::MicrosoftGuide)>
+                                    <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
+                                    <span class="choice-text">
+                                        <strong>"Microsoft sign-in "<span class="badge">"Recommended"</span></strong>
+                                        <span>"Use your own free Microsoft app registration. About 5 minutes, once. Works for Outlook.com, Hotmail and Microsoft 365."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
+                                <button class="choice" on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
+                                    <span class="choice-ic">{icon("lock")}</span>
+                                    <span class="choice-text">
+                                        <strong>"Password"</strong>
+                                        <span>"Only works where your organization still allows basic IMAP sign-in. Most Microsoft accounts need Microsoft sign-in."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
+                            </div>
+                        </section>
+                    }.into_any(),
+
+                    Step::GoogleGuide => {
+                        let redirect = format!("{}/api/oauth/gmail/callback", public_url.get_value());
+                        view! {
+                        <section class="ob-card wide">
+                            <h1>"Create your Google OAuth client"</h1>
+                            <p class="ob-lead">"Google lets you connect Gmail through your own private OAuth app. Follow these steps in the Google Cloud console, then come back to this tab."</p>
+                            <ol class="guide">
+                                <li>
+                                    <h3>"Create a project"</h3>
+                                    <p>"Open the Cloud console and create a new project."</p>
+                                    <CopyField label="Project name" value="WireShock Mail".to_string() />
+                                    <a class="btn sm" href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">"Open Cloud console"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Set up the consent screen"</h3>
+                                    <p>"Go to "<b>"Google Auth Platform → Branding"</b>" and click "<b>"Get started"</b>". Use any app name, pick your own email as the support and developer contact, and choose "<b>"External"</b>" as the audience."</p>
+                                    <CopyField label="App name" value="WireShock Mail".to_string() />
+                                    <a class="btn sm" href="https://console.cloud.google.com/auth/branding" target="_blank" rel="noopener">"Open Branding"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Publish the app"</h3>
+                                    <p>"In "<b>"Audience"</b>", click "<b>"Publish app"</b>" so the status reads "<b>"In production"</b>"."</p>
+                                    <div class="callout warn">{icon("alert")}<div><b>"Don't skip this."</b>" Apps left in “Testing” have their access revoked by Google after 7 days, and you'd have to reconnect every week."</div></div>
+                                    <div class="callout">{icon("shield")}<div>"When you connect, Google will say "<b>"“Google hasn't verified this app”"</b>". That's expected for a personal client: it's your own app and only you use it. Click "<b>"Advanced → Go to WireShock Mail (unsafe)"</b>" to continue."</div></div>
+                                    <a class="btn sm" href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener">"Open Audience"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Allow Gmail access"</h3>
+                                    <p>"In "<b>"Data access"</b>", click "<b>"Add or remove scopes"</b>", paste this scope under “Manually add scopes”, then "<b>"Add to table → Update → Save"</b>"."</p>
+                                    <CopyField label="Scope" value="https://mail.google.com/".to_string() />
+                                    <a class="btn sm" href="https://console.cloud.google.com/auth/scopes" target="_blank" rel="noopener">"Open Data access"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Create the client"</h3>
+                                    <p>"In "<b>"Clients"</b>", click "<b>"Create client"</b>", choose "<b>"Web application"</b>", and add this "<b>"Authorized redirect URI"</b>". Then click "<b>"Create"</b>"."</p>
+                                    <CopyField label="Redirect URI" value=redirect.clone() />
+                                    <a class="btn sm" href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener">"Open Clients"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Paste your credentials"</h3>
+                                    <p>"Google shows a Client ID and Client secret. Paste both here."</p>
+                                    <form class="ob-form" on:submit=move |ev| {
+                                        ev.prevent_default();
+                                        if !email.get_untracked().contains('@') { error.set(Some("Enter the Gmail address you're connecting.".into())); return; }
+                                        let (id, sec) = (client_id.get_untracked().trim().to_string(), client_secret.get_untracked().trim().to_string());
+                                        if let Err(e) = validate_client(Provider::Gmail, &id, &sec) { error.set(Some(e)); return; }
+                                        create(AccountCredentials::GmailOauth { client_id: id, client_secret: sec, refresh_token: None });
+                                    } novalidate>
+                                        <EmailField email />
+                                        <label class="field"><span>"Client ID"</span>
+                                            <input type="text" autocomplete="off" spellcheck="false" placeholder="1234-abc.apps.googleusercontent.com"
+                                                prop:value=move || client_id.get() on:input=move |ev| client_id.set(event_target_value(&ev)) /></label>
+                                        <label class="field"><span>"Client secret"</span>
+                                            <input type="password" autocomplete="off" spellcheck="false" placeholder="GOCSPX-…"
+                                                prop:value=move || client_secret.get() on:input=move |ev| client_secret.set(event_target_value(&ev)) /></label>
+                                        <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                            <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg>
+                                            {move || if busy.get() { "Opening Google…" } else { "Connect with Google" }}
+                                        </button>
+                                    </form>
+                                </li>
+                            </ol>
+                        </section>
+                    }.into_any()},
+
+                    Step::MicrosoftGuide => {
+                        let redirect = format!("{}/api/oauth/microsoft/callback", public_url.get_value());
+                        view! {
+                        <section class="ob-card wide">
+                            <h1>"Register your Microsoft app"</h1>
+                            <p class="ob-lead">"Outlook.com, Hotmail and Microsoft 365 connect through your own free app registration. Follow these steps in the Microsoft Entra admin center, then come back to this tab."</p>
+                            <ol class="guide">
+                                <li>
+                                    <h3>"Create an app registration"</h3>
+                                    <p>"Sign in to the Entra admin center and open "<b>"App registrations → New registration"</b>". Give it a name and, under "<b>"Supported account types"</b>", choose "<b>"Accounts in any organizational directory and personal Microsoft accounts"</b>"."</p>
+                                    <CopyField label="Name" value="WireShock Mail".to_string() />
+                                    <p>"Under "<b>"Redirect URI"</b>", pick the platform "<b>"Web"</b>" and paste this address. Then click "<b>"Register"</b>"."</p>
+                                    <CopyField label="Redirect URI" value=redirect.clone() />
+                                    <a class="btn sm" href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener">"Open App registrations"{icon("external")}</a>
+                                </li>
+                                <li>
+                                    <h3>"Add mail permissions"</h3>
+                                    <p>"Open "<b>"API permissions → Add a permission → Microsoft Graph → Delegated permissions"</b>", search for each of these, tick it, then click "<b>"Add permissions"</b>"."</p>
+                                    {["IMAP.AccessAsUser.All", "SMTP.Send", "offline_access", "User.Read"].into_iter().map(|p| view! { <CopyField label="Permission" value=p.to_string() /> }).collect_view()}
+                                    <div class="callout">{icon("shield")}<div>"Work or school accounts: if your organization restricts apps, an administrator may need to click "<b>"Grant admin consent"</b>" on this page."</div></div>
+                                </li>
+                                <li>
+                                    <h3>"Create a client secret"</h3>
+                                    <p>"Open "<b>"Certificates & secrets → New client secret"</b>", add it, and copy the "<b>"Value"</b>" right away. Microsoft only shows it once."</p>
+                                    <div class="callout">{icon("clock")}<div>"Secrets expire (up to 24 months). Set a reminder: when it expires, create a new one and reconnect the account."</div></div>
+                                </li>
+                                <li>
+                                    <h3>"Paste your app details"</h3>
+                                    <p>"On the app's "<b>"Overview"</b>" page, copy the "<b>"Application (client) ID"</b>". Leave the tenant as "<b>"common"</b>" unless your organization asks you to use its "<b>"Directory (tenant) ID"</b>"."</p>
+                                    <form class="ob-form" on:submit=move |ev| {
+                                        ev.prevent_default();
+                                        if !email.get_untracked().contains('@') { error.set(Some("Enter the Outlook or Microsoft 365 address you're connecting.".into())); return; }
+                                        let id = client_id.get_untracked().trim().to_string();
+                                        let sec = client_secret.get_untracked().trim().to_string();
+                                        if let Err(e) = validate_client(Provider::Outlook, &id, &sec) { error.set(Some(e)); return; }
+                                        let t = tenant.get_untracked().trim().to_string();
+                                        create(AccountCredentials::MicrosoftOauth { client_id: id, tenant: if t.is_empty() { "common".into() } else { t }, client_secret: Some(sec), refresh_token: None });
+                                    } novalidate>
+                                        <EmailField email />
+                                        <label class="field"><span>"Application (client) ID"</span>
+                                            <input type="text" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000"
+                                                prop:value=move || client_id.get() on:input=move |ev| client_id.set(event_target_value(&ev)) /></label>
+                                        <label class="field"><span>"Client secret value"</span>
+                                            <input type="password" autocomplete="off" spellcheck="false"
+                                                prop:value=move || client_secret.get() on:input=move |ev| client_secret.set(event_target_value(&ev)) /></label>
+                                        <label class="field"><span>"Tenant"</span>
+                                            <input type="text" autocomplete="off" spellcheck="false" placeholder="common"
+                                                prop:value=move || tenant.get() on:input=move |ev| tenant.set(event_target_value(&ev)) /></label>
+                                        <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                            <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg>
+                                            {move || if busy.get() { "Opening Microsoft…" } else { "Connect with Microsoft" }}
+                                        </button>
+                                    </form>
+                                </li>
+                            </ol>
+                        </section>
+                    }.into_any()},
+
+                    Step::Manual => view! {
+                        <section class="ob-card">
+                            <h1>{move || auto.get().map(|a| format!("Connect {}", provider_label(a.provider))).unwrap_or_else(|| "Connect your mailbox".into())}</h1>
+                            <p class="ob-lead">{move || email.get()}</p>
+                            {move || auto.get().and_then(|a| a.note).map(|n| view! { <div class="callout">{icon("key")}<div>{n}</div></div> })}
+                            <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); run_test(); } novalidate>
+                                <label class="field"><span>"Password or app password"</span>
+                                    <input type="password" autocomplete="current-password" prop:value=move || password.get()
+                                        on:input=move |ev| { password.set(event_target_value(&ev)); test.set(None); } /></label>
+                                <button type="button" class="disclosure" aria-expanded=move || advanced.get().to_string() on:click=move |_| advanced.update(|a| *a = !*a)>
+                                    {icon("server")}"Server settings"<span class="chev" class:open=move || advanced.get()>{icon("chevron-down")}</span>
+                                </button>
+                                <Show when=move || advanced.get()>
+                                    <div class="adv">
+                                        <div class="seg" role="radiogroup" aria-label="Incoming protocol">
+                                            <button type="button" role="radio" aria-checked=move || (protocol.get() == Protocol::Imap).to_string() class:on=move || protocol.get() == Protocol::Imap on:click=move |_| apply_protocol(Protocol::Imap)>"IMAP"</button>
+                                            <button type="button" role="radio" aria-checked=move || (protocol.get() == Protocol::Pop3).to_string() class:on=move || protocol.get() == Protocol::Pop3 on:click=move |_| apply_protocol(Protocol::Pop3)>"POP3"</button>
+                                        </div>
+                                        <ServerFields title="Incoming" form=incoming />
+                                        <ServerFields title="Outgoing (SMTP)" form=outgoing />
+                                        <label class="field"><span>"Username"</span>
+                                            <input type="text" autocomplete="username" autocapitalize="off" spellcheck="false" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></label>
+                                    </div>
+                                </Show>
+                                {move || test.get().map(|t| {
+                                    let row = |ok: bool, label: &'static str, err: Option<String>| view! {
+                                        <li class:ok=ok class:bad=!ok>
+                                            {icon(if ok { "check" } else { "x" })}
+                                            <span><b>{label}</b>{if ok { " connected".to_string() } else { format!(" — {}", err.unwrap_or_else(|| "failed".into())) }}</span>
+                                        </li>
+                                    };
+                                    view! {
+                                        <ul class="test-result" role="status">
+                                            {row(t.incoming_ok, "Incoming", t.incoming_error.clone())}
+                                            {row(t.outgoing_ok, "Outgoing", t.outgoing_error.clone())}
+                                        </ul>
+                                    }
+                                })}
+                                {move || {
+                                    let passed = test.get().map(|t| t.incoming_ok && t.outgoing_ok).unwrap_or(false);
+                                    if passed {
+                                        view! { <button type="button" class="btn primary lg block" disabled=move || busy.get()
+                                            on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>{icon("check")}"Add account"</button> }.into_any()
+                                    } else {
+                                        view! { <button type="submit" class="btn primary lg block" disabled=move || busy.get()>
+                                            {move || if busy.get() { "Testing connection…" } else { "Test connection" }}</button> }.into_any()
+                                    }
+                                }}
+                                <Show when=move || test.get().is_some_and(|t| !(t.incoming_ok && t.outgoing_ok))>
+                                    <button type="button" class="link sm" on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>"Add anyway"</button>
+                                </Show>
+                            </form>
+                        </section>
+                    }.into_any(),
+
+                    Step::Notify => {
+                        let ios_hint = js::is_ios() && !js::is_standalone();
+                        view! {
+                        <section class="ob-card">
+                            <div class="ob-success">{icon("check")}</div>
+                            <h1>"You're connected"</h1>
+                            <p class="ob-lead">"We're pulling in your recent mail now. Want a heads-up when someone writes to you?"</p>
+                            {if ios_hint {
+                                view! {
+                                    <div class="callout">{icon("share")}<div>"On iPhone and iPad, notifications work once WireShock is on your Home Screen. Tap "<b>"Share"</b>", then "<b>"Add to Home Screen"</b>", and open it from there."</div></div>
+                                    <button class="btn primary lg block" on:click=move |_| finish()>"Go to inbox"</button>
+                                }.into_any()
+                            } else {
+                                view! {
+                                    <div class="notify-pitch">
+                                        <div>{icon("users")}<span><b>"People only"</b>" by default. Receipts and newsletters wait quietly in the inbox."</span></div>
+                                    </div>
+                                    {move || if notify_state.get() == "granted" {
+                                        view! { <p class="ok-line">{icon("check")}"Notifications are on."</p> }.into_any()
+                                    } else if notify_state.get() == "denied" {
+                                        view! { <p class="muted">"Notifications are blocked in your browser settings. You can turn them on there later."</p> }.into_any()
+                                    } else {
+                                        view! { <button class="btn primary lg block" disabled=move || busy.get() on:click=move |_| {
+                                            busy.set(true);
+                                            spawn_local(async move {
+                                                match enable_push(app).await {
+                                                    Ok(true) => { notify_state.set("granted".into()); app.toast_ok("Notifications enabled"); }
+                                                    Ok(false) => notify_state.set(js::notif_permission()),
+                                                    Err(e) => app.toast_err(e),
+                                                }
+                                                busy.set(false);
+                                            });
+                                        }>{icon("bell")}"Turn on notifications"</button> }.into_any()
+                                    }}
+                                    <button class="btn lg block" on:click=move |_| finish()>{move || if notify_state.get() == "granted" { "Go to inbox" } else { "Not now" }}</button>
+                                }.into_any()
+                            }}
+                        </section>
+                    }.into_any()},
+                }}
+                <Show when=move || error.get().is_some()>
+                    <p class="form-error" role="alert">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
+                </Show>
+            </div>
+        </main>
+    }
+}
+
+fn validate_client(provider: Provider, id: &str, secret: &str) -> Result<(), String> {
+    match provider {
+        Provider::Gmail => {
+            if !id.ends_with(".apps.googleusercontent.com") {
+                return Err("That doesn't look like a Google Client ID (it ends in .apps.googleusercontent.com).".into());
+            }
+            if secret.len() < 10 {
+                return Err("Paste the Client secret too.".into());
+            }
+        }
+        _ => {
+            let ok = id.len() == 36 && id.chars().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
+            if !ok {
+                return Err("That doesn't look like an Application (client) ID. It's a GUID like 1a2b3c4d-1234-5678-9abc-1234567890ab, on the app's Overview page.".into());
+            }
+            if secret.len() < 10 {
+                return Err("Paste the client secret Value too (from Certificates & secrets).".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Email field shown in the OAuth guides (prefilled from the first step).
+#[component]
+fn EmailField(email: RwSignal<String>) -> impl IntoView {
+    view! {
+        <label class="field"><span>"Email address"</span>
+            <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com"
+                prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
+    }
+}
+
+/// `limit_reached` (e.g. adding an 11th account on the free plan).
+fn limit_message(app: App, server: &str) -> String {
+    spawn_local(sync::refresh_usage(app));
+    let max = app.usage.with_untracked(|u| u.as_ref().map(|u| u.limits.max_accounts)).filter(|m| *m > 0 && *m < 1000);
+    match max {
+        Some(n) => format!(
+            "Your plan includes up to {n} account{}, and you've reached that. Remove an account in Settings to add another.",
+            if n == 1 { "" } else { "s" }
+        ),
+        None if !server.is_empty() => format!("{server} Remove an account in Settings to add another."),
+        None => "You've reached your plan's account limit. Remove an account in Settings to add another.".into(),
+    }
+}
+
+#[component]
+fn ServerFields(title: &'static str, form: ServerForm) -> impl IntoView {
+    view! {
+        <fieldset class="server">
+            <legend>{title}</legend>
+            <div class="server-grid">
+                <label class="field host"><span>"Server"</span>
+                    <input type="text" autocapitalize="off" spellcheck="false" placeholder="imap.example.com" prop:value=move || form.host.get() on:input=move |ev| form.host.set(event_target_value(&ev)) /></label>
+                <label class="field port"><span>"Port"</span>
+                    <input type="number" inputmode="numeric" prop:value=move || form.port.get() on:input=move |ev| form.port.set(event_target_value(&ev)) /></label>
+                <label class="field sec"><span>"Security"</span>
+                    <select on:change=move |ev| form.security.set(parse_security(&event_target_value(&ev))) prop:value=move || security_str(form.security.get())>
+                        <option value="tls">"SSL/TLS"</option>
+                        <option value="starttls">"STARTTLS"</option>
+                        <option value="none">"None (unsafe)"</option>
+                    </select></label>
+            </div>
+        </fieldset>
+    }
+}
