@@ -54,6 +54,15 @@ impl Item {
     }
 }
 
+const SEARCH_PAGE_SIZE: usize = 20;
+
+#[derive(serde::Deserialize)]
+struct SearchPageUpdate {
+    #[serde(flatten)]
+    update: SearchUpdate,
+    next_cursor: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct ListCtx {
     pub items: Memo<Vec<Item>>,
@@ -62,6 +71,10 @@ pub struct ListCtx {
     search_request: Memo<Option<String>>,
     search_state: Memo<SearchState>,
     retry_search: RwSignal<u32>,
+    next_search_page: RwSignal<Option<String>>,
+    requested_search_page: RwSignal<Option<String>>,
+    loading_search_page: RwSignal<bool>,
+    failed_search_page: RwSignal<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,6 +88,14 @@ enum SearchState {
 }
 
 impl ListCtx {
+    fn load_search_page(&self) {
+        if !self.loading_search_page.get_untracked() && self.requested_search_page.get_untracked().is_none() {
+            if let Some(cursor) = self.next_search_page.get_untracked() {
+                self.requested_search_page.set(Some(cursor));
+            }
+        }
+    }
+
     pub fn rows(&self) -> Vec<Row> {
         self.items.with_untracked(|it| it.iter().filter_map(|i| if let Item::Row(r) = i { Some(r.clone()) } else { None }).collect())
     }
@@ -130,6 +151,10 @@ pub fn new_ctx(app: App) -> ListCtx {
     let response = RwSignal::new(None::<(String, u32, SearchState)>);
     let generation = StoredValue::new(0u64);
     let active_search = StoredValue::new_local(None::<web_sys::AbortController>);
+    let next_search_page = RwSignal::new(None::<String>);
+    let requested_search_page = RwSignal::new(None::<String>);
+    let loading_search_page = RwSignal::new(false);
+    let failed_search_page = RwSignal::new(false);
     let search_state = Memo::new(move |_| {
         let Some(q) = search_request.get() else { return SearchState::Preview };
         let attempt = retry_search.get();
@@ -143,14 +168,29 @@ pub fn new_ctx(app: App) -> ListCtx {
         let request = search_request.get();
         let online = app.online.get();
         let attempt = retry_search.get();
-        // A sync on tab focus can report connectivity again. Only a new
-        // submission or explicit retry may start another search.
-        if response.with_untracked(|r| r.as_ref().is_some_and(|(key, version, _)| {
-            request.as_ref() == Some(key) && attempt == *version
-        })) {
+        let page = requested_search_page.get();
+        let matching = response.with_untracked(|r| r.as_ref()
+            .filter(|(key, version, _)| request.as_ref() == Some(key) && attempt == *version)
+            .map(|(_, _, state)| state.clone()));
+        // Connectivity updates are independent of search submissions and page requests.
+        if matching.is_some() && page.is_none() {
             return;
         }
-        response.set(None);
+        if page.is_some() {
+            requested_search_page.set(None);
+        }
+        let continuation = match (matching, page) {
+            (Some(SearchState::Complete { ids, incomplete }), Some(cursor)) if online => Some((ids, incomplete, cursor)),
+            (Some(_), _) => return,
+            _ => None,
+        };
+        let loading_more = continuation.is_some();
+        loading_search_page.set(loading_more);
+        failed_search_page.set(false);
+        if !loading_more {
+            response.set(None);
+            next_search_page.set(None);
+        }
         let request_id = generation.get_value().wrapping_add(1);
         generation.set_value(request_id);
         if let Some(previous) = active_search.get_value() {
@@ -158,16 +198,31 @@ pub fn new_ctx(app: App) -> ListCtx {
         }
         if let Some(q) = request.filter(|_| online) {
             let Ok(controller) = web_sys::AbortController::new() else {
-                response.set(Some((q, attempt, SearchState::Failed(vec![]))));
+                loading_search_page.set(false);
+                if loading_more {
+                    failed_search_page.set(true);
+                } else {
+                    response.set(Some((q, attempt, SearchState::Failed(vec![]))));
+                }
                 return;
             };
             active_search.set_value(Some(controller.clone()));
-            response.set(Some((q.clone(), attempt, SearchState::Loading(vec![]))));
+            if !loading_more {
+                response.set(Some((q.clone(), attempt, SearchState::Loading(vec![]))));
+            }
             spawn_local(async move {
                 let current = || generation.try_get_value() == Some(request_id)
                     && retry_search.get_untracked() == attempt
                     && search_request.get_untracked().as_ref() == Some(&q);
                 let update_query = q.clone();
+                let mut path = format!("/api/search?q={}&limit={SEARCH_PAGE_SIZE}&scope=server&stream=1&paged=1", crate::api::enc(&q));
+                let (previous, was_incomplete) = match continuation {
+                    Some((ids, incomplete, cursor)) => {
+                        path.push_str(&format!("&cursor={}", crate::api::enc(&cursor)));
+                        (ids, incomplete)
+                    }
+                    None => (Vec::new(), false),
+                };
                 let callback = Closure::new(move |line: String| {
                     if generation.try_get_value() != Some(request_id)
                         || retry_search.get_untracked() != attempt
@@ -175,8 +230,10 @@ pub fn new_ctx(app: App) -> ListCtx {
                     {
                         return;
                     }
-                    let Ok(update) = serde_json::from_str::<SearchUpdate>(&line) else { return };
-                    let ids = update.results.messages.iter().map(|m| m.id).collect();
+                    let Ok(SearchPageUpdate { update, next_cursor }) = serde_json::from_str(&line) else { return };
+                    let mut ids = previous.clone();
+                    let mut seen: std::collections::HashSet<_> = ids.iter().copied().collect();
+                    ids.extend(update.results.messages.iter().map(|m| m.id).filter(|id| seen.insert(*id)));
                     app.messages.update(|map| {
                         for mut m in update.results.messages {
                             if let Some(existing) = map.get(&m.id) {
@@ -187,17 +244,24 @@ pub fn new_ctx(app: App) -> ListCtx {
                             map.insert(m.id, m);
                         }
                     });
-                    let state = if update.done {
-                        SearchState::Complete { ids, incomplete: update.results.incomplete }
+                    if update.done {
+                        next_search_page.set(next_cursor);
+                        loading_search_page.set(false);
+                    }
+                    let state = if update.done || loading_more {
+                        SearchState::Complete { ids, incomplete: was_incomplete || update.results.incomplete }
                     } else {
                         SearchState::Loading(ids)
                     };
                     response.set(Some((update_query.clone(), attempt, state)));
                 });
-                let path = format!("/api/search?q={}&limit=100&scope=server&stream=1", crate::api::enc(&q));
                 let _ = crate::js::stream_search(&path, &controller, &callback).await;
                 if current() {
                     active_search.set_value(None);
+                    if loading_more && loading_search_page.get_untracked() {
+                        loading_search_page.set(false);
+                        failed_search_page.set(true);
+                    }
                     if let SearchState::Loading(ids) = search_state.get_untracked() {
                         response.set(Some((q, attempt, SearchState::Failed(ids))));
                     }
@@ -208,7 +272,10 @@ pub fn new_ctx(app: App) -> ListCtx {
         }
     });
     let items = Memo::new(move |_| compute(app, &mailbox.get(), &query.get(), &search_state.get()));
-    let c = ListCtx { items, mailbox, query, search_request, search_state, retry_search };
+    let c = ListCtx {
+        items, mailbox, query, search_request, search_state, retry_search,
+        next_search_page, requested_search_page, loading_search_page, failed_search_page,
+    };
     CTX.with(|x| x.set(Some(c)));
     c
 }
@@ -239,9 +306,8 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState) -> Vec
                 return false;
             }
             return match state {
-                SearchState::Complete { ids, incomplete: false } => ids.contains(&m.id),
-                SearchState::Loading(ids) | SearchState::Failed(ids) | SearchState::Complete { ids, incomplete: true } =>
-                    ids.contains(&m.id) || (!q.is_empty() && q.matches(m)),
+                SearchState::Complete { ids, .. } | SearchState::Loading(ids) => ids.contains(&m.id),
+                SearchState::Failed(ids) => ids.contains(&m.id) || (!q.is_empty() && q.matches(m)),
                 _ => !q.is_empty() && q.matches(m),
             };
         }
@@ -712,7 +778,14 @@ fn VirtualList() -> impl IntoView {
 
     let on_scroll = move |_| {
         if let Some(el) = scroller.get_untracked() {
-            scroll_top.set(el.scroll_top() as f64);
+            let top = el.scroll_top() as f64;
+            scroll_top.set(top);
+            let bottom = top + el.client_height() as f64;
+            if top > 0.0 && total.get_untracked() - bottom <= 240.0
+                && app.online.get_untracked() && !ctx.failed_search_page.get_untracked()
+            {
+                ctx.load_search_page();
+            }
         }
     };
     let on_touch_start = move |ev: leptos::ev::TouchEvent| {
@@ -770,6 +843,17 @@ fn VirtualList() -> impl IntoView {
                     }
                 </For>
             </div>
+            <Show when=move || ctx.loading_search_page.get()>
+                <div class="list-foot" role="status">"Loading more matches…"</div>
+            </Show>
+            <Show when=move || ctx.next_search_page.with(|cursor| cursor.is_some()) && !ctx.loading_search_page.get()>
+                <div class="list-foot">
+                    <button class="btn sm" disabled=move || !app.online.get()
+                        on:click=move |_| ctx.load_search_page()>
+                        {move || if ctx.failed_search_page.get() { "Retry loading more matches" } else { "Load more matches" }}
+                    </button>
+                </div>
+            </Show>
             <Show when=move || app.loading_older.get()>
                 <div class="list-foot">"Loading older messages…"</div>
             </Show>
@@ -799,6 +883,8 @@ fn EmptyState() -> impl IntoView {
                             SearchState::Preview => view! { <h2>"Search your mail"</h2><p>"Press Enter to search mail servers."</p> }.into_any(),
                             SearchState::Offline | SearchState::Failed(_) | SearchState::Complete { incomplete: true, .. } =>
                                 view! { <h2>"No available matches"</h2><p>"Server search could not finish for “"{q}"”."</p> }.into_any(),
+                            SearchState::Complete { .. } if ctx.next_search_page.with(|cursor| cursor.is_some()) =>
+                                view! { <h2>"More mail to search"</h2> }.into_any(),
                             SearchState::Complete { .. } =>
                                 view! { <h2>"No matches"</h2><p>"No mail matches “"{q}"”."</p> }.into_any(),
                             SearchState::Loading(_) => ().into_any(),

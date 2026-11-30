@@ -2,11 +2,11 @@
 //! (fetched once, cached LRU), attachments, threads and search.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use futures_util::stream::{self, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wireshock_mail::{mime, MailError};
 use wireshock_types::*;
 
@@ -284,23 +284,54 @@ fn search_text(q: &HashMap<String, String>) -> ApiResult<&str> {
     Ok(text)
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct SearchCursor {
+    /// Inclusive upper UID for each folder. Zero means the folder is exhausted.
+    folders: HashMap<i64, (i64, u32)>,
+    cached: Option<(i64, i64)>,
+    cache_exhausted: bool,
+}
+
+impl SearchCursor {
+    fn read(q: &HashMap<String, String>) -> ApiResult<Option<Self>> {
+        if q.get("paged").is_none_or(|value| value != "1") {
+            return Ok(None);
+        }
+        let Some(value) = q.get("cursor") else { return Ok(Some(Self::default())) };
+        crate::util::b64url_decode(value)
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .map(Some)
+            .ok_or_else(|| ApiErr::bad_request("Invalid search cursor"))
+    }
+}
+
+#[derive(Serialize)]
+struct SearchPageUpdate {
+    #[serde(flatten)]
+    update: SearchUpdate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
 pub fn search_stream(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult<Response> {
     search_text(q)?;
+    let cursor = SearchCursor::read(q)?;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let q = q.clone();
     let tenant = ctx.clone();
     ctx.spawn(async move {
-        let send = |done, results| {
-            let json = serde_json::to_string(&SearchUpdate { done, results }).map_err(std::io::Error::other)?;
+        let send = |done, results, next_cursor| {
+            let update = SearchPageUpdate { update: SearchUpdate { done, results }, next_cursor };
+            let json = serde_json::to_string(&update).map_err(std::io::Error::other)?;
             Ok(format!("data: {json}\n\n").into_bytes())
         };
-        let publish = |results| { let _ = tx.try_send(send(false, results)); };
-        let search = search(&tenant, &q, Some(&publish));
+        let publish = |results| { let _ = tx.try_send(send(false, results, None)); };
+        let search = search_page(&tenant, &q, cursor, Some(&publish));
         let closed = tx.closed();
         futures_util::pin_mut!(search, closed);
         match futures_util::future::select(search, closed).await {
             futures_util::future::Either::Left((result, _)) => {
-                let event = result.map_err(|e| std::io::Error::other(e.to_string())).and_then(|results| send(true, results));
+                let event = result.map_err(|e| std::io::Error::other(e.to_string())).and_then(|(results, next)| send(true, results, next));
                 let _ = tx.send(event).await;
             }
             futures_util::future::Either::Right(_) => {}
@@ -320,6 +351,15 @@ pub async fn search(
     q: &HashMap<String, String>,
     publish: Option<&dyn Fn(SearchResults)>,
 ) -> ApiResult<SearchResults> {
+    search_page(ctx, q, None, publish).await.map(|(results, _)| results)
+}
+
+async fn search_page(
+    ctx: &TenantCtx,
+    q: &HashMap<String, String>,
+    cursor: Option<SearchCursor>,
+    publish: Option<&dyn Fn(SearchResults)>,
+) -> ApiResult<(SearchResults, Option<String>)> {
     let text = search_text(q)?;
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
     let account_id = q.get("account_id").filter(|a| !a.is_empty()).map(String::as_str);
@@ -327,8 +367,9 @@ pub async fn search(
     let live = q.get("scope").is_some_and(|s| s == "server");
     let mut rows = vec![];
     let mut incomplete = false;
-    let cached = if let Some(publish) = publish {
-        let rows = search_cached(ctx, &parsed, account_id, limit).unwrap_or_default();
+    let folder_progress = RefCell::new(HashMap::new());
+    let cached = if let Some(publish) = publish.filter(|_| !q.contains_key("cursor")) {
+        let rows = search_cached(ctx, &parsed, account_id, limit, None).unwrap_or_default();
         if !rows.is_empty() {
             publish(search_snapshot(ctx, rows.clone(), limit, false));
         }
@@ -355,7 +396,7 @@ pub async fn search(
         }
         if keys.is_empty() && terms.is_empty() {
             if parsed.has_attachment.is_none() {
-                return Ok(SearchResults { messages: vec![], incomplete: false });
+                return Ok((SearchResults { messages: vec![], incomplete: false }, None));
             }
             keys.push("ALL");
         }
@@ -366,6 +407,8 @@ pub async fn search(
             attachment: parsed.has_attachment,
             limit,
             publish: publish.map(|_| &publish_batch as &dyn Fn(&[MsgRow])),
+            cursor: cursor.as_ref(),
+            folder_progress: &folder_progress,
         };
         let accounts = ctx.store.account_rows()?.into_iter()
             .filter(|row| account_id.is_none_or(|id| id == row.id));
@@ -395,10 +438,16 @@ pub async fn search(
             incomplete = true;
         }
     }
-    if !live || incomplete {
-        rows.extend(search_cached(ctx, &parsed, account_id, limit)?);
+    let cached = if (!live || incomplete) && cursor.as_ref().is_none_or(|cursor| !cursor.cache_exhausted) {
+        Some(search_cached(ctx, &parsed, account_id, limit, cursor.as_ref().and_then(|cursor| cursor.cached))?)
+    } else {
+        None
+    };
+    if let Some(cursor) = cursor {
+        return finish_search_page(ctx, rows, cached, cursor, folder_progress.into_inner(), limit, incomplete);
     }
-    Ok(search_snapshot(ctx, rows, limit, incomplete))
+    rows.extend(cached.into_iter().flatten());
+    Ok((search_snapshot(ctx, rows, limit, incomplete), None))
 }
 
 fn search_snapshot(ctx: &TenantCtx, mut rows: Vec<MsgRow>, limit: usize, incomplete: bool) -> SearchResults {
@@ -413,6 +462,67 @@ fn search_snapshot(ctx: &TenantCtx, mut rows: Vec<MsgRow>, limit: usize, incompl
     }
 }
 
+/// Merge per-folder pages without advancing a folder past hits omitted from this page.
+fn finish_search_page(
+    ctx: &TenantCtx,
+    rows: Vec<MsgRow>,
+    cached: Option<Vec<MsgRow>>,
+    mut cursor: SearchCursor,
+    progress: HashMap<i64, (i64, u32)>,
+    limit: usize,
+    incomplete: bool,
+) -> ApiResult<(SearchResults, Option<String>)> {
+    let mut folders: HashMap<i64, VecDeque<MsgRow>> = HashMap::new();
+    for row in rows {
+        folders.entry(row.folder_id).or_default().push_back(row);
+    }
+    let cache_may_have_more = cached.as_ref().is_some_and(|rows| rows.len() == limit * 2);
+    if let Some(cached) = cached {
+        folders.insert(0, cached.into());
+    }
+    let mut heads = BinaryHeap::new();
+    for (&folder, rows) in &folders {
+        if let Some(row) = rows.front() {
+            heads.push((row.date, row.id, folder));
+        }
+    }
+    let mut page = Vec::new();
+    let mut seen = HashSet::new();
+    while page.len() < limit {
+        let Some((_, _, folder)) = heads.pop() else { break };
+        let rows = folders.get_mut(&folder).expect("folder in heap");
+        let row = rows.pop_front().expect("row in heap");
+        if folder == 0 {
+            cursor.cached = Some((row.date, row.id));
+        } else if let Some((validity, _)) = progress.get(&folder) {
+            cursor.folders.insert(folder, (*validity, (row.uid as u32).saturating_sub(1)));
+        }
+        if seen.insert(row.id) {
+            page.push(row);
+        }
+        if let Some(row) = rows.front() {
+            heads.push((row.date, row.id, folder));
+        }
+    }
+    let mut more = !heads.is_empty();
+    for (folder, (validity, next)) in progress {
+        if folders.get(&folder).is_none_or(VecDeque::is_empty) {
+            cursor.folders.insert(folder, (validity, next));
+            more |= next != 0;
+        }
+    }
+    if folders.get(&0).is_some_and(VecDeque::is_empty) {
+        cursor.cache_exhausted = !cache_may_have_more;
+        more |= cache_may_have_more;
+    }
+    let next = if more {
+        Some(crate::util::b64url(&serde_json::to_vec(&cursor).map_err(|e| ApiErr::internal(e.to_string()))?))
+    } else {
+        None
+    };
+    Ok((search_snapshot(ctx, page, limit, incomplete), next))
+}
+
 struct ImapSearch<'a> {
     keys: String,
     terms: &'a [(&'a str, &'a str)],
@@ -420,6 +530,8 @@ struct ImapSearch<'a> {
     attachment: Option<bool>,
     limit: usize,
     publish: Option<&'a dyn Fn(&[MsgRow])>,
+    cursor: Option<&'a SearchCursor>,
+    folder_progress: &'a RefCell<HashMap<i64, (i64, u32)>>,
 }
 
 async fn search_account(
@@ -455,31 +567,54 @@ async fn search_account(
             let Some(validity) = selected.uid_validity.map(i64::from) else {
                 return Ok::<bool, SyncError>(false);
             };
+            let bound = criteria.cursor.and_then(|cursor| cursor.folders.get(&folder.id))
+                .filter(|(previous, _)| *previous == validity).map(|(_, bound)| *bound);
+            if bound == Some(0) {
+                return Ok(true);
+            }
+            let range = bound.map(|uid| format!("UID 1:{uid}")).unwrap_or_default();
+            let keys = if range.is_empty() { criteria.keys.clone() }
+                else if criteria.keys.is_empty() { range.clone() }
+                else { format!("{range} {}", criteria.keys) };
             let mut attachment = criteria.attachment;
             let limit = criteria.limit;
-            let uids = if gmail {
-                match client.uid_search_terms("", &[("X-GM-RAW", &criteria.gmail_query)]).await {
+            let mut uids = if gmail {
+                match client.uid_search_terms(&range, &[("X-GM-RAW", &criteria.gmail_query)]).await {
                     Ok(uids) => {
-                        // Gmail's index evaluates attachment operators as part of the query.
                         attachment = None;
                         uids
                     }
-                    Err(MailError::Server(_)) =>
-                        client.uid_search_terms(&criteria.keys, criteria.terms).await?,
+                    Err(MailError::Server(_)) => client.uid_search_terms(&keys, criteria.terms).await?,
                     Err(e) => return Err(e.into()),
                 }
             } else {
-                client.uid_search_terms(&criteria.keys, criteria.terms).await?
+                client.uid_search_terms(&keys, criteria.terms).await?
             };
+            if let Some(bound) = bound {
+                uids.retain(|uid| *uid <= bound);
+            }
             let cap = if attachment.is_some() { limit.max(100) * 4 } else { limit };
             let mut count = 0;
             let newest: Vec<_> = uids.iter().rev().take(cap).copied().collect();
             let batch_size = if criteria.publish.is_some() { 20 } else { 50 };
+            let mut scanned = 0;
+            if criteria.cursor.is_some() && !uids.is_empty() {
+                // Keep an unconsumed folder resumable even if this request times out.
+                criteria.folder_progress.borrow_mut().insert(folder.id, (validity, uids[uids.len() - 1]));
+            }
             for batch in newest.chunks(batch_size) {
                 let mut fetched = client.fetch_summaries(&wireshock_mail::imap::UidSet(batch.to_vec())).await?;
                 fetched.retain(|message| attachment.is_none_or(|want| want == message.has_attachments));
                 fetched.sort_by_key(|message| std::cmp::Reverse(message.uid));
+                let truncated = fetched.len() > limit - count;
                 fetched.truncate(limit - count);
+                let next_uid = if truncated {
+                    fetched.last().map(|message| message.uid)
+                } else if scanned + batch.len() < uids.len() {
+                    batch.last().copied()
+                } else {
+                    None
+                };
                 let previews = if criteria.publish.is_some() {
                     HashMap::new()
                 } else {
@@ -515,6 +650,11 @@ async fn search_account(
                         count += 1;
                     }
                 }
+                scanned += batch.len();
+                if criteria.cursor.is_some() {
+                    let next = next_uid.map_or(0, |uid| uid.saturating_sub(1));
+                    criteria.folder_progress.borrow_mut().insert(folder.id, (validity, next));
+                }
                 if let Some(publish) = criteria.publish.filter(|_| count > count_before) {
                     publish(&results.borrow());
                 }
@@ -522,7 +662,14 @@ async fn search_account(
                     return Ok(true);
                 }
             }
-            Ok(attachment.is_none() || uids.len() <= cap)
+            if criteria.cursor.is_some() {
+                if uids.is_empty() {
+                    criteria.folder_progress.borrow_mut().insert(folder.id, (validity, 0));
+                }
+                Ok(true)
+            } else {
+                Ok(attachment.is_none() || uids.len() <= cap)
+            }
         };
         match search.await {
             Ok(done) => {
@@ -544,6 +691,7 @@ fn search_cached(
     parsed: &search::ParsedQuery,
     account_id: Option<&str>,
     limit: usize,
+    before: Option<(i64, i64)>,
 ) -> ApiResult<Vec<MsgRow>> {
     if parsed.fts.is_none() && parsed.unread.is_none() && parsed.flagged.is_none() && parsed.has_attachment.is_none() {
         return Ok(vec![]);
@@ -567,7 +715,11 @@ fn search_cached(
         sql.push_str(" AND m.account_id = ?");
         params.push(V::Text(acc.to_string()));
     }
-    sql.push_str(" ORDER BY m.date DESC LIMIT ?");
+    if let Some((date, id)) = before {
+        sql.push_str(" AND (m.date < ? OR (m.date = ? AND m.id < ?))");
+        params.extend(crate::p![date, date, id]);
+    }
+    sql.push_str(" ORDER BY m.date DESC, m.id DESC LIMIT ?");
     params.push(V::Integer((limit * 2) as i64));
     Ok(ctx.store.rows(&sql, params)?)
 }
