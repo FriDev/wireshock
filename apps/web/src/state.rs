@@ -222,7 +222,7 @@ pub fn app() -> App {
 // Presentation helpers
 // ---------------------------------------------------------------------------
 
-pub const ACCOUNT_COLORS: [&str; 8] = ["#6D5CFF", "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#EC4899", "#14B8A6", "#8B5CF6"];
+pub const ACCOUNT_COLORS: [&str; 8] = ["#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6", "#8B5CF6"];
 
 pub fn display_name(a: &Address) -> String {
     match &a.name {

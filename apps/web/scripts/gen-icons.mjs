@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Generates the PWA icon set in public/icons from materials/brand/logo-mark.svg.
+// Generates the PWA icon set in public/icons from public/logo-mark.svg (Aero Prism).
 //
 // Not part of the regular build — run it manually when the logo changes:
 //   mkdir -p /tmp/wsicons && (cd /tmp/wsicons && npm init -y && npm i --no-save @resvg/resvg-js)
@@ -8,14 +8,16 @@
 // @resvg/resvg-js is resolved from $RESVG_DIR (default /tmp/wsicons) so no
 // node_modules ever lands inside the repo.
 import { createRequire } from "node:module";
-import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webDir = join(here, "..");
 const repoDir = join(webDir, "..", "..");
-const srcSvg = join(repoDir, "materials", "brand", "logo-mark.svg");
+const legacySrc = join(repoDir, "materials", "brand", "logo-mark.svg");
+const pubSvg = join(webDir, "public", "logo-mark.svg");
+const srcSvg = existsSync(legacySrc) ? legacySrc : pubSvg;
 const outDir = join(webDir, "public", "icons");
 
 const resvgDir = process.env.RESVG_DIR || "/tmp/wsicons";
@@ -23,38 +25,47 @@ const require = createRequire(join(resvgDir, "package.json"));
 const { Resvg } = require("@resvg/resvg-js");
 
 mkdirSync(outDir, { recursive: true });
-copyFileSync(srcSvg, join(webDir, "public", "logo-mark.svg"));
+if (srcSvg !== pubSvg) copyFileSync(srcSvg, pubSvg);
 
 const logo = readFileSync(srcSvg, "utf8");
 
-// Shared pieces of the mark (64x64 coordinate space, same as logo-mark.svg).
-const GRADIENT = `<linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-  <stop offset="0" stop-color="#6D5CFF"/><stop offset="1" stop-color="#3B82F6"/>
+// Aero Prism Refracted W-Prism geometry (64x64 coordinate space).
+const DEFS = `<linearGradient id="g" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#0F2557"/>
+  <stop offset="52%" stop-color="#1D6BF3"/>
+  <stop offset="100%" stop-color="#06B6D4"/>
+</linearGradient>
+<linearGradient id="l" x1="13" y1="18" x2="34" y2="46" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#FFFFFF"/>
+  <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.84"/>
+</linearGradient>
+<linearGradient id="r" x1="30" y1="18" x2="51" y2="46" gradientUnits="userSpaceOnUse">
+  <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.96"/>
+  <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.90"/>
 </linearGradient>`;
-const ENVELOPE = `<path d="M14 21.5c0-2 1.6-3.5 3.5-3.5h29c1.9 0 3.5 1.6 3.5 3.5v21c0 1.9-1.6 3.5-3.5 3.5h-29A3.5 3.5 0 0 1 14 42.5z" fill="none" stroke="#fff" stroke-width="3.2" stroke-linejoin="round"/>`;
-const FLAP = (opacity) =>
-  `<path d="M15.5 20.5 32 33l16.5-12.5" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" opacity="${opacity}"/>`;
-const BOLT_D = "M35.5 12 25 34h8l-3.5 18L42 28h-8.5z";
-const BOLT = `<path d="${BOLT_D}" fill="#FFD23F" stroke="#1E1B4B" stroke-width="1.6" stroke-linejoin="round"/>`;
-const CONTENT = ENVELOPE + FLAP(".55") + BOLT;
+
+const WING_L = "M13 20L24.5 46L32 30.5L23 20H13Z";
+const WING_R = "M51 20L39.5 46L32 30.5L41 20H51Z";
+const CORE_OUTER = "M32 16L37 29L32 42L27 29L32 16Z";
+const CORE_INNER = "M32 19L35.2 29L32 39L28.8 29L32 19Z";
+
+const CONTENT = `<path d="${WING_L}" fill="url(#l)"/>
+<path d="${WING_R}" fill="url(#r)"/>
+<path d="${CORE_OUTER}" fill="#FFFFFF" fill-opacity="0.96"/>
+<path d="${CORE_INNER}" fill="#7DD3FC"/>`;
 
 // Full-bleed square (no rounded corners), content scaled about the centre.
 const fullBleed = (scale) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-<defs>${GRADIENT}</defs>
+<defs>${DEFS}</defs>
 <rect width="64" height="64" fill="url(#g)"/>
 <g transform="translate(32 32) scale(${scale}) translate(-32 -32)">${CONTENT}</g>
 </svg>`;
 
-// Monochrome badge: white silhouette on transparent. The bolt is knocked out
-// of the envelope strokes with a small gap so it stays readable when the OS
-// tints the whole glyph a single colour.
-const badge = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="9 9 46 46">
-<defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
-  <rect width="64" height="64" fill="#fff"/>
-  <path d="${BOLT_D}" fill="#000" stroke="#000" stroke-width="6" stroke-linejoin="round"/>
-</mask></defs>
-<g mask="url(#m)">${ENVELOPE}${FLAP("1")}</g>
-<path d="${BOLT_D}" fill="#fff" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/>
+// Monochrome notification badge: white silhouette on transparent.
+const badge = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 12 44 38">
+<path d="${WING_L}" fill="#FFFFFF"/>
+<path d="${WING_R}" fill="#FFFFFF" opacity="0.65"/>
+<path d="${CORE_OUTER}" fill="#FFFFFF"/>
 </svg>`;
 
 function render(svg, size, file, background) {
@@ -71,8 +82,8 @@ function render(svg, size, file, background) {
 render(logo, 192, "icon-192.png");
 render(logo, 512, "icon-512.png");
 render(logo, 32, "favicon-32.png");
-// Maskable: safe zone is a circle of radius 40% → keep content well inside.
-render(fullBleed(0.8), 512, "maskable-512.png", "#6D5CFF");
+// Maskable: safe zone is a circle of radius 40% -> keep content well inside.
+render(fullBleed(0.78), 512, "maskable-512.png", "#1D6BF3");
 // iOS applies its own rounding; must be opaque.
-render(fullBleed(0.92), 180, "apple-touch-icon.png", "#6D5CFF");
+render(fullBleed(0.90), 180, "apple-touch-icon.png", "#1D6BF3");
 render(badge, 96, "badge-96.png");

@@ -153,7 +153,7 @@ impl Mailer for ResendMailer {
 // Templates
 // ---------------------------------------------------------------------------
 
-const ACCENT: &str = "#6D5CFF";
+const ACCENT: &str = "#1D6BF3";
 
 /// The sign-in email (HTML + plain text): a link and a 6-digit code.
 pub fn magic_link_email(to: &str, link: &str, code: &str) -> Email {

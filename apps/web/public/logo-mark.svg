@@ -1,12 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="WireShock">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#6D5CFF"/>
-      <stop offset="1" stop-color="#3B82F6"/>
+    <linearGradient id="ap-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F2557"/>
+      <stop offset="52%" stop-color="#1D6BF3"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ap-l" x1="13" y1="18" x2="34" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.84"/>
+    </linearGradient>
+    <linearGradient id="ap-r" x1="30" y1="18" x2="51" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.90"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="url(#g)"/>
-  <path d="M14 21.5c0-2 1.6-3.5 3.5-3.5h29c1.9 0 3.5 1.6 3.5 3.5v21c0 1.9-1.6 3.5-3.5 3.5h-29A3.5 3.5 0 0 1 14 42.5z" fill="none" stroke="#fff" stroke-width="3.2" stroke-linejoin="round"/>
-  <path d="M15.5 20.5 32 33l16.5-12.5" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" opacity=".55"/>
-  <path d="M35.5 12 25 34h8l-3.5 18L42 28h-8.5z" fill="#FFD23F" stroke="#1E1B4B" stroke-width="1.6" stroke-linejoin="round"/>
+  <rect width="64" height="64" rx="16" fill="url(#ap-bg)"/>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="none" stroke="#FFFFFF" stroke-opacity="0.34" stroke-width="1.5"/>
+  <path d="M13 20L24.5 46L32 30.5L23 20H13Z" fill="url(#ap-l)"/>
+  <path d="M51 20L39.5 46L32 30.5L41 20H51Z" fill="url(#ap-r)"/>
+  <path d="M32 16L37 29L32 42L27 29L32 16Z" fill="#FFFFFF" fill-opacity="0.96"/>
+  <path d="M32 19L35.2 29L32 39L28.8 29L32 19Z" fill="#7DD3FC"/>
 </svg>

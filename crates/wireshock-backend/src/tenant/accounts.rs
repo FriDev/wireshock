@@ -18,7 +18,7 @@ use crate::sync::{self, session, SyncRequest};
 use crate::util::{is_plausible_email, new_id, now_ms, random_token};
 
 const PALETTE: [&str; 10] = [
-    "#6D5CFF", "#FF5C8A", "#00B894", "#FFA94D", "#4DABF7", "#E64980", "#20C997", "#845EF7", "#F76707", "#15AABF",
+    "#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6", "#8B5CF6", "#F76707", "#0EA5E9",
 ];
 const PENDING_GOOGLE: &str = "Waiting for Google authorization";
 const PENDING_MICROSOFT: &str = "Waiting for Microsoft authorization";

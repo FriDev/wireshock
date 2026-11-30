@@ -209,7 +209,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str) -> Vec<Item> {
                 pending: ids.iter().any(|i| pending.contains_key(i)),
                 ids,
                 account_id: latest.account_id.clone(),
-                color: colors.get(&latest.account_id).cloned().unwrap_or_else(|| "#6D5CFF".into()),
+                color: colors.get(&latest.account_id).cloned().unwrap_or_else(|| "#1D6BF3".into()),
                 from: latest.from.clone(),
                 who,
                 count: v.len(),
@@ -870,6 +870,7 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
 
     let date = short_time(row.date);
     let color = row.color.clone();
+    let wire_color = row.color.clone();
     let account_title = app.account(&row.account_id).map(|a| a.email).unwrap_or_default();
     view! {
         <div class="row-wrap" style=format!("transform:translateY({top}px)") role="listitem">
@@ -881,6 +882,7 @@ fn MessageRow(top: f64, row: Row) -> impl IntoView {
             </div>
             <a class="row" href=href
                class:unread=row.unread class:open=move || is_open.get() class:settle=move || settling.get()
+               style:--wire-c=wire_color
                style:transform=move || { let d = dx.get(); if d == 0.0 { String::new() } else { format!("translateX({d}px)") } }
                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up on:click=on_click
                aria-current=move || is_open.get().then_some("true")

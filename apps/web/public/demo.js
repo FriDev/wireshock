@@ -79,7 +79,7 @@ const inviteOut = (i) => ({ ...clone(i), url: `${ORIGIN}/#/signup?invite=${i.cod
 function usage() {
   return { plan: USER.plan, limits: clone(LIMITS), accounts: accounts.size, cache_bytes: [...bodies.keys()].length * 38 * 1024 };
 }
-const COLORS = ["#6D5CFF", "#10B981", "#F59E0B", "#EF4444", "#3B82F6", "#EC4899", "#14B8A6", "#8B5CF6"];
+const COLORS = ["#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899", "#14B8A6", "#8B5CF6"];
 
 const ACC_F = ["id", "email", "display_name", "color", "provider", "protocol", "auth_kind", "incoming", "outgoing", "username", "status", "notify", "signature", "sort_order", "last_sync_at", "created_at"];
 const FOL_F = ["id", "account_id", "path", "name", "delimiter", "role", "unread", "total", "selectable"];
@@ -115,10 +115,10 @@ function recount(fid) {
 // ---------------------------------------------------------------------------
 
 const ACCS = {
-  work: { id: "acc_demo_work", email: "alex.rivera@kestrelworks.example", display_name: "Alex Rivera", color: "#6D5CFF", provider: "other", protocol: "imap", auth_kind: "password",
+  work: { id: "acc_demo_work", email: "alex.rivera@kestrelworks.example", display_name: "Alex Rivera", color: "#1D6BF3", provider: "other", protocol: "imap", auth_kind: "password",
     incoming: { host: "imap.kestrelworks.example", port: 993, security: "tls" }, outgoing: { host: "smtp.kestrelworks.example", port: 465, security: "tls" },
     notify: "people", signature: "Alex Rivera\nSenior Product Designer · Kestrel Works", custom: ["Clients"] },
-  personal: { id: "acc_demo_personal", email: "alex.rivera.demo@gmail.com", display_name: "Alex Rivera", color: "#10B981", provider: "gmail", protocol: "imap", auth_kind: "gmail_oauth",
+  personal: { id: "acc_demo_personal", email: "alex.rivera.demo@gmail.com", display_name: "Alex Rivera", color: "#06B6D4", provider: "gmail", protocol: "imap", auth_kind: "gmail_oauth",
     incoming: { host: "imap.gmail.com", port: 993, security: "tls" }, outgoing: { host: "smtp.gmail.com", port: 465, security: "tls" },
     notify: "all", signature: null, custom: ["Receipts", "Travel"] },
   studio: { id: "acc_demo_studio", email: "alex@fernhillstudio.example", display_name: "Alex · Fernhill Studio", color: "#F59E0B", provider: "other", protocol: "imap", auth_kind: "password",
