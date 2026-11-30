@@ -14,6 +14,12 @@ extern "C" {
     pub fn is_local_host() -> bool;
     #[wasm_bindgen(catch, js_name = api)]
     pub async fn api_raw(method: &str, path: &str, body: Option<String>) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = streamSearch)]
+    pub async fn stream_search(
+        path: &str,
+        controller: &web_sys::AbortController,
+        on_update: &Closure<dyn FnMut(String)>,
+    ) -> Result<(), JsValue>;
     #[wasm_bindgen(catch, js_name = downloadAttachment)]
     pub async fn download_attachment(message_id: f64, part_id: &str, filename: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = saveText)]

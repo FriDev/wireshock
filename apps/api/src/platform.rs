@@ -281,13 +281,31 @@ pub fn to_worker(r: CoreResponse) -> worker::Response {
             let _ = headers.append(k.as_str(), v);
         }
     }
-    worker::Response::from_bytes(r.body)
-        .map(|resp| resp.with_status(r.status).with_headers(headers))
+    let response = match r.stream {
+        Some(stream) => {
+            use futures_util::TryStreamExt;
+            worker::Response::from_stream(stream.map_err(|e| worker::Error::RustError(e.to_string())))
+        }
+        None => worker::Response::from_bytes(r.body),
+    };
+    response.map(|resp| resp.with_status(r.status).with_headers(headers))
         .unwrap_or_else(|_| worker::Response::empty().unwrap().with_status(500))
 }
 
 pub async fn from_worker(mut r: worker::Response) -> CoreResponse {
-    let mut out = CoreResponse::new(r.status_code(), r.bytes().await.unwrap_or_default());
+    #[cfg(target_arch = "wasm32")]
+    use futures_util::TryStreamExt;
+    let mut out = CoreResponse::new(r.status_code(), Vec::new());
+    #[cfg(target_arch = "wasm32")]
+    if r.headers().get("content-type").ok().flatten().as_deref() == Some(wireshock_backend::http::EVENT_STREAM) {
+        if let Ok(stream) = r.stream() {
+            out.stream = Some(Box::pin(stream.map_err(|e| io::Error::other(e.to_string()))));
+        }
+    } else {
+        out.body = r.bytes().await.unwrap_or_default();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    { out.body = r.bytes().await.unwrap_or_default(); }
     for (k, v) in r.headers().entries() {
         out.append_header(&k, &v);
     }

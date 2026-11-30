@@ -88,11 +88,18 @@ pub enum Upgrade {
     Events { user_id: String },
 }
 
-#[derive(Debug, Clone)]
+#[cfg(target_arch = "wasm32")]
+pub type ResponseStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Vec<u8>>>>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type ResponseStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send>>;
+
+pub const EVENT_STREAM: &str = "text/event-stream";
+
 pub struct Response {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+    pub stream: Option<ResponseStream>,
     /// Set only for `/api/events`: the adapter performs the upgrade.
     pub upgrade: Option<Upgrade>,
 }
@@ -103,6 +110,7 @@ impl Response {
             status,
             headers: HeaderMap::new(),
             body,
+            stream: None,
             upgrade: None,
         }
     }

@@ -14,7 +14,7 @@ use super::search;
 use super::store::{FolderRow, MsgRow, SqlResult};
 use super::TenantCtx;
 use crate::error::{ApiErr, ApiResult};
-use crate::http::Response;
+use crate::http::{Response, EVENT_STREAM};
 use crate::platform::SqlValue as V;
 use crate::sync::{self, session, SyncError};
 use crate::util::now_ms;
@@ -276,17 +276,73 @@ pub fn thread(ctx: &TenantCtx, thread_id: &str) -> ApiResult<Thread> {
     })
 }
 
-pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<SearchResults> {
+fn search_text(q: &HashMap<String, String>) -> ApiResult<&str> {
     let text = q.get("q").map(String::as_str).unwrap_or("").trim();
     if text.len() > 2048 || text.chars().any(|c| c.is_control() && !c.is_whitespace()) {
         return Err(ApiErr::bad_request("Invalid search query"));
     }
+    Ok(text)
+}
+
+pub fn search_stream(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult<Response> {
+    search_text(q)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let q = q.clone();
+    let tenant = ctx.clone();
+    ctx.spawn(async move {
+        let send = |done, results| {
+            let json = serde_json::to_string(&SearchUpdate { done, results }).map_err(std::io::Error::other)?;
+            Ok(format!("data: {json}\n\n").into_bytes())
+        };
+        let publish = |results| { let _ = tx.try_send(send(false, results)); };
+        let search = search(&tenant, &q, Some(&publish));
+        let closed = tx.closed();
+        futures_util::pin_mut!(search, closed);
+        match futures_util::future::select(search, closed).await {
+            futures_util::future::Either::Left((result, _)) => {
+                let event = result.map_err(|e| std::io::Error::other(e.to_string())).and_then(|results| send(true, results));
+                let _ = tx.send(event).await;
+            }
+            futures_util::future::Either::Right(_) => {}
+        }
+    });
+    let mut response = Response::new(200, Vec::new());
+    response.set_header("content-type", EVENT_STREAM);
+    response.set_header("cache-control", "no-store, no-transform");
+    response.stream = Some(Box::pin(stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|event| (event, rx))
+    })));
+    Ok(response)
+}
+
+pub async fn search(
+    ctx: &TenantCtx,
+    q: &HashMap<String, String>,
+    publish: Option<&dyn Fn(SearchResults)>,
+) -> ApiResult<SearchResults> {
+    let text = search_text(q)?;
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
     let account_id = q.get("account_id").filter(|a| !a.is_empty()).map(String::as_str);
     let parsed = search::parse(text);
     let live = q.get("scope").is_some_and(|s| s == "server");
     let mut rows = vec![];
     let mut incomplete = false;
+    let cached = if let Some(publish) = publish {
+        let rows = search_cached(ctx, &parsed, account_id, limit).unwrap_or_default();
+        if !rows.is_empty() {
+            publish(search_snapshot(ctx, rows.clone(), limit, false));
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+    let publish_batch = |rows: &[MsgRow]| {
+        if let Some(publish) = publish {
+            let mut snapshot = rows.to_vec();
+            snapshot.extend(cached.iter().cloned());
+            publish(search_snapshot(ctx, snapshot, limit, false));
+        }
+    };
     if live && !text.is_empty() {
         let terms = search::imap_terms(text);
         let terms: Vec<_> = terms.iter().map(|(key, value)| (*key, value.as_str())).collect();
@@ -309,6 +365,7 @@ pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<S
             gmail_query: search::gmail_query(text),
             attachment: parsed.has_attachment,
             limit,
+            publish: publish.map(|_| &publish_batch as &dyn Fn(&[MsgRow])),
         };
         let accounts = ctx.store.account_rows()?.into_iter()
             .filter(|row| account_id.is_none_or(|id| id == row.id));
@@ -341,15 +398,19 @@ pub async fn search(ctx: &TenantCtx, q: &HashMap<String, String>) -> ApiResult<S
     if !live || incomplete {
         rows.extend(search_cached(ctx, &parsed, account_id, limit)?);
     }
+    Ok(search_snapshot(ctx, rows, limit, incomplete))
+}
+
+fn search_snapshot(ctx: &TenantCtx, mut rows: Vec<MsgRow>, limit: usize, incomplete: bool) -> SearchResults {
     rows.sort_by_key(|row| std::cmp::Reverse((row.date, row.id)));
     let mut seen = HashSet::new();
     rows.retain(|row| seen.insert(row.id));
     let mut rows = dedupe(ctx, rows);
     rows.truncate(limit);
-    Ok(SearchResults {
+    SearchResults {
         messages: rows.iter().map(MsgRow::summary).collect(),
         incomplete,
-    })
+    }
 }
 
 struct ImapSearch<'a> {
@@ -358,6 +419,7 @@ struct ImapSearch<'a> {
     gmail_query: String,
     attachment: Option<bool>,
     limit: usize,
+    publish: Option<&'a dyn Fn(&[MsgRow])>,
 }
 
 async fn search_account(
@@ -412,12 +474,17 @@ async fn search_account(
             let cap = if attachment.is_some() { limit.max(100) * 4 } else { limit };
             let mut count = 0;
             let newest: Vec<_> = uids.iter().rev().take(cap).copied().collect();
-            for batch in newest.chunks(50) {
+            let batch_size = if criteria.publish.is_some() { 20 } else { 50 };
+            for batch in newest.chunks(batch_size) {
                 let mut fetched = client.fetch_summaries(&wireshock_mail::imap::UidSet(batch.to_vec())).await?;
                 fetched.retain(|message| attachment.is_none_or(|want| want == message.has_attachments));
                 fetched.sort_by_key(|message| std::cmp::Reverse(message.uid));
                 fetched.truncate(limit - count);
-                let previews = sync::imap::fetch_previews(&mut client, &fetched).await;
+                let previews = if criteria.publish.is_some() {
+                    HashMap::new()
+                } else {
+                    sync::imap::fetch_previews(&mut client, &fetched).await
+                };
                 // Validate against the current row after the network awaits, since sync may
                 // have deleted the folder or replaced its UID namespace in the meantime.
                 let Some(current) = ctx.store.folder(folder.id)? else { return Ok(false) };
@@ -432,6 +499,7 @@ async fn search_account(
                         crate::p![validity, folder.id],
                     )?;
                 }
+                let count_before = count;
                 for message in fetched {
                     let new = sync::imap::to_new_msg(account, &folder, &message, previews.get(&message.uid), true);
                     let id = ctx.store.insert_search_hit(&new)?;
@@ -446,6 +514,9 @@ async fn search_account(
                         results.borrow_mut().push(hit);
                         count += 1;
                     }
+                }
+                if let Some(publish) = criteria.publish.filter(|_| count > count_before) {
+                    publish(&results.borrow());
                 }
                 if count >= limit {
                     return Ok(true);

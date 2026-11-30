@@ -135,7 +135,8 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let tid = percent_decode(tid);
             json(&messages::thread(&ctx, &tid)?)
         }
-        (Method::GET, ["search"]) => json(&messages::search(&ctx, q).await?),
+        (Method::GET, ["search"]) if q.get("stream").is_some_and(|s| s == "1") => messages::search_stream(&ctx, q),
+        (Method::GET, ["search"]) => json(&messages::search(&ctx, q, None).await?),
         (Method::POST, ["send"]) => {
             let s: SendRequest = req.json()?;
             json(&send::handle(&ctx, s).await?)

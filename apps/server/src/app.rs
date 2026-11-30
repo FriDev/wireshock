@@ -112,7 +112,8 @@ async fn healthz(State(shared): State<Arc<Shared>>) -> Response {
 }
 
 fn to_axum(r: wireshock_backend::Response) -> Response {
-    let mut resp = Response::new(Body::from(r.body));
+    let body = r.stream.map_or_else(|| Body::from(r.body), Body::from_stream);
+    let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     *resp.headers_mut() = r.headers;
     resp

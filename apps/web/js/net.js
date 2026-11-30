@@ -66,6 +66,49 @@ export async function api(method, path, body) {
   }
 }
 
+export async function streamSearch(path, controller, onUpdate) {
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    if (isDemo()) {
+      const m = await demo();
+      const result = await m.handle("GET", path, null);
+      if (result.status !== 200) throw new Error("Search failed");
+      onUpdate(JSON.stringify({ done: true, results: result.body }));
+      return;
+    }
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      headers: { Accept: "text/event-stream, application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error("Search failed");
+    if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      onUpdate(JSON.stringify({ done: true, results: await response.json() }));
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        pending += decoder.decode(value, { stream: !done });
+        let newline;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          if (line.startsWith("data: ")) onUpdate(line.slice(6));
+        }
+        if (done) break;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function downloadAttachment(messageId, partId, filename) {
   if (globalThis.__wsDemo) {
     const m = await demo();

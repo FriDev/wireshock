@@ -682,6 +682,13 @@ pub struct SearchResults {
     pub incomplete: bool,
 }
 
+/// A snapshot of matches from an in-progress or completed search.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchUpdate {
+    pub done: bool,
+    pub results: SearchResults,
+}
+
 // ---------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------
