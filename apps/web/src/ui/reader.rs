@@ -318,11 +318,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     </div>
                 </div>
                 <nav class="mobile-actions only-mobile" aria-label="Quick actions">
-                    <button aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}<span>"Archive"</span></button>
                     <button aria-label="Trash" on:click=move |_| act_on_open(app, MessageAction::Trash)>{icon("trash")}<span>"Trash"</span></button>
                     <button aria-label="Reply" class="primary" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}<span>"Reply"</span></button>
                     <button aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}<span>"All"</span></button>
                     <button aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}<span>"Forward"</span></button>
+                    <button aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}<span>"Archive"</span></button>
                 </nav>
             </div>
         </Show>

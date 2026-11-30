@@ -142,17 +142,17 @@ Aero Prism uses **three distinct glass tiers** so surfaces never turn muddy:
 - **Small Chips & Keycaps:** `6px–8px`
 - **Pills & Status Badges:** `999px` (full capsule)
 
-### Desktop App Shell (Floating 3-Island Canvas)
-- Outer canvas padding: `10px`, inter-island gap: `10px`.
-- Three independent frosted islands:
-  1. **Sidebar Island (`252px`):** Brand header + compact Sync status pill, gradient Prism Compose CTA (`#1D6BF3 → #06B6D4` with inner top specular rim), unified views, glowing-dot account wires, Everywhere folders, and Settings footer.
-  2. **Mail List Island (`388px–410px`):** Title + unread count, frosted search bar with `⌘K` keycap, smart sections (`Pinned`, `People`, `Notifications`, `Newsletters`), and message rows accented by a **3px luminous left-edge wire bar** in the account's color.
-  3. **Thread Reader Island (`1fr`):** Top bar with **frosted glass capsule action groups** (Archive, Trash, Move, Spam, Pin, Unread on the left; Reply, Reply All, Forward on the right), metadata pills, translucent collapsed message rows, elevated frosted open message card, and a crisp isolated canvas for rich HTML newsletters.
+### Desktop App Shell (Edge-to-Edge 3-Panel Glass Architecture)
+- Full-bleed viewport (`padding: 0; gap: 0;`) with zero outer gaps and square, seamless panel edges separated by crisp `1px` optical hairlines.
+- Progressive glass depth across the three panes over the atmospheric canvas:
+  1. **Sidebar Panel (`248px`, `--glass-side`):** Most translucent frosted layer (`0.50` light / `0.56` dark) letting the atmospheric mist/sapphire aura glow softly through the rail. Holds brand header, gradient Prism Compose CTA (`#1D6BF3 → #06B6D4`), unified views, glowing-dot account wires, Everywhere folders, and Settings footer.
+  2. **Mail List Panel (`392px`, `--glass-list`):** Medium frosted layer (`0.72` light / `0.70` dark) with title + unread count, frosted search bar, smart sections (`Pinned`, `People`, `Notifications`, `Newsletters`), and edge-to-edge message rows accented by a **3px luminous left-edge wire bar** in the account's color.
+  3. **Thread Reader Panel (`1fr`, `--glass-reader`):** Cleanest, highest-legibility frosted layer (`0.84` light / `0.80` dark) with flat glass action toolbar, metadata pills, translucent collapsed message rows, elevated frosted open message card, and a crisp isolated canvas for rich HTML newsletters.
 
-### Tablet & Mobile PWA (`<= 900px`)
-- Transitions seamlessly to full-bleed viewport layout with zero horizontal overflow and `viewport-fit=cover` + `env(safe-area-inset-*)` padding.
+### Tablet & Mobile PWA (`<= 1099px` / `<= 767px`)
+- Full-bleed edge-to-edge layout with zero horizontal overflow and `viewport-fit=cover` + `env(safe-area-inset-*)` padding.
 - Minimum `44×44px` touch targets, `16px` minimum input font-size on mobile to prevent iOS auto-zoom.
-- Glass slide-over navigation drawer, translucent sticky headers, swipe gestures, and a floating Prism gradient Compose FAB.
+- Glass slide-over navigation drawer, translucent sticky headers, swipe gestures, floating Prism gradient Compose FAB, and a bottom reader quick-action bar (`Trash`, `Reply`, `All`, `Forward`, `Archive` anchored on the far right for easy thumb reach).
 
 ---
 

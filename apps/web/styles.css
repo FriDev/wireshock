@@ -9,6 +9,9 @@
   --orb-3: radial-gradient(circle at 52% 94%, rgba(99, 102, 241, 0.14), transparent 48%);
 
   --glass: rgba(255, 255, 255, 0.70);
+  --glass-side: rgba(255, 255, 255, 0.50);
+  --glass-list: rgba(255, 255, 255, 0.72);
+  --glass-reader: rgba(255, 255, 255, 0.84);
   --glass-strong: rgba(255, 255, 255, 0.86);
   --glass-subtle: rgba(255, 255, 255, 0.46);
   --glass-border: rgba(255, 255, 255, 0.88);
@@ -76,6 +79,9 @@
   --orb-3: radial-gradient(circle at 50% 95%, rgba(6, 182, 212, 0.14), transparent 50%);
 
   --glass: rgba(16, 25, 44, 0.64);
+  --glass-side: rgba(11, 18, 34, 0.56);
+  --glass-list: rgba(15, 24, 42, 0.70);
+  --glass-reader: rgba(19, 30, 52, 0.80);
   --glass-strong: rgba(20, 32, 56, 0.82);
   --glass-subtle: rgba(255, 255, 255, 0.05);
   --glass-border: rgba(186, 224, 255, 0.16);
@@ -119,6 +125,9 @@
 @media (prefers-reduced-transparency: reduce) {
   :root {
     --glass: #ffffff;
+    --glass-side: #eef4fc;
+    --glass-list: #f7faff;
+    --glass-reader: #ffffff;
     --glass-strong: #ffffff;
     --glass-subtle: #eef3fb;
     --raised: #ffffff;
@@ -128,6 +137,9 @@
   }
   [data-theme="dark"] {
     --glass: #10192c;
+    --glass-side: #0b1222;
+    --glass-list: #0f182a;
+    --glass-reader: #131e34;
     --glass-strong: #15213a;
     --glass-subtle: #182540;
     --raised: #15213a;
@@ -3651,10 +3663,10 @@ textarea:focus {
   background-image: var(--orb-1), var(--orb-2), var(--orb-3), var(--canvas-bg);
 }
 
-/* Floating 3-island glass shell on desktop */
+/* Edge-to-edge regular 3-panel glass shell */
 .app {
-  padding: 10px calc(10px + var(--sar)) 10px calc(10px + var(--sal));
-  gap: 10px;
+  padding: 0 var(--sar) 0 var(--sal);
+  gap: 0;
 }
 
 .sidebar,
@@ -3662,17 +3674,27 @@ textarea:focus {
 .reader-pane,
 .settings.pane,
 .onboard.pane {
-  background: var(--glass);
   -webkit-backdrop-filter: var(--blur);
   backdrop-filter: var(--blur);
-  border: 1px solid var(--glass-border);
-  border-radius: var(--r-island);
-  box-shadow: var(--shadow-island);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 
-.sidebar,
+.sidebar {
+  background: var(--glass-side);
+  border-right: 1px solid var(--border);
+}
+
 .list-pane {
-  border-right: 1px solid var(--glass-border);
+  background: var(--glass-list);
+  border-right: 1px solid var(--border);
+}
+
+.reader-pane,
+.settings.pane,
+.onboard.pane {
+  background: var(--glass-reader);
 }
 
 /* Primary Prism gradient buttons & frosted secondary buttons */
@@ -3842,50 +3864,47 @@ textarea {
   color: #fbbf24;
 }
 
-/* Mail rows: translucent cards with 3px luminous account wire bar */
+/* Mail rows: clean edge-to-edge rows with luminous left account wire */
 .row {
   background: transparent;
-  margin: 2px 8px;
-  height: calc(100% - 4px);
-  padding: 12px 14px 0 24px;
-  border-radius: 13px;
-  border: 1px solid transparent;
-  transition: background-color 0.16s var(--ease), border-color 0.16s var(--ease), box-shadow 0.16s var(--ease);
+  margin: 0;
+  height: 100%;
+  padding: 13px 16px 0 22px;
+  border-radius: 0;
+  border: 0;
+  box-shadow: none;
+  transition: background-color 0.14s var(--ease);
 }
 .row::before {
   content: "";
   position: absolute;
-  left: 5px;
-  top: 13px;
-  bottom: 13px;
+  left: 0;
+  top: 0;
+  bottom: 0;
   width: 3px;
-  border-radius: 99px;
+  border-radius: 0;
   background: var(--wire-c, var(--accent));
-  opacity: 0.55;
-  transition: opacity 0.16s var(--ease), box-shadow 0.16s var(--ease);
+  opacity: 0.45;
+  transition: opacity 0.14s var(--ease);
 }
 .row.unread::before,
 .row.open::before {
   opacity: 1;
-  box-shadow: 0 0 8px color-mix(in srgb, var(--wire-c, var(--accent)) 50%, transparent);
 }
 .row::after {
   left: 72px;
-  right: 12px;
-  opacity: 0.45;
+  right: 0;
+  opacity: 0.55;
 }
 .row:hover {
-  background: var(--glass-subtle);
-  border-color: var(--border);
+  background: var(--accent-softer);
 }
 .row.open {
   background: var(--accent-soft);
-  border-color: var(--glass-border);
-  box-shadow: var(--glass-inset);
 }
 .row-unread {
-  left: 12px;
-  top: 28px;
+  left: 9px;
+  top: 29px;
   width: 6px;
   height: 6px;
 }
@@ -3894,33 +3913,33 @@ textarea {
   box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 [data-density="compact"] .row {
-  padding-top: 9px;
+  padding-top: 10px;
 }
 [data-density="compact"] .row::before {
-  top: 9px;
-  bottom: 9px;
+  top: 0;
+  bottom: 0;
 }
 [data-density="compact"] .row-unread {
-  top: 22px;
+  top: 23px;
 }
 
-/* Reader floating glass capsule toolbars & elevated thread cards */
+/* Reader clean glass toolbar & elevated thread cards */
 .reader-bar {
   padding: calc(12px + var(--sat)) 18px 11px;
   border-bottom: 1px solid var(--border);
-  background: var(--glass-subtle);
+  background: transparent;
 }
 .bar-group {
-  padding: 3px;
-  border-radius: 12px;
-  background: var(--glass-subtle);
-  border: 1px solid var(--border);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
   gap: 2px;
 }
 .bar-group + .bar-group {
   border-left: 1px solid var(--border);
-  padding-left: 3px;
-  margin-left: 6px;
+  padding-left: 8px;
+  margin-left: 4px;
 }
 .tag {
   background: var(--glass-subtle);
@@ -4000,19 +4019,15 @@ textarea {
   color: #1558d6;
 }
 
-/* Tablet breakpoint: 2 floating glass islands + frosted drawer + Prism FAB */
+/* Tablet breakpoint: edge-to-edge 2-panel glass + frosted drawer + Prism FAB */
 @media (max-width: 1099px) {
-  .app {
-    padding: 8px calc(8px + var(--sar)) 8px calc(8px + var(--sal));
-    gap: 8px;
-  }
   .sidebar {
-    border-radius: 0 22px 22px 0;
+    border-radius: 0;
     background: var(--glass-strong);
     -webkit-backdrop-filter: blur(32px) saturate(185%);
     backdrop-filter: blur(32px) saturate(185%);
     border: 0;
-    border-right: 1px solid var(--glass-border);
+    border-right: 1px solid var(--border);
   }
   .fab {
     background: linear-gradient(135deg, #1d6bf3 0%, #06b6d4 100%);
@@ -4027,37 +4042,23 @@ textarea {
 
 /* Mobile breakpoint: full-bleed seamless glass panes */
 @media (max-width: 767px) {
-  .app {
-    padding: 0 var(--sar) 0 var(--sal);
-    gap: 0;
-  }
-  .list-pane,
-  .reader-pane,
-  .settings.pane,
-  .onboard.pane {
-    border-radius: 0;
-    border: 0;
-    box-shadow: none;
+  .list-pane {
+    border-right: 0;
   }
   .row {
-    margin: 2px 6px;
-    padding-left: 22px;
-    padding-right: 12px;
-  }
-  .bar-group {
-    background: transparent;
-    border: 0;
-    padding: 0;
+    padding-left: 20px;
+    padding-right: 14px;
   }
   .bar-group + .bar-group {
     border-left: 0;
+    padding-left: 0;
     margin-left: 0;
   }
   .mobile-actions {
     background: var(--glass-strong);
     -webkit-backdrop-filter: var(--blur);
     backdrop-filter: var(--blur);
-    border-top: 1px solid var(--glass-border);
+    border-top: 1px solid var(--border);
   }
   .compose {
     border-radius: 0;
@@ -4068,10 +4069,8 @@ textarea {
 @media (pointer: coarse) {
   .row:hover {
     background: transparent;
-    border-color: transparent;
   }
   .row.open {
     background: var(--accent-soft);
-    border-color: var(--glass-border);
   }
 }
