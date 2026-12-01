@@ -550,8 +550,14 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   `;
   const body = doc.body ? doc.body.innerHTML : "";
   const headStyles = Array.from(doc.head ? doc.head.querySelectorAll("style") : []).map((s) => s.outerHTML).join("");
-  const bodyAttrs = doc.body ? Array.from(doc.body.attributes).filter((a) => ["bgcolor", "style", "class", "text", "link"].includes(a.name)).map((a) => `${a.name}="${a.value.replace(/"/g, "&quot;")}"`).join(" ") : "";
-  const srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${scheme}"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style>${headStyles}</head><body ${bodyAttrs}>${body}</body></html>`;
+  const copyAttrs = (element, names) => Array.from(element.attributes)
+    .filter((attr) => names.includes(attr.name))
+    .map((attr) => ` ${attr.name}="${attr.value.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`)
+    .join("");
+  // Sender styles can target IDs and classes on the document's root or body.
+  const htmlAttrs = copyAttrs(doc.documentElement, ["class", "id"]);
+  const bodyAttrs = copyAttrs(doc.body, ["bgcolor", "style", "class", "id", "text", "link"]);
+  const srcdoc = `<!doctype html><html${htmlAttrs}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="${scheme}"><meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="referrer" content="no-referrer"><base target="_blank"><style>${base}</style>${headStyles}</head><body${bodyAttrs}>${body}</body></html>`;
   const result = { srcdoc, remote, paper: dark && designed };
   if (SRCDOC_CACHE.size >= SRCDOC_CACHE_MAX) {
     SRCDOC_CACHE.delete(SRCDOC_CACHE.keys().next().value);

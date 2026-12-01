@@ -3694,13 +3694,13 @@ textarea:focus {
     margin-left: 0;
   }
   .reader-scroll {
-    padding: 18px 16px calc(92px + var(--sab));
+    padding: 12px 8px calc(92px + var(--sab));
   }
   .reader-subject {
     font-size: 21px;
   }
   .tmsg-body {
-    padding: 2px 14px 16px;
+    padding: 2px 8px 12px;
   }
   .tmsg.expanded .tmsg-head {
     padding: 14px 14px 8px;
@@ -4386,6 +4386,9 @@ textarea {
 
 /* Mobile breakpoint: full-bleed seamless glass panes */
 @media (max-width: 767px) {
+  .html-wrap.paper {
+    padding: 4px;
+  }
   .list-pane {
     border-right: 0;
   }
