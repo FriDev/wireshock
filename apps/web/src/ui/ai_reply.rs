@@ -121,7 +121,10 @@ pub(super) fn DraftAssistant(
         } else {
             None
         };
-        let context = (!is_reply).then(|| context.get_untracked());
+        let context = context.with_untracked(|notes| {
+            let notes = notes.trim();
+            (!notes.is_empty()).then(|| notes.to_owned())
+        });
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -162,32 +165,67 @@ pub(super) fn DraftAssistant(
                     }.into_any(),
                     Some(Ok(items)) => {
                         let choices = items.clone();
+                        let show_provider = items.len() > 1;
+                        let picker = NodeRef::<html::Details>::new();
+                        let summary = NodeRef::<html::Summary>::new();
+                        let choose_model = Callback::new(move |value| {
+                            choose.run(value);
+                            if let Some(details) = picker.get_untracked() {
+                                let _ = details.remove_attribute("open");
+                            }
+                            if let Some(summary) = summary.get_untracked() {
+                                let _ = summary.focus();
+                            }
+                        });
                         view! {
-                            <label for="compose-ai-provider">"Provider"</label>
-                            <select id="compose-ai-provider" disabled=move || busy.get()
-                                prop:value=move || active().map(|p| p.id).unwrap_or_default()
-                                on:change=move |ev| {
-                                    let id = event_target_value(&ev);
-                                    let fallback = choices.iter().find(|p| p.id == id).map(|p| p.model.clone()).unwrap_or_default();
-                                    selected.set(id.clone());
-                                    choice.set(Some((id, fallback)));
-                                    error.set(None);
-                                }>
-                                {items.into_iter().map(|provider| view! {
-                                    <option value=provider.id>{provider.name}</option>
-                                }).collect_view()}
-                            </select>
-                            <ModelPicker catalog refresh model choose busy label="Model" />
-                            {(!is_reply).then(|| view! {
-                                <label for="compose-ai-context">"What should the email say?"</label>
-                                <textarea id="compose-ai-context" rows="3" maxlength="8000" disabled=move || busy.get()
-                                    placeholder="Include the purpose, key details, and tone."
-                                    prop:value=move || context.get()
-                                    on:input=move |ev| context.set(event_target_value(&ev)) />
-                            })}
+                            <details class="compose-ai-models" node_ref=picker>
+                                <summary node_ref=summary>
+                                    {move || {
+                                        let provider = active().map(|p| p.name).unwrap_or_default();
+                                        let model = model.get();
+                                        let model = if model.is_empty() { "Choose a model" } else { &model };
+                                        format!("{provider} · {model}")
+                                    }}
+                                </summary>
+                                <div class="compose-ai-model-panel">
+                                    {show_provider.then(|| view! {
+                                        <div class="compose-ai-provider-row">
+                                            <label for="compose-ai-provider">"Provider"</label>
+                                            <select id="compose-ai-provider" disabled=move || busy.get()
+                                                prop:value=move || active().map(|p| p.id).unwrap_or_default()
+                                                on:change=move |ev| {
+                                                    let id = event_target_value(&ev);
+                                                    let fallback = choices.iter().find(|p| p.id == id).map(|p| p.model.clone()).unwrap_or_default();
+                                                    selected.set(id.clone());
+                                                    choice.set(Some((id, fallback)));
+                                                    error.set(None);
+                                                }>
+                                                {items.into_iter().map(|provider| view! {
+                                                    <option value=provider.id>{provider.name}</option>
+                                                }).collect_view()}
+                                            </select>
+                                        </div>
+                                    })}
+                                    <ModelPicker catalog refresh model choose busy label="Model" search_choose=choose_model />
+                                </div>
+                            </details>
+                            <label for="compose-ai-context">
+                                {if is_reply { "Additional context (optional)" } else { "What should the email say?" }}
+                            </label>
+                            <textarea id="compose-ai-context" rows="2" maxlength="8000" disabled=move || busy.get()
+                                placeholder=if is_reply { "Add details, talking points, or a preferred tone." }
+                                    else { "Include the purpose, key details, and tone." }
+                                prop:value=move || context.get()
+                                on:input=move |ev| context.set(event_target_value(&ev)) />
                             <p>{move || active().map(|p| {
                                 let host = p.endpoint.strip_prefix("https://").unwrap_or(&p.endpoint).split('/').next().unwrap_or_default();
-                                let details = if is_reply { "recent thread text" } else { "your notes" };
+                                let details = if !is_reply {
+                                    "your notes"
+                                } else if context.with(|notes| notes.trim().is_empty()) {
+                                    "recent thread text"
+                                } else {
+                                    "recent thread text and your notes"
+                                };
                                 format!("Generating shares {details} with {host}.")
                             })}</p>
                             <div class="assistant-row">
@@ -410,36 +448,106 @@ pub(super) fn ModelPicker(
     choose: Callback<String>,
     busy: RwSignal<bool>,
     label: &'static str,
+    #[prop(optional)] search_choose: Option<Callback<String>>,
 ) -> impl IntoView {
     view! {
         <div class="ai-model-picker">
-            <div class="assistant-row">
-                <label for="ai-reply-model">{label}</label>
-                <button type="button" class="icon-btn" title="Refresh models" aria-label="Refresh models"
-                    disabled=move || busy.get()
-                    on:click=move |_| refresh.update(|n| *n += 1)>{super::icon("refresh")}</button>
-            </div>
-            {move || match catalog.get() {
-                Some(Ok(options)) if !options.is_empty() => view! {
-                    <ModelOptions options model choose busy />
-                }.into_any(),
-                result => {
-                    let text = match result {
-                        None => "Loading models…".to_string(),
-                        Some(Ok(_)) => "Your provider returned no compatible models. Enter a model ID.".into(),
-                        Some(Err(err)) => format!("{} Enter a model ID or refresh the list.", err.message()),
-                    };
-                    view! {
-                        <p role="status">{text}</p>
-                        <input id="ai-reply-model" type="text" maxlength="200" autocomplete="off" spellcheck="false"
-                            placeholder="Model ID" disabled=move || busy.get()
-                            prop:value=move || model.get()
-                            on:input=move |ev| choose.run(event_target_value(&ev))/>
-                    }.into_any()
+            {move || {
+                let result = catalog.get();
+                let refresh_button = view! {
+                    <button type="button" class="icon-btn" title="Refresh models" aria-label="Refresh models"
+                        disabled=move || busy.get()
+                        on:click=move |_| refresh.update(|n| *n += 1)>{super::icon("refresh")}</button>
+                };
+                if let (Some(choose), Some(Ok(options))) = (search_choose, &result) {
+                    if !options.is_empty() {
+                        return view! {
+                            <SearchableModels options=options.clone() model choose busy
+                                refresh_button=refresh_button.into_any() />
+                        }.into_any();
+                    }
+                }
+                view! {
+                    <div class="assistant-row">
+                        <label for="ai-reply-model">{label}</label>
+                        {refresh_button}
+                    </div>
+                    {match result {
+                        Some(Ok(options)) if !options.is_empty() => view! {
+                            <ModelOptions options model choose busy />
+                        }.into_any(),
+                        result => {
+                            let text = match result {
+                                None => "Loading models…".to_string(),
+                                Some(Ok(_)) => "Your provider returned no compatible models. Enter a model ID.".into(),
+                                Some(Err(err)) => format!("{} Enter a model ID or refresh the list.", err.message()),
+                            };
+                            view! {
+                                <p role="status">{text}</p>
+                                <input id="ai-reply-model" type="text" maxlength="200" autocomplete="off" spellcheck="false"
+                                    placeholder="Model ID" disabled=move || busy.get()
+                                    prop:value=move || model.get()
+                                    on:input=move |ev| choose.run(event_target_value(&ev)) />
+                            }.into_any()
+                        }
+                    }}
+                }.into_any()
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn SearchableModels(
+    options: Vec<ReplyModel>,
+    model: Signal<String>,
+    choose: Callback<String>,
+    busy: RwSignal<bool>,
+    refresh_button: AnyView,
+) -> impl IntoView {
+    let options = StoredValue::new(options);
+    let query = RwSignal::new(String::new());
+    view! {
+        <div class="compose-ai-model-search">
+            <input type="search" aria-label="Search models" placeholder="Search models"
+                autocomplete="off" spellcheck="false" disabled=move || busy.get()
+                on:input=move |ev| query.set(event_target_value(&ev).trim().to_lowercase()) />
+            {refresh_button}
+        </div>
+        <div class="compose-ai-model-results" role="group" aria-label="Available models">
+            {move || {
+                let query = query.get();
+                let matches = options.with_value(|all| all.iter().filter(|option| model_matches(option, &query))
+                    .map(|option| {
+                        let id = option.id.clone();
+                        let label = model_label(option);
+                        let value = id.clone();
+                        view! {
+                            <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                                aria-pressed=move || (model.get() == id).to_string()
+                                on:click=move |_| choose.run(value.clone())>{label}</button>
+                        }
+                    }).collect_view());
+                if matches.is_empty() {
+                    view! { <p role="status">"No matching models."</p> }.into_any()
+                } else {
+                    matches.into_any()
                 }
             }}
         </div>
     }
+}
+
+fn model_matches(option: &ReplyModel, query: &str) -> bool {
+    query.is_empty()
+        || option.id.to_lowercase().contains(query)
+        || option.name.as_ref().is_some_and(|name| name.to_lowercase().contains(query))
+}
+
+fn model_label(option: &ReplyModel) -> String {
+    option.name.as_ref().filter(|name| **name != option.id)
+        .map(|name| format!("{name} · {}", option.id))
+        .unwrap_or_else(|| option.id.clone())
 }
 
 #[component]
@@ -467,15 +575,11 @@ fn ModelOptions(
                 options.with_value(|all| {
                     let custom = (!current.is_empty() && !all.iter().any(|option| option.id == current))
                         .then(|| view! { <option value=current.clone() selected>{current.clone()}</option> });
-                    let visible = all.iter().filter(|option| option.id == current || q.is_empty()
-                        || option.id.to_lowercase().contains(&q)
-                        || option.name.as_ref().is_some_and(|name| name.to_lowercase().contains(&q)))
+                    let visible = all.iter().filter(|option| option.id == current || model_matches(option, &q))
                         .map(|option| {
                             let id = option.id.clone();
                             let selected = id == current;
-                            let label = option.name.as_ref().filter(|name| **name != id)
-                                .map(|name| format!("{name} · {id}"))
-                                .unwrap_or_else(|| id.clone());
+                            let label = model_label(option);
                             view! { <option value=id selected=selected>{label}</option> }
                         }).collect_view();
                     (custom, visible)

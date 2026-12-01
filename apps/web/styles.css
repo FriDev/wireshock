@@ -5905,6 +5905,62 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.compose-ai-models > summary {
+  padding: 8px;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.compose-ai-model-panel {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+}
+
+.compose-ai-provider-row,
+.compose-ai-model-search {
+  display: grid;
+  align-items: center;
+  gap: 8px;
+}
+
+.compose-ai-provider-row {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.compose-ai-model-search {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.compose-ai-model-results {
+  display: grid;
+  max-height: 150px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+
+.compose-ai-model-results > .btn {
+  justify-content: flex-start;
+  min-width: 0;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.compose-ai-model-results > .btn[aria-pressed="true"] {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.compose-ai-model-results > p {
+  padding: 8px;
+}
+
 .compose-ai-preview {
   display: grid;
   gap: 8px;
@@ -5959,6 +6015,7 @@ textarea {
   .ai-settings-card select,
   .compose-ai button,
   .compose-ai select,
+  .compose-ai-models > summary,
   .compose-fullscreen-toggle.icon-btn {
     min-width: 44px;
     min-height: 44px;
