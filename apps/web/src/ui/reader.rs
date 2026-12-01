@@ -410,6 +410,8 @@ fn Conversation(id: MessageId) -> impl IntoView {
     let in_spam = Memo::new(move |_| head_role.get() == FolderRole::Spam);
     let in_archived = Memo::new(move |_| matches!(head_role.get(), FolderRole::Archive | FolderRole::All | FolderRole::Trash | FolderRole::Spam));
     let cat_open = RwSignal::new(false);
+    let cat_trigger = NodeRef::<leptos::html::Button>::new();
+    let tags_open = RwSignal::new(false);
     let cat_remember = RwSignal::new(true);
     let light_email = RwSignal::new(false);
     let prev_id = Memo::new(move |_| super::list::ctx().neighbor(id, -1));
@@ -609,7 +611,8 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         <h2 class="reader-subject">{move || head.get().map(|h| if h.subject.trim().is_empty() { "(no subject)".to_string() } else { h.subject }).unwrap_or_default()}</h2>
                         <div class="reader-tags">
                             <Show when=move || !app.demo.get()>
-                                <super::tags::TagPicker ids=Signal::derive(move || thread.with(|messages| messages.iter().map(|message| message.id).collect())) show_chips=true />
+                                <super::tags::TagPicker ids=Signal::derive(move || thread.with(|messages| messages.iter().map(|message| message.id).collect()))
+                                    show_chips=true expanded=tags_open close_on_open=cat_open />
                             </Show>
                             {move || account.get().map(|a| view! { <span class="tag">{dot(a.color.clone())}{a.email.clone()}</span> })}
                             {move || head.get().map(|h| {
@@ -624,10 +627,21 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                     Category::Unsorted | Category::Custom(_) => "",
                                 };
                                 view! {
-                                    <span class="pop-anchor">
-                                        <button type="button" class=format!("tag tag-cat {c}") title="Change Smart Inbox category"
+                                    <span class="pop-anchor" on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                        if ev.key() == "Escape" && cat_open.get_untracked() {
+                                            ev.stop_propagation();
+                                            cat_open.set(false);
+                                            if let Some(trigger) = cat_trigger.get_untracked() {
+                                                let _ = trigger.focus();
+                                            }
+                                        }
+                                    }>
+                                        <button type="button" node_ref=cat_trigger class=format!("tag tag-cat {c}") title="Change Smart Inbox category"
                                             aria-haspopup="menu" aria-expanded=move || cat_open.get().to_string()
-                                            on:click=move |_| cat_open.update(|o| *o = !*o)>
+                                            on:click=move |_| {
+                                                tags_open.set(false);
+                                                cat_open.update(|o| *o = !*o);
+                                            }>
                                             <span>{l}</span>{icon("chevron-down")}
                                         </button>
                                         <Show when=move || cat_open.get()>

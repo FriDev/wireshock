@@ -288,10 +288,12 @@ fn TagChip(tag: MailTag, #[prop(optional)] is_draft: bool) -> impl IntoView {
 pub(super) fn TagPicker(
     ids: Signal<Vec<MessageId>>,
     #[prop(optional)] show_chips: bool,
+    #[prop(optional)] expanded: Option<RwSignal<bool>>,
+    #[prop(optional)] close_on_open: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let app = app();
     let busy = RwSignal::new(false);
-    let open = RwSignal::new(false);
+    let open = expanded.unwrap_or_else(|| RwSignal::new(false));
     let trigger = NodeRef::<html::Button>::new();
     let tags = Memo::new(move |_| app.settings.with(|s| s.tags.tags.clone()));
     let counts = Memo::new(move |_| {
@@ -339,7 +341,12 @@ pub(super) fn TagPicker(
                 <button type="button" node_ref=trigger class=if show_chips { "btn sm mail-tag-trigger" } else { "icon-btn sm mail-tag-trigger" }
                     aria-label="Tag emails" title="Tag emails" aria-expanded=move || open.get().to_string()
                     disabled=move || ids.with(|ids| ids.is_empty())
-                    on:click=move |_| open.update(|open| *open = !*open)>
+                    on:click=move |_| {
+                        if !open.get_untracked() {
+                            if let Some(other) = close_on_open { other.set(false); }
+                        }
+                        open.update(|open| *open = !*open);
+                    }>
                     {icon("tag")}{show_chips.then_some("Tags")}
                 </button>
                 <Show when=move || open.get()>

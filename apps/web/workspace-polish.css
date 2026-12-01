@@ -164,8 +164,72 @@
   overflow-wrap: anywhere;
 }
 
-.reader-tags > .tag {
-  max-width: 100%;
+.reader-tags,
+.thread-mail-tags {
+  --reader-chip-height: 32px;
+  --reader-chip-gap: 8px;
+  position: relative;
+}
+
+.reader-tags {
+  align-items: center;
+  gap: var(--reader-chip-gap);
+}
+
+.reader-tags .mail-tag-picker,
+.thread-mail-tags .mail-tag-picker {
+  gap: var(--reader-chip-gap);
+  max-inline-size: 100%;
+}
+
+.reader-tags .tag,
+.thread-mail-tags .tag,
+.reader-tags .mail-tag-trigger,
+.thread-mail-tags .mail-tag-trigger {
+  block-size: auto;
+  min-block-size: var(--reader-chip-height);
+  max-inline-size: 100%;
+  padding: 4px 10px;
+  gap: 6px;
+  border-radius: 999px;
+  font-size: 13px;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.reader-tags .mail-tag-trigger,
+.thread-mail-tags .mail-tag-trigger {
+  background: var(--glass-subtle);
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.reader-tags :is(.tag-cat, .mail-tag-trigger):hover,
+.thread-mail-tags .mail-tag-trigger:hover {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+  filter: none;
+}
+
+.reader-tags :is(.tag-cat, .mail-tag-trigger) .i,
+.thread-mail-tags .mail-tag-trigger .i {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.reader-tags :is(.pop-anchor, .mail-tag-control),
+.thread-mail-tags .mail-tag-control {
+  position: static;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.reader-tags :is(.cat-pop, .mail-tag-pop),
+.thread-mail-tags .mail-tag-pop {
+  inset-inline: 0 auto;
+  inline-size: min(260px, 100%);
 }
 
 .reader-subject {
@@ -281,6 +345,11 @@
 }
 
 @media (max-width: 850px), (pointer: coarse) {
+  .reader-tags,
+  .thread-mail-tags {
+    --reader-chip-height: 44px;
+  }
+
   .list-head .icon-btn,
   .list-head .btn,
   .bulk-actions .icon-btn,
@@ -303,6 +372,11 @@
   .toasts button {
     min-height: 44px;
     min-width: 44px;
+    touch-action: manipulation;
+  }
+
+  .archive-filter {
+    min-block-size: 44px;
     touch-action: manipulation;
   }
 
@@ -399,16 +473,25 @@
     padding-inline: max(6px, var(--sal)) max(6px, var(--sar));
   }
 
+  .reader-bar[role="toolbar"] {
+    justify-content: space-between;
+    column-gap: 0;
+  }
+
+  .reader-bar[role="toolbar"] .bar-group:not(.hide-mobile) {
+    display: contents;
+  }
+
+  .reader-bar[role="toolbar"] .bar-spacer {
+    display: none;
+  }
+
   .reader-scroll {
     padding: 14px max(10px, var(--sar)) 20px max(10px, var(--sal));
   }
 
   .reader-head {
     padding-inline: 4px;
-  }
-
-  .reader-tags {
-    row-gap: 6px;
   }
 
   .mobile-actions.only-mobile {
@@ -468,6 +551,7 @@
   }
 
   .compose .compose-foot {
+    position: relative;
     gap: 0;
     padding: 4px 3px;
     justify-content: space-between;
@@ -482,10 +566,24 @@
     padding: 12px 16px;
   }
 
-  .compose .fmt .sig-menu {
-    inset-inline-start: auto;
-    inset-inline-end: -74px;
-    max-width: calc(100vw - 24px);
+  .compose .fmt > .pop-anchor,
+  .compose .send-group .split {
+    position: static;
+  }
+
+  .compose .fmt :is(.sig-menu, .link-pop),
+  .compose .compose-foot .schedule-menu {
+    max-inline-size: calc(100% - 16px);
+    max-block-size: min(320px, calc(var(--compose-viewport-height, 100dvh) / 2));
+    overflow-y: auto;
+  }
+
+  .compose .fmt :is(.sig-menu, .link-pop) {
+    inset-inline: 8px auto;
+  }
+
+  .compose .compose-foot .schedule-menu {
+    inset-inline: auto 8px;
   }
 
   .compose .schedule-menu .menu-custom input {
@@ -498,12 +596,6 @@
     width: 0;
     min-width: 0;
     text-overflow: ellipsis;
-  }
-
-  .compose .link-pop {
-    inset-inline-start: auto;
-    inset-inline-end: -88px;
-    max-width: calc(100vw - 24px);
   }
 
   .compose .link-pop input {
@@ -525,9 +617,22 @@
   }
 }
 
+@media (max-width: 367px) {
+  .reader-bar[role="toolbar"] {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(44px, 1fr));
+    justify-items: center;
+  }
+}
+
 @media (max-width: 359px) {
   .compose .compose-foot {
     flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .compose .send-group {
+    margin-inline-start: auto;
   }
 }
 
