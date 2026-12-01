@@ -9,7 +9,9 @@
 pub mod accounts;
 pub mod actions;
 pub mod api;
+pub mod assistant;
 pub mod messages;
+mod mcp;
 pub mod notify;
 pub mod schema;
 pub mod search;

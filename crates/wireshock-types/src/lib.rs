@@ -826,6 +826,31 @@ pub struct SaveDraftResponse {
     pub message: MessageSummary,
 }
 
+/// A plain-text message proposed by an assistant.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantMail {
+    pub account_id: AccountId,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssistantAction {
+    Send { mail: AssistantMail },
+    Schedule { mail: AssistantMail, send_at: UnixMs },
+    Delete { message: MessageSummary, permanent: bool },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantReview {
+    pub id: String,
+    pub provider: String,
+    pub expires_at: UnixMs,
+    pub action: AssistantAction,
+}
+
 /// `POST /api/accounts/:id/detect-signature`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DetectedSignature {

@@ -73,6 +73,9 @@ pub fn server_info(env: &Env) -> ServerInfo {
 }
 
 async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Response> {
+    if req.path == "/api/mcp" {
+        return mcp(env, tenants, req).await;
+    }
     check_csrf(&req, env)?;
     let path = req.path.clone();
     let rest = path.strip_prefix("/api/").unwrap_or("");
@@ -125,8 +128,8 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
     });
     if expected_owner.as_deref().is_some_and(|owner| owner != user_id)
         || (expected_owner.is_none()
-            && method == Method::POST
-            && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..]))
+            && ((method == Method::POST && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..]))
+                || (is_mutating(&method) && matches!(segs.as_slice(), ["assistant", ..]))))
     {
         return Err(ApiErr::unauthorized());
     }
@@ -162,10 +165,54 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
             r.upgrade = Some(Upgrade::Events { user_id, session_hash: authed.session_hash.clone() });
             return Ok(r);
         }
+        (&Method::GET, ["assistant", "connections"])
+        | (&Method::POST, ["assistant", "connections", _])
+        | (&Method::DELETE, ["assistant", "connections", _]) => {
+            let mut req = req;
+            req.headers.insert("x-assistant-generation", generation_header(authed.user.auth_generation)?);
+            forward(tenants, req, &user_id).await
+        }
+        (&Method::GET, ["assistant", "reviews"])
+        | (&Method::POST, ["assistant", "reviews", _, "approve"])
+        | (&Method::DELETE, ["assistant", "reviews", _]) => forward(tenants, req, &user_id).await,
         (_, [first, ..]) if is_tenant_route(first) => forward(tenants, req, &user_id).await,
         _ => return Err(ApiErr::not_found("Endpoint")),
     };
     finish(resp, Some(&authed))
+}
+
+fn generation_header(generation: i64) -> ApiResult<::http::HeaderValue> {
+    ::http::HeaderValue::from_str(&generation.to_string()).map_err(|e| ApiErr::internal(e.to_string()))
+}
+
+async fn mcp(env: &Env, tenants: &dyn Tenants, mut req: Request) -> ApiResult<Response> {
+    check_origin(&req, env)?;
+    if req.method != Method::POST {
+        let mut resp = Response::new(405, Vec::new());
+        resp.headers.insert(::http::header::ALLOW, ::http::HeaderValue::from_static("POST"));
+        return Ok(resp);
+    }
+    if req.body.len() > 128 * 1024 {
+        return Err(ApiErr::bad_request("AI request is too large"));
+    }
+    let authorization = req.header("authorization").ok_or_else(ApiErr::unauthorized)?;
+    let token = authorization.strip_prefix("Bearer ").ok_or_else(ApiErr::unauthorized)?;
+    let (owner, rest) = token.split_once('.').ok_or_else(ApiErr::unauthorized)?;
+    let (provider, secret) = rest.split_once('.').ok_or_else(ApiErr::unauthorized)?;
+    if owner.len() != 30 || !owner.starts_with("usr_")
+        || !owner[4..].bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        || !crate::tenant::assistant::PROVIDERS.contains(&provider)
+        || secret.len() != 43
+    {
+        return Err(ApiErr::unauthorized());
+    }
+    let user = env.db.user_by_id(owner).await?.ok_or_else(ApiErr::unauthorized)?;
+    req.headers.insert("x-assistant-generation", generation_header(user.auth_generation)?);
+    req.headers.remove(::http::header::COOKIE);
+    req.headers.remove("x-client-op-id");
+    let mut response = forward(tenants, req, owner).await;
+    response.headers.insert(::http::header::CACHE_CONTROL, ::http::HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 fn is_tenant_route(first: &str) -> bool {

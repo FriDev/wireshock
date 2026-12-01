@@ -1,3 +1,4 @@
+mod assistant;
 pub mod admin;
 pub mod auth;
 pub mod compose;

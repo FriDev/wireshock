@@ -895,6 +895,7 @@ pub fn MailList() -> impl IntoView {
                             </div>
                         }.into_any()
                     }}
+                    <super::assistant::AssistantToggle />
                     <button class="icon-btn only-mobile" aria-label="Search" on:click=move |_| {
                         search_open.set(true);
                         if let Some(el) = search_ref.get() { let _ = el.focus(); }

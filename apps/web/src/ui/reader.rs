@@ -377,6 +377,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         </Show>
                     </div>
                     <div class="bar-spacer"></div>
+                    <super::assistant::AssistantToggle />
                     <div class="bar-group hide-mobile">
                         <Show when=move || app.dark.get()>
                             <button type="button" class="icon-btn" class:on=move || light_email.get()

@@ -2,7 +2,7 @@
 
 use super::store::{SqlResult, Store};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -134,6 +134,25 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
         for stmt in V1 {
             store.exec(stmt, p![])?;
         }
+    }
+    if current < 2 {
+        store.exec(
+            "CREATE TABLE IF NOT EXISTS assistant_reviews (
+                id TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                action TEXT NOT NULL
+            )",
+            p![],
+        )?;
+        store.exec(
+            "CREATE TABLE IF NOT EXISTS assistant_connections (
+                provider TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL,
+                auth_generation INTEGER NOT NULL
+            )",
+            p![],
+        )?;
     }
     store.meta_set("schema_version", &SCHEMA_VERSION.to_string())
 }

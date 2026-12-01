@@ -1485,7 +1485,7 @@ impl Store {
     pub fn wipe(&self) -> SqlResult<()> {
         for t in [
             "messages_fts", "bodies", "messages", "folders", "accounts", "account_sync", "tombstones", "ops",
-            "scheduled", "push_subs",
+            "scheduled", "push_subs", "assistant_reviews", "assistant_connections",
         ] {
             self.exec(&format!("DELETE FROM {t}"), p![])?;
         }

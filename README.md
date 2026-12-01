@@ -21,6 +21,7 @@ A calm, fast, multi-account email client written in Rust. Use the hosted version
 - **Smart inbox.** Unified inbox across all your accounts, grouped into People, Notifications and Newsletters, with Pinned at the top.
 - **Real multi-account support.** Per-account colours, signatures and notification rules, a From picker when composing, and unified or per-account views.
 - **Fast and offline-first.** An installable PWA with a Rust/WebAssembly UI. The message list is virtualized and the app opens instantly from its local cache. Changes you make offline are queued and sent when you reconnect.
+- **AI assistant.** Connect an agent to search mail, draft replies, and archive messages. Review requests to send, schedule, or delete from the mailbox. See [AI setup](docs/AI.md).
 - **Notifications** on desktop and mobile. Smart mode notifies you only about mail from people.
 - **Keyboard-first** on desktop (`j`/`k`, `e`, `r`, `c`, `/`, `⌘K`). Swipe actions and pull-to-refresh on mobile.
 - **One-click encrypted backup** of your account logins, to move to another browser or device.

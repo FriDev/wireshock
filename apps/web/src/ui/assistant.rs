@@ -1,0 +1,363 @@
+use std::time::Duration;
+
+use leptos::html;
+use leptos::prelude::*;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+use wireshock_types::{AssistantAction, AssistantMail, AssistantReview};
+
+use super::icon;
+use crate::{api, js, state::app};
+
+const CLIENTS: &[(&str, &str)] = &[
+    ("claude-code", "Claude Code"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("cursor", "Cursor"),
+    ("grok-build", "Grok Build"),
+    ("google-adk", "Google ADK"),
+];
+
+#[derive(Clone, Copy)]
+pub struct AssistantOpen(pub RwSignal<bool>);
+
+#[derive(Clone, Deserialize)]
+struct Credential {
+    endpoint: String,
+    token: String,
+}
+
+#[component]
+pub fn AssistantToggle() -> impl IntoView {
+    let open = expect_context::<AssistantOpen>().0;
+    let app = app();
+    view! {
+        <Show when=move || !app.demo.get()>
+            <button type="button" class="icon-btn assistant-toggle" class:on=move || open.get()
+                aria-label="AI assistant" title="AI assistant" aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|value| *value = !*value)>
+                {icon("sparkles")}
+            </button>
+        </Show>
+    }
+}
+
+#[component]
+pub fn AssistantPanel() -> impl IntoView {
+    let open = expect_context::<AssistantOpen>().0;
+    let app = app();
+    let provider = RwSignal::new(CLIENTS[0].0.to_string());
+    let credential = RwSignal::new(None::<Credential>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let refresh = RwSignal::new(0);
+    let close_button = NodeRef::<html::Button>::new();
+    let previous_focus = StoredValue::new_local(
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.active_element()),
+    );
+    on_cleanup(move || {
+        if let Some(Some(element)) = previous_focus.try_get_value() {
+            if let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() {
+                let _ = element.focus();
+            }
+        }
+    });
+
+    let connections = LocalResource::new(move || {
+        refresh.track();
+        api::get::<Vec<String>>("/api/assistant/connections")
+    });
+    let review_poll = RwSignal::new(0);
+    if let Ok(timer) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || {
+            if !busy.get_untracked()
+                && web_sys::window()
+                    .and_then(|w| w.document())
+                    .is_some_and(|d| d.visibility_state() == web_sys::VisibilityState::Visible)
+            {
+                review_poll.update(|value| *value += 1);
+            }
+        },
+        Duration::from_secs(15),
+    ) {
+        on_cleanup(move || timer.clear());
+    }
+    let reviews = LocalResource::new(move || {
+        refresh.track();
+        review_poll.track();
+        api::get::<Vec<AssistantReview>>("/api/assistant/reviews")
+    });
+    Effect::new(move |_| {
+        if let Some(button) = close_button.get() {
+            let _ = button.focus();
+        }
+    });
+    let active = move || {
+        connections
+            .get()
+            .and_then(Result::ok)
+            .is_some_and(|connections| connections.contains(&provider.get()))
+    };
+
+    let create_key = move |_| {
+        let path = format!("/api/assistant/connections/{}", provider.get_untracked());
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let result = api::post::<_, Credential>(&path, &json!({})).await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(key) => {
+                    credential.set(Some(key));
+                    refresh.update(|value| *value += 1);
+                }
+                Err(err) => error.set(Some(err.message())),
+            }
+        });
+    };
+
+    let disconnect = move |_| {
+        let path = format!("/api/assistant/connections/{}", provider.get_untracked());
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let result = api::delete::<Value>(&path).await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    credential.set(None);
+                    refresh.update(|value| *value += 1);
+                }
+                Err(err) => error.set(Some(err.message())),
+            }
+        });
+    };
+
+    view! {
+        <aside class="assistant-panel" id="assistant-panel" aria-labelledby="assistant-title"
+            on:keydown=move |ev| {
+                ev.stop_propagation();
+                if ev.key() == "Escape" {
+                    ev.prevent_default();
+                    open.set(false);
+                }
+            }>
+            <header class="assistant-head">
+                {icon("sparkles")}
+                <h2 id="assistant-title">"AI assistant"</h2>
+                <button node_ref=close_button type="button" class="icon-btn" aria-label="Close AI assistant"
+                    on:click=move |_| open.set(false)>{icon("x")}</button>
+            </header>
+            <div class="assistant-body">
+                <section class="assistant-section" aria-labelledby="assistant-review-title">
+                    <div class="assistant-row">
+                        <h3 id="assistant-review-title">"Pending approvals"</h3>
+                        <button type="button" class="icon-btn" title="Refresh approvals" aria-label="Refresh approvals"
+                            disabled=move || busy.get() on:click=move |_| refresh.update(|value| *value += 1)>
+                            {icon("refresh")}
+                        </button>
+                    </div>
+                    {move || match reviews.get() {
+                        None => view! { <p role="status">"Loading approvals…"</p> }.into_any(),
+                        Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                        Some(Ok(items)) if items.is_empty() => view! {
+                            <p>"Requests to send, schedule, or delete mail will appear here for you to review."</p>
+                        }.into_any(),
+                        Some(Ok(items)) => view! {
+                            <For each=move || items.clone() key=|review| review.id.clone()
+                                children=move |review| view! { <ReviewCard review busy error refresh /> } />
+                        }.into_any(),
+                    }}
+                </section>
+                <section class="assistant-section" aria-labelledby="assistant-connect-title">
+                    <h3 id="assistant-connect-title">"Connect an agent"</h3>
+                    <p>"Connected agents can read and search mail, save drafts, and archive messages."</p>
+                    <label for="assistant-client">"Agent client"</label>
+                    <select id="assistant-client" prop:value=move || provider.get() disabled=move || busy.get()
+                        on:change=move |ev| {
+                            provider.set(event_target_value(&ev));
+                            credential.set(None);
+                        }>
+                        {CLIENTS.iter().map(|(id, label)| view! {
+                            <option value=*id>{*label}</option>
+                        }).collect_view()}
+                    </select>
+                    {move || match connections.get() {
+                        None => view! { <p role="status">"Loading connections…"</p> }.into_any(),
+                        Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                        Some(Ok(_)) => view! {
+                            <div class="assistant-row">
+                                <button type="button" class="btn primary sm" disabled=move || busy.get()
+                                    on:click=create_key>{move || if active() { "Replace access key" } else { "Create access key" }}</button>
+                                <Show when=active>
+                                    <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                                        on:click=disconnect>"Revoke access"</button>
+                                </Show>
+                            </div>
+                            <Show when=active>
+                                <p>"Replacing or revoking the key ends access for the previous setup."</p>
+                            </Show>
+                        }.into_any(),
+                    }}
+                    {move || credential.get().map(|key| {
+                        let setup = client_config(&provider.get(), &key);
+                        view! {
+                            <p>"Use this configuration in your agent. The key is shown here once. Keep it private."</p>
+                            <p><strong>{setup.0}</strong></p>
+                            <pre class="assistant-config">{setup.1.clone()}</pre>
+                            <button type="button" class="btn sm" on:click=move |_| {
+                                let value = setup.1.clone();
+                                spawn_local(async move {
+                                    match js::copy_text(&value).await {
+                                        Ok(_) => app.toast_ok("Configuration copied"),
+                                        Err(_) => app.toast_err("Could not copy configuration"),
+                                    }
+                                });
+                            }>"Copy configuration"</button>
+                        }
+                    })}
+                </section>
+                {move || error.get().map(|msg| view! { <p role="alert" class="assistant-error">{msg}</p> })}
+            </div>
+        </aside>
+    }
+}
+
+#[component]
+fn ReviewCard(
+    review: AssistantReview,
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    refresh: RwSignal<i32>,
+) -> impl IntoView {
+    let app = app();
+    let client = CLIENTS
+        .iter()
+        .find(|(id, _)| *id == review.provider)
+        .map_or("Agent", |(_, name)| *name);
+    let expires = js::fmt_time(review.expires_at as f64);
+    let (label, summary) = match review.action {
+        AssistantAction::Send { mail } => ("Send email", mail_preview(mail, None).into_any()),
+        AssistantAction::Schedule { mail, send_at } => (
+            "Schedule email",
+            mail_preview(mail, Some(send_at)).into_any(),
+        ),
+        AssistantAction::Delete { message, permanent } => (
+            if permanent {
+                "Delete permanently"
+            } else {
+                "Move to Trash"
+            },
+            view! {
+                <p><strong>{message.subject}</strong></p>
+                <p>{message.from.email}" · "{js::fmt_date(message.date as f64, true)}</p>
+            }
+            .into_any(),
+        ),
+    };
+    let action = StoredValue::new(format!("/api/assistant/reviews/{}", review.id));
+    let submit = move |approve| {
+        let path = action.get_value();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let result = if approve {
+                api::post::<_, Value>(&format!("{path}/approve"), &json!({})).await
+            } else {
+                api::delete::<Value>(&path).await
+            };
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            refresh.update(|value| *value += 1);
+            match result {
+                Ok(_) => app.toast_ok(if approve {
+                    "Action approved"
+                } else {
+                    "Request dismissed"
+                }),
+                Err(err) => {
+                    let message = err.message();
+                    app.toast_err(message.clone());
+                    error.set(Some(message));
+                }
+            }
+        });
+    };
+    view! {
+        <article class="assistant-review">
+            <h4>{label}</h4>
+            {summary}
+            <p class="assistant-expiry">{format!("{client} · Expires at {expires}")}</p>
+            <div class="assistant-row">
+                <button type="button" class="btn primary sm" disabled=move || busy.get()
+                    on:click=move |_| submit(true)>{label}</button>
+                <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                    on:click=move |_| submit(false)>"Dismiss"</button>
+            </div>
+        </article>
+    }
+}
+
+fn mail_preview(mail: AssistantMail, send_at: Option<i64>) -> impl IntoView {
+    let app = app();
+    let sender = move || {
+        app.accounts.with(|accounts| {
+            accounts
+                .iter()
+                .find(|account| account.id == mail.account_id)
+                .map(|account| account.email.clone())
+                .unwrap_or_else(|| "Mailbox unavailable".into())
+        })
+    };
+    view! {
+        <dl class="assistant-mail">
+            <dt>"From"</dt><dd>{sender}</dd>
+            <dt>"To"</dt><dd>{mail.to.join(", ")}</dd>
+            <dt>"Subject"</dt><dd>{mail.subject}</dd>
+            {send_at.map(|time| view! {
+                <dt>"When"</dt><dd>{format!("{} at {} (local time)", js::fmt_date(time as f64, true), js::fmt_time(time as f64))}</dd>
+            })}
+        </dl>
+        <p class="assistant-message">{mail.text}</p>
+    }
+}
+
+fn client_config(provider: &str, key: &Credential) -> (&'static str, String) {
+    let url = &key.endpoint;
+    let token = &key.token;
+    let authorization = format!("Bearer {token}");
+    match provider {
+        "codex" => ("Add to your Codex config.toml", format!(
+            "[mcp_servers.wireshock]\nurl = {url:?}\nhttp_headers = {{ Authorization = {authorization:?} }}"
+        )),
+        "grok-build" => ("Add to your Grok Build config.toml", format!(
+            "[mcp_servers.wireshock]\nurl = {url:?}\nheaders = {{ Authorization = {authorization:?} }}"
+        )),
+        "google-adk" => ("Add to your ADK agent’s Python file", format!(
+            "from google.adk.tools.mcp_tool import McpToolset\nfrom google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams\n\nwireshock = McpToolset(connection_params=StreamableHTTPConnectionParams(\n    url={url:?},\n    headers={{\"Authorization\": {authorization:?}}},\n))\n# Include wireshock in your agent’s tools list."
+        )),
+        "antigravity" => ("Merge into Antigravity’s mcp_config.json", json_config(json!({
+            "serverUrl": url, "headers": { "Authorization": authorization }
+        }))),
+        "cursor" => ("Merge into your Cursor user mcp.json", json_config(json!({
+            "url": url, "headers": { "Authorization": authorization }
+        }))),
+        _ => ("Save as a private MCP config and launch Claude Code with --mcp-config", json_config(json!({
+            "type": "http", "url": url, "headers": { "Authorization": authorization }
+        }))),
+    }
+}
+
+fn json_config(config: Value) -> String {
+    serde_json::to_string_pretty(&json!({ "mcpServers": { "wireshock": config } }))
+        .unwrap_or_default()
+}

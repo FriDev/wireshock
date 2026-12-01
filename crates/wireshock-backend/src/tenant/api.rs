@@ -7,7 +7,7 @@ use ::http::Method;
 use serde::Deserialize;
 use wireshock_types::*;
 
-use super::{accounts, actions, messages, notify, send, TenantCtx};
+use super::{accounts, actions, assistant, messages, notify, send, TenantCtx};
 use crate::error::{ApiErr, ApiResult};
 use crate::http::{self, json, percent_decode, Request, Response};
 use crate::sync::{self, SyncRequest};
@@ -175,6 +175,16 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             json(&send::save_draft(&ctx, d).await?)
         }
 
+        (Method::GET, ["assistant", "connections"]) => assistant::connections(&ctx, assistant_generation(&req)?),
+        (Method::POST, ["assistant", "connections", provider]) => {
+            assistant::connect(&ctx, provider, assistant_generation(&req)?)
+        }
+        (Method::DELETE, ["assistant", "connections", provider]) => assistant::disconnect(&ctx, provider),
+        (Method::POST, ["mcp"]) => super::mcp::handle(&ctx, &req, assistant_generation(&req)?).await,
+        (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
+        (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,
+        (Method::DELETE, ["assistant", "reviews", id]) => assistant::dismiss(&ctx, id),
+
         // -- usage -----------------------------------------------------------------
         (Method::GET, ["me", "usage"]) => {
             let (plan, limits) = ctx.plan();
@@ -257,4 +267,11 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
 
 fn parse_id(s: &str) -> ApiResult<i64> {
     s.parse().map_err(|_| ApiErr::bad_request("Invalid id"))
+}
+
+
+fn assistant_generation(req: &Request) -> ApiResult<i64> {
+    req.header("x-assistant-generation")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(ApiErr::unauthorized)
 }

@@ -76,6 +76,8 @@ fn Shell() -> impl IntoView {
     let app = app();
     let ctx = list::new_ctx(app);
     provide_context(ctx);
+    let assistant_open = super::assistant::AssistantOpen(RwSignal::new(false));
+    provide_context(assistant_open);
     let screen = Memo::new(move |_| match app.route.get() {
         Route::Mail { .. } | Route::Compose | Route::Signup(_) | Route::Login(_) => Screen::Mail,
         Route::Settings(_) => Screen::Settings,
@@ -100,6 +102,7 @@ fn Shell() -> impl IntoView {
     view! {
         <div class="app" class:has-open=move || has_open.get() class:drawer-open=move || app.drawer.get()
              class:screen-mail=move || screen.get() == Screen::Mail
+             class:assistant-open=move || screen.get() == Screen::Mail && assistant_open.0.get()
              class:sidebar-collapsed=move || app.sidebar_collapsed.get()
              class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
              class:resizing=move || app.resizing.get()
@@ -114,6 +117,9 @@ fn Shell() -> impl IntoView {
             }}
             <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
                 <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>{icon("pencil")}</button>
+            </Show>
+            <Show when=move || screen.get() == Screen::Mail && assistant_open.0.get()>
+                <super::assistant::AssistantPanel />
             </Show>
             <ComposeHost />
             <Overlays />

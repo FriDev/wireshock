@@ -129,6 +129,14 @@ fn draft_reply_headers(ctx: &TenantCtx, id: MessageId) -> (Option<String>, Vec<S
 }
 
 pub async fn handle(ctx: &Rc<TenantCtx>, req: SendRequest) -> ApiResult<SendResponse> {
+    handle_inner(ctx, req, false).await
+}
+
+pub async fn handle_scheduled(ctx: &Rc<TenantCtx>, req: SendRequest) -> ApiResult<SendResponse> {
+    handle_inner(ctx, req, true).await
+}
+
+async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: bool) -> ApiResult<SendResponse> {
     if req.client_op_id.trim().is_empty() || req.client_op_id.len() > 128 {
         return Err(ApiErr::bad_request("client_op_id is required"));
     }
@@ -195,6 +203,9 @@ pub async fn handle(ctx: &Rc<TenantCtx>, req: SendRequest) -> ApiResult<SendResp
 
     let now = now_ms();
     let scheduled = req.send_at.filter(|t| *t > now + 5_000);
+    if require_schedule && scheduled.is_none() {
+        return Err(ApiErr::bad_request("Choose a new send time at least five seconds in the future"));
+    }
     let from = Address {
         name: Some(account.display_name.clone()).filter(|n| !n.trim().is_empty()),
         email: account.email.clone(),
