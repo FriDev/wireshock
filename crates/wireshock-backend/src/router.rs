@@ -173,6 +173,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
             forward(tenants, req, &user_id).await
         }
         (&Method::GET | &Method::PUT | &Method::DELETE, ["assistant", "reply-provider"])
+        | (&Method::GET, ["assistant", "reply-provider", "models"])
         | (&Method::POST, ["assistant", "generate-reply"])
         | (&Method::GET, ["assistant", "reviews"])
         | (&Method::POST, ["assistant", "reviews", _, "approve"])

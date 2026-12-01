@@ -5553,3 +5553,24 @@ textarea {
     min-height: 44px;
   }
 }
+
+.ai-model-picker {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ai-model-picker .assistant-row {
+  justify-content: space-between;
+}
+
+.ai-model-picker input {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 16px;
+}

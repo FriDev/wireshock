@@ -842,10 +842,17 @@ pub struct SaveReplyProvider {
     pub api_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyModel {
+    pub id: String,
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateReply {
     pub message_id: MessageId,
     pub endpoint: String,
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -22,7 +22,8 @@ Send, schedule, and delete tools create requests for approval. Open **Pending ap
 ## Draft a reply from a thread
 
 1. Open a conversation and select **Draft with AI**.
-2. Choose a provider preset or enter a custom public HTTPS base URL or full `/chat/completions` URL. Enter a model ID that supports Chat Completions and add the provider API key if required.
-3. Save the provider and select **Generate reply**. WireShock shares recent plain-text thread context with that endpoint and opens the result in its reply composer for editing.
+2. Choose a provider preset or enter a custom public HTTPS base URL or full `/chat/completions` URL. Add the provider API key if required, then save.
+3. WireShock loads the provider's model catalog automatically. Choose a model, then select **Generate reply**. Change models directly from the picker. If your provider does not list models, enter a model ID manually.
+4. WireShock shares recent plain-text thread context with the chosen endpoint and opens the result in the reply composer for editing.
 
-Presets include OpenRouter, OpenCode Zen, OpenAI, Groq, Mistral, DeepSeek, and xAI. Provider settings follow your WireShock account. The saved API key is encrypted and can be replaced or removed in **Reply provider settings**. OpenCode Zen routes different models to different APIs, so select a Chat Completions model such as `deepseek-v4-flash`. [OpenCode Zen model and endpoint reference](https://opencode.ai/docs/zen)
+Presets include OpenRouter, OpenCode, OpenAI, Groq, Mistral, DeepSeek, and xAI. Provider settings and the optional default model follow your WireShock account. WireShock encrypts the saved API key. You can replace or remove it in **Reply provider settings**. OpenCode discovery uses its published model metadata to show models with Chat Completions support. [OpenCode model and endpoint reference](https://opencode.ai/docs/console/models/)
