@@ -892,15 +892,16 @@ pub fn MailList() -> impl IntoView {
                             let ic = section_icon(sec);
                             view! { <span class=format!("sec-ic cat-head-ic sec-{sec}")>{icon(ic)}</span> }
                         })}
-                        <h1>{move || title.get()}</h1>
-                        <span class="list-sub">
+                        <div class="list-title-text">
+                            <h1>{move || title.get()}</h1>
                             {move || {
                                 let n = unread.get();
-                                if app.syncing.get() { "Syncing…".to_string() }
-                                else if n == 0 { String::new() }
-                                else { format!("{n} unread") }
+                                let status = if app.syncing.get() { Some("Syncing…".to_string()) }
+                                    else if n > 0 { Some(format!("{n} unread")) }
+                                    else { None };
+                                status.map(|status| view! { <span class="list-sub">{status}</span> })
                             }}
-                        </span>
+                        </div>
                     </div>
                     {move || {
                         let Some((_, cat)) = active_category.get() else { return ().into_any() };

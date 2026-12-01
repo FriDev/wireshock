@@ -293,29 +293,15 @@
 }
 
 @media (max-width: 1099px) {
-  .list-title {
+  .list-title-text {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    align-content: center;
-    align-items: center;
-    gap: 1px 7px;
-  }
-
-  .list-title:has(.cat-head-ic) {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .list-title .cat-head-ic {
-    grid-row: span 2;
+    gap: 1px;
   }
 
   .list-title .list-sub {
     font-size: 11px;
     line-height: 1.3;
-  }
-
-  .list-title .list-sub:empty {
-    display: none;
   }
 
   .list-title h1 {
