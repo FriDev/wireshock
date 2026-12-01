@@ -471,11 +471,13 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const img = allowRemote ? "img-src data: blob: cid: https: http: 'self'" : "img-src data: blob: cid: 'self'";
   const csp = `default-src 'none'; ${img}; style-src 'unsafe-inline'; font-src data:; media-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'`;
   const scheme = adapt ? "dark" : "light only";
+  // Allow emergency wrapping without letting auto-layout tables size columns
+  // as if every letter were an ordinary line break opportunity.
   const base = `
     :root{color-scheme:${scheme}}
     html,body{margin:0;padding:0;overflow-y:hidden}
     body{padding:4px 2px;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI Variable","Segoe UI",Inter,Roboto,sans-serif;
-      color:${adapt ? "#ECEEF5" : "#0F1222"};background:${adapt ? "transparent" : "#FFFFFF"};word-wrap:break-word;overflow-wrap:anywhere}
+      color:${adapt ? "#ECEEF5" : "#0F1222"};background:${adapt ? "transparent" : "#FFFFFF"};overflow-wrap:break-word}
     a{color:${adapt ? "#A79DFF" : "#5B4BF0"}}
     img{max-width:100%;height:auto}
     img:not([src]){visibility:hidden}
