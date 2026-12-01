@@ -263,9 +263,24 @@ pub fn AuthScreen() -> impl IntoView {
         <main class="auth" class:instance-setup=setup>
             <Show when=setup>
                 <div class="setup-brand">
-                    <div class="setup-lockup">
-                        {logo("setup-logo")}
-                        <span>"WireShock"</span>
+                    <div class="setup-brand-inner">
+                        <div class="setup-lockup">
+                            {logo("setup-logo")}
+                            <span>"WireShock"</span>
+                        </div>
+                        <div class="setup-brand-story">
+                            <p class="setup-brand-headline">"Every inbox. One fast place."</p>
+                            <ul class="setup-brand-features">
+                                <li>
+                                    {icon("server")}
+                                    <div><strong>"Your own server"</strong><span>"Keep your mail cache and settings on hardware you control."</span></div>
+                                </li>
+                                <li>
+                                    {icon("inbox")}
+                                    <div><strong>"One inbox for all your accounts"</strong><span>"Connect your mailboxes and read them together."</span></div>
+                                </li>
+                            </ul>
+                        </div>
                     </div>
                 </div>
             </Show>

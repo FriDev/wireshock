@@ -207,9 +207,12 @@ impl Config {
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err(format!("public_url must be an http(s) URL, got {public_url:?}"));
         }
-        if parsed.path() != "/" && !parsed.path().is_empty() {
-            return Err("public_url must not contain a path (serve WireShock from the root of a host)".into());
+        if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some()
+            || !parsed.username().is_empty() || parsed.password().is_some()
+        {
+            return Err("public_url must be an origin with no credentials, path, query, or fragment".into());
         }
+        let public_url = parsed.origin().ascii_serialization();
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let rp_id = pick("RP_ID", f.rp_id).unwrap_or_else(|| host.clone());
         let data_dir = env("DATA_DIR").map(PathBuf::from).or(f.data_dir).unwrap_or_else(|| PathBuf::from("data"));
@@ -358,7 +361,7 @@ mod tests {
     fn file_config_parses() {
         let f: FileConfig = toml::from_str(
             r#"
-            public_url = "https://mail.example.com/"
+            public_url = "https://MAIL.example.com:443/"
             port = 9000
             signups = "open"
             [plans.free]
@@ -384,8 +387,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_paths_in_public_url() {
-        let f = FileConfig { public_url: Some("https://x.example/mail".into()), ..Default::default() };
-        assert!(Config::from_parts(f).is_err());
+    fn rejects_non_origin_public_urls() {
+        for url in [
+            "https://x.example/mail",
+            "https://x.example/?key=value",
+            "https://x.example/#fragment",
+            "https://user:password@x.example/",
+        ] {
+            let f = FileConfig { public_url: Some(url.into()), ..Default::default() };
+            assert!(Config::from_parts(f).is_err(), "accepted {url}");
+        }
     }
 }

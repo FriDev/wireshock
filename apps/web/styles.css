@@ -6294,7 +6294,7 @@ textarea {
   display: grid;
   place-items: center;
   min-width: 0;
-  padding: 48px 24px;
+  padding: calc(42px + var(--sat)) clamp(28px, 5.5vw, 90px) calc(42px + var(--sab));
   background:
     radial-gradient(ellipse at 88% 90%, #127eac 0%, transparent 58%),
     radial-gradient(ellipse at 4% 6%, #225ac5 0%, transparent 63%),
@@ -6302,21 +6302,67 @@ textarea {
   color: #fff;
 }
 
+.setup-brand-inner {
+  width: min(100%, 420px);
+}
+
 .setup-lockup {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 18px;
-  font-size: clamp(28px, 4.5vw, 64px);
+  gap: 12px;
+  font-size: 23px;
   font-weight: 750;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.025em;
 }
 
 .setup-logo {
   display: block;
-  width: clamp(64px, 9vw, 128px);
-  height: auto;
-  aspect-ratio: 1;
+  width: 46px;
+  height: 46px;
+}
+
+.setup-brand-headline {
+  max-width: 12ch;
+  margin: clamp(30px, 6vh, 62px) 0 30px;
+  font-size: clamp(38px, 5.25vw, 74px);
+  font-weight: 760;
+  line-height: 1.02;
+  letter-spacing: -0.04em;
+  text-wrap: balance;
+}
+
+.setup-brand-features {
+  display: grid;
+  gap: 18px;
+  margin: 0;
+  padding: 24px 0 0;
+  border-top: 1px solid rgb(218 239 255 / 34%);
+  list-style: none;
+}
+
+.setup-brand-features li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.setup-brand-features .i {
+  width: 20px;
+  height: 20px;
+  color: #bce8ff;
+}
+
+.setup-brand-features strong,
+.setup-brand-features span {
+  display: block;
+}
+
+.setup-brand-features span {
+  margin-top: 3px;
+  color: #e3f0ff;
 }
 
 .instance-setup .setup-content {
@@ -6360,17 +6406,20 @@ textarea {
   }
 
   .setup-brand {
-    padding: calc(24px + var(--sat)) 24px 24px;
+    padding: calc(20px + var(--sat)) 24px 20px;
   }
 
   .setup-lockup {
-    flex-direction: row;
-    gap: 12px;
-    font-size: 25px;
+    justify-content: center;
   }
 
   .setup-logo {
-    width: 42px;
+    width: 40px;
+    height: 40px;
+  }
+
+  .setup-brand-story {
+    display: none;
   }
 
   .instance-setup .setup-content {

@@ -33,13 +33,36 @@ from an account that can use Docker:
 (tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl --proto '=https' -fsSL https://raw.githubusercontent.com/FriDev/wireshock/main/install.sh -o "$tmp" && sh "$tmp")
 ```
 
-1. **Choose where to open WireShock.** Enter a domain, with its DNS record
-   pointing to this server and inbound TCP ports 80 and 443 open, for automatic
-   HTTPS. Press Enter to use `http://localhost:8080`. On a remote host, forward
-   that local port with `ssh -N -L 8080:127.0.0.1:8080 user@server`.
-2. **Create your administrator account.** Open the printed address and enter the
+1. **Choose where to open WireShock.** For your own domain, enter a hostname
+   such as `mail.example.com`. The installer can also take your server’s public
+   static IPv4, print the exact DNS A record, and check whether it resolves.
+   With a working IPv6 address, create an AAAA record and leave the IPv4 prompt
+   blank. Allow inbound TCP ports 80 and 443 through the firewall (and forward
+   them to the server if it is behind a router).
+2. **Wait for automatic HTTPS.** The installer starts Caddy, which obtains and
+   renews a publicly trusted certificate and redirects HTTP to HTTPS. The
+   installer confirms when the certificate is ready. If DNS is still
+   propagating, Caddy keeps retrying. Check the DNS records and published ports
+   if setup stays pending.
+3. **Create your administrator account.** Open the printed address and enter the
    setup code, your email, and optionally your name. Save a passkey when
    prompted. You can then connect your first mailbox.
+
+Press Enter at the domain prompt to use `http://localhost:8080`. On a remote
+host, forward that port with `ssh -N -L 8080:127.0.0.1:8080 user@server`.
+
+If you already downloaded the installer, you can also supply your domain without
+prompts:
+
+```sh
+sh install.sh --domain mail.example.com --public-ip 203.0.113.10
+```
+
+Replace the hostname and example IP with your own. The IP is optional. Choose
+your permanent URL on the first install because browser passkeys belong to the
+hostname on which they were created. The installer saves that URL and uses it
+for Caddy and WireShock, including passkeys, invites, sign-in links, OAuth
+callbacks, and push notifications.
 
 The installer pulls a prebuilt image when available and builds from source
 otherwise. It keeps Compose files under
