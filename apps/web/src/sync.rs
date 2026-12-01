@@ -1658,9 +1658,9 @@ fn snapshot_thread_buckets(
     let roles: HashMap<FolderId, FolderRole> =
         app.folders.with_untracked(|f| f.values().map(|x| (x.id, x.role)).collect());
     app.messages.with_untracked(|m| {
-        // (account_id, thread_id) -> (pinned_unread, inbox_latest_date, inbox_cat, inbox_unread, inbox_flagged)
-        let mut acc: HashMap<(AccountId, String), (Option<bool>, i64, Option<Category>, bool, bool)> =
-            HashMap::new();
+        // (pinned_unread, inbox_latest_date, inbox_cat, inbox_unread, inbox_flagged)
+        type ThreadBucket = (Option<bool>, i64, Option<Category>, bool, bool);
+        let mut acc: HashMap<(AccountId, String), ThreadBucket> = HashMap::new();
         for x in m.values() {
             if x.search_only {
                 continue;

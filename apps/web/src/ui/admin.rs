@@ -122,7 +122,7 @@ fn HostedBilling() -> impl IntoView {
                                 <p>{format!("Your subscription includes {} mail accounts.", billing.accounts)}</p>
                             }) }
                         </div>
-                        <button type="button" class="btn primary" disabled=move || busy.get() on:click=open.clone()>
+                        <button type="button" class="btn primary" disabled=move || busy.get() on:click=open>
                             {move || if busy.get() { "Opening Stripe…" } else if billing.manageable { "Manage subscription" } else { "Upgrade to Pro" }}
                         </button>
                     </div>
