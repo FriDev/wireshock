@@ -6006,7 +6006,41 @@ textarea {
   flex-wrap: wrap;
 }
 
-.compose-ai-controls [role="status"]:empty {
+.ai-draft-status:not(.sr-only) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+
+.ai-draft-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.ai-draft-spinner {
+  flex: 0 0 auto;
+  inline-size: 14px;
+  block-size: 14px;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent-text);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ai-draft-spinner {
+    animation: none;
+  }
+}
+
+.compose-ai-controls [role="status"]:empty:not(.ai-draft-status) {
   display: none;
 }
 

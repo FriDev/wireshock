@@ -36,6 +36,23 @@ async fn discover(provider: &ReplyProvider) -> Result<Vec<ReplyModel>, api::ApiE
     .await
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DraftAction {
+    Generate,
+    Regenerate,
+    Revise,
+}
+
+#[component]
+fn DraftLoading(label: &'static str) -> impl IntoView {
+    view! {
+        <span class="ai-draft-loading">
+            <span class="ai-draft-spinner" aria-hidden="true"></span>
+            {label}
+        </span>
+    }
+}
+
 #[component]
 pub(super) fn DraftAssistant(
     message_id: Option<MessageId>,
@@ -43,7 +60,15 @@ pub(super) fn DraftAssistant(
     on_settings: Callback<()>,
 ) -> impl IntoView {
     let choice = expect_context::<ReplyModelChoice>().0;
-    let providers = LocalResource::new(move || api::get::<Vec<ReplyProvider>>(PROVIDERS));
+    let provider_attempt = RwSignal::new(0);
+    let provider_list = LocalResource::new(move || {
+        let attempt = provider_attempt.get();
+        async move { (attempt, api::get::<Vec<ReplyProvider>>(PROVIDERS).await) }
+    });
+    let providers = Signal::derive(move || {
+        let attempt = provider_attempt.get();
+        provider_list.get().filter(|(id, _)| *id == attempt).map(|(_, result)| result)
+    });
     let selected = RwSignal::new(choice.get_untracked().map(|(id, _)| id).unwrap_or_default());
     let active = move || {
         let providers = providers.get()?.ok()?;
@@ -71,22 +96,24 @@ pub(super) fn DraftAssistant(
     });
     let refresh = RwSignal::new(0);
     let discovery = LocalResource::new(move || {
-        refresh.track();
+        let attempt = refresh.get();
         let provider = active();
         async move {
             let provider = provider?;
-            Some((provider.id.clone(), discover(&provider).await))
+            Some((provider.id.clone(), attempt, discover(&provider).await))
         }
     });
     let catalog = Signal::derive(move || {
         let provider = active()?;
+        let attempt = refresh.get();
         discovery
             .get()
             .flatten()
-            .filter(|(id, _)| *id == provider.id)
-            .map(|(_, result)| result)
+            .filter(|(id, request, _)| *id == provider.id && *request == attempt)
+            .map(|(_, _, result)| result)
     });
-    let busy = RwSignal::new(false);
+    let pending = RwSignal::new(None::<DraftAction>);
+    let busy = Signal::derive(move || pending.get().is_some());
     let error = RwSignal::new(None::<String>);
     let preview = RwSignal::new(None::<GeneratedReply>);
     let editing_setup = RwSignal::new(true);
@@ -105,27 +132,31 @@ pub(super) fn DraftAssistant(
         !busy.get() && !model.get().trim().is_empty()
             && (is_reply || !context.with(|notes| notes.trim().is_empty()))
     };
-    let generate = move |revise: bool| {
+    let generate = move |action: DraftAction| {
         let Some(provider) = active() else { return };
         let model = model.get_untracked().trim().to_string();
         if !can_generate() {
             return;
         }
-        let revision = if revise {
-            let Some(draft) = preview.get_untracked() else { return };
-            let instructions = instructions.get_untracked().trim().to_string();
-            if instructions.is_empty() {
-                return;
+        let revision = match action {
+            DraftAction::Generate => None,
+            DraftAction::Regenerate | DraftAction::Revise => {
+                let Some(draft) = preview.get_untracked() else { return };
+                let instructions = match action {
+                    DraftAction::Regenerate => "Write a fresh alternative to the supplied draft. Use the original context and notes, and vary the phrasing without changing the facts or intent.".into(),
+                    _ => instructions.get_untracked().trim().to_string(),
+                };
+                if instructions.is_empty() {
+                    return;
+                }
+                Some(DraftRevision { draft, instructions })
             }
-            Some(DraftRevision { draft, instructions })
-        } else {
-            None
         };
         let context = context.with_untracked(|notes| {
             let notes = notes.trim();
             (!notes.is_empty()).then(|| notes.to_owned())
         });
-        busy.set(true);
+        pending.set(Some(action));
         error.set(None);
         spawn_local(async move {
             let result = api::post::<_, GeneratedReply>(
@@ -140,13 +171,15 @@ pub(super) fn DraftAssistant(
                 },
             )
             .await;
-            if busy.try_set(false).is_some() {
+            if pending.try_set(None).is_some() {
                 return;
             }
             match result {
                 Ok(draft) => {
                     preview.set(Some(draft));
-                    instructions.set(String::new());
+                    if action != DraftAction::Regenerate {
+                        instructions.set(String::new());
+                    }
                     editing_setup.set(false);
                 }
                 Err(err) => error.set(Some(err.message())),
@@ -155,10 +188,23 @@ pub(super) fn DraftAssistant(
     };
     view! {
         <section class="compose-ai-controls" aria-label="AI draft assistant">
+            <div role="status" class="ai-draft-status" class:sr-only=move || !busy.get()>
+                {move || pending.get().map(|action| {
+                    let label = match action {
+                        DraftAction::Generate if is_reply => "Generating reply…",
+                        DraftAction::Generate => "Generating email…",
+                        DraftAction::Regenerate => "Regenerating draft…",
+                        DraftAction::Revise => "Revising draft…",
+                    };
+                    view! { <DraftLoading label /> }
+                })}
+            </div>
             <Show when=move || editing_setup.get()>
                 {move || match providers.get() {
-                    None => view! { <p role="status">"Loading AI providers…"</p> }.into_any(),
-                    Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                    None => view! { <p role="status"><DraftLoading label="Loading AI providers…" /></p> }.into_any(),
+                    Some(Err(err)) => view! { <p role="alert">{err.message()}</p>
+                        <button type="button" class="btn sm" on:click=move |_| provider_attempt.update(|n| *n += 1)>"Retry"</button>
+                    }.into_any(),
                     Some(Ok(items)) if items.is_empty() => view! {
                         <p>"Add a provider to draft emails with AI."</p>
                         <button type="button" class="btn sm" on:click=move |_| on_settings.run(())>"Open AI settings"</button>
@@ -229,7 +275,7 @@ pub(super) fn DraftAssistant(
                                 format!("Generating shares {details} with {host}.")
                             })}</p>
                             <div class="assistant-row">
-                                <button type="button" class="btn primary sm" on:click=move |_| generate(false)
+                                <button type="button" class="btn primary sm" on:click=move |_| generate(DraftAction::Generate)
                                     disabled=move || !can_generate()>
                                     {if is_reply { "Generate reply" } else { "Generate email" }}
                                 </button>
@@ -247,7 +293,7 @@ pub(super) fn DraftAssistant(
             </Show>
             <Show when=move || !editing_setup.get()>
                 {move || preview.get().map(|draft| view! {
-                    <div class="compose-ai-preview">
+                    <div class="compose-ai-preview" aria-busy=move || busy.get().to_string()>
                         <div class="assistant-row">
                             <h4 node_ref=review_heading tabindex="-1">"Generated draft"</h4>
                             <button type="button" class="btn ghost sm" disabled=move || busy.get()
@@ -265,9 +311,13 @@ pub(super) fn DraftAssistant(
                             prop:value=move || instructions.get()
                             on:input=move |ev| instructions.set(event_target_value(&ev)) />
                         <div class="assistant-row">
-                            <button type="button" class="btn sm" on:click=move |_| generate(true)
+                            <button type="button" class="btn sm" on:click=move |_| generate(DraftAction::Revise)
                                 disabled=move || !can_generate() || instructions.with(|text| text.trim().is_empty())>
                                 "Revise draft"
+                            </button>
+                            <button type="button" class="btn sm" disabled=move || !can_generate()
+                                on:click=move |_| generate(DraftAction::Regenerate)>
+                                {super::icon("refresh")}"Regenerate"
                             </button>
                             <button type="button" class="btn primary sm" disabled=move || busy.get()
                                 on:click=move |_| on_insert.run(draft.clone())>"Insert draft"</button>
@@ -276,7 +326,6 @@ pub(super) fn DraftAssistant(
                 })}
             </Show>
             {move || error.get().map(|value| view! { <p role="alert" class="assistant-error">{value}</p> })}
-            <p role="status">{move || if busy.get() { "Working on your draft…" } else { "" }}</p>
         </section>
     }
 }
@@ -446,7 +495,7 @@ pub(super) fn ModelPicker(
     refresh: RwSignal<i32>,
     model: Signal<String>,
     choose: Callback<String>,
-    busy: RwSignal<bool>,
+    #[prop(into)] busy: Signal<bool>,
     label: &'static str,
     #[prop(optional)] search_choose: Option<Callback<String>>,
 ) -> impl IntoView {
@@ -454,9 +503,10 @@ pub(super) fn ModelPicker(
         <div class="ai-model-picker">
             {move || {
                 let result = catalog.get();
+                let loading = result.is_none();
                 let refresh_button = view! {
                     <button type="button" class="icon-btn" title="Refresh models" aria-label="Refresh models"
-                        disabled=move || busy.get()
+                        disabled=move || busy.get() || loading
                         on:click=move |_| refresh.update(|n| *n += 1)>{super::icon("refresh")}</button>
                 };
                 if let (Some(choose), Some(Ok(options))) = (search_choose, &result) {
@@ -478,12 +528,16 @@ pub(super) fn ModelPicker(
                         }.into_any(),
                         result => {
                             let text = match result {
-                                None => "Loading models…".to_string(),
+                                None => String::new(),
                                 Some(Ok(_)) => "Your provider returned no compatible models. Enter a model ID.".into(),
                                 Some(Err(err)) => format!("{} Enter a model ID or refresh the list.", err.message()),
                             };
                             view! {
-                                <p role="status">{text}</p>
+                                <p role="status">
+                                    {if loading {
+                                        view! { <DraftLoading label="Loading models…" /> }.into_any()
+                                    } else { text.into_any() }}
+                                </p>
                                 <input id="ai-reply-model" type="text" maxlength="200" autocomplete="off" spellcheck="false"
                                     placeholder="Model ID" disabled=move || busy.get()
                                     prop:value=move || model.get()
@@ -502,7 +556,7 @@ fn SearchableModels(
     options: Vec<ReplyModel>,
     model: Signal<String>,
     choose: Callback<String>,
-    busy: RwSignal<bool>,
+    busy: Signal<bool>,
     refresh_button: AnyView,
 ) -> impl IntoView {
     let options = StoredValue::new(options);
@@ -555,7 +609,7 @@ fn ModelOptions(
     options: Vec<ReplyModel>,
     model: Signal<String>,
     choose: Callback<String>,
-    busy: RwSignal<bool>,
+    busy: Signal<bool>,
 ) -> impl IntoView {
     let searchable = options.len() > 12;
     let options = StoredValue::new(options);
