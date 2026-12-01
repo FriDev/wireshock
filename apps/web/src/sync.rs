@@ -1360,7 +1360,22 @@ fn undo_batch(app: App, batch_id: u32) {
 /// debounce it into a batched server update. Rapid bursts (e.g. hitting `e`
 /// repeatedly to archive many conversations) update the UI instantaneously,
 /// share a single updating Undo toast, and flush in a single batch request.
-pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
+/// Identity used by the list and reader to collapse copies across folders.
+pub(crate) fn message_copy_key(m: &MessageSummary) -> (i64, String, u32, &str) {
+    (m.date, m.from.email.trim().to_ascii_lowercase(), m.size, m.subject.trim())
+}
+
+pub fn act(app: App, mut ids: Vec<MessageId>, action: MessageAction) {
+    if action == MessageAction::Unpin {
+        app.messages.with_untracked(|messages| {
+            let copies: HashSet<_> = ids.iter().filter_map(|id| messages.get(id))
+                .map(|m| (&m.account_id, &m.thread_id, message_copy_key(m)))
+                .collect();
+            ids.extend(messages.values().filter(|m| {
+                m.flags.flagged && copies.contains(&(&m.account_id, &m.thread_id, message_copy_key(m)))
+            }).map(|m| m.id));
+        });
+    }
     let mut deduped = Vec::with_capacity(ids.len());
     for id in ids {
         if !deduped.contains(&id) {

@@ -16,12 +16,32 @@ pub fn is_narrow() -> bool {
     web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).map(|w| w < 768.0).unwrap_or(false)
 }
 
+/// Pinned messages in the reader's conversation, including hidden folder copies.
+pub(crate) fn pinned_thread_ids(app: App, id: MessageId) -> Vec<MessageId> {
+    app.messages.with(|messages| {
+        let Some(head) = messages.get(&id) else { return Vec::new() };
+        app.folders.with(|folders| {
+            let is_trash_or_spam = |m: &MessageSummary| folders.get(&m.folder_id)
+                .is_some_and(|f| matches!(f.role, FolderRole::Trash | FolderRole::Spam));
+            let include_trash_or_spam = is_trash_or_spam(head);
+            messages.values().filter(|m| {
+                m.flags.flagged && m.account_id == head.account_id && m.thread_id == head.thread_id
+                    && (include_trash_or_spam || !is_trash_or_spam(m))
+            }).map(|m| m.id).collect()
+        })
+    })
+}
+
 /// Run an action on the open conversation, then advance (desktop) or go
 /// back to the list (mobile).
 pub fn act_on_open(app: App, action: MessageAction) {
     let ctx = super::list::ctx();
     let Route::Mail { mailbox, open: Some(id) } = app.route.get_untracked() else { return };
-    let ids = ctx.ids_for(id);
+    let ids = if action == MessageAction::Unpin {
+        pinned_thread_ids(app, id)
+    } else {
+        ctx.ids_for(id)
+    };
     let leaves = matches!(action, MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::Move { .. } | MessageAction::Delete | MessageAction::NotSpam);
     let next = if leaves { ctx.neighbor(id, 1).or_else(|| ctx.neighbor(id, -1)) } else { None };
     sync::act(app, ids, action);
@@ -285,16 +305,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
         });
         // Collapse Gmail / multi-label folder duplicates (e.g. INBOX + [Gmail]/All Mail)
         // keeping the highest-priority folder copy of each distinct message.
-        let mut best: std::collections::HashMap<(i64, String, u32, String), usize> =
+        let mut best: std::collections::HashMap<(i64, String, u32, &str), usize> =
             std::collections::HashMap::with_capacity(raw.len());
         let mut keep = vec![true; raw.len()];
         for (i, x) in raw.iter().enumerate() {
-            let key = (
-                x.date,
-                x.from.email.trim().to_ascii_lowercase(),
-                x.size,
-                x.subject.trim().to_string(),
-            );
+            let key = sync::message_copy_key(x);
             match best.get(&key) {
                 None => {
                     best.insert(key, i);
@@ -377,7 +392,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
         true
     });
 
-    let flagged = Memo::new(move |_| thread.with(|t| t.iter().any(|m| m.flags.flagged)));
+    let flagged = Memo::new(move |_| !pinned_thread_ids(app, id).is_empty());
     let account = Memo::new(move |_| head.get().and_then(|h| app.accounts.with(|a| a.iter().find(|x| x.id == h.account_id).cloned())));
     let snoozed_until = Memo::new(move |_| head.get().and_then(|m| m.snoozed_until));
     let head_role = Memo::new(move |_| head.get().map(|h| app.folder_role(h.folder_id)).unwrap_or(FolderRole::Other));

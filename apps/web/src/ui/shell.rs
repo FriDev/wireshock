@@ -283,8 +283,11 @@ fn shortcuts(app: App, ctx: ListCtx) {
             }
             "p" if in_mail && has_target => {
                 let sel_ids = selected_ids();
-                let ids = if !sel_ids.is_empty() { sel_ids } else { open.map(|id| ctx.ids_for(id)).unwrap_or_default() };
-                let flagged = app.messages.with_untracked(|m| ids.iter().any(|i| m.get(i).is_some_and(|x| x.flags.flagged)));
+                let flagged = if sel_ids.is_empty() {
+                    open.is_some_and(|id| !super::reader::pinned_thread_ids(app, id).is_empty())
+                } else {
+                    ctx.rows().iter().any(|r| r.flagged && r.ids.iter().any(|id| sel_ids.contains(id)))
+                };
                 act_selected_or_open(if flagged { MessageAction::Unpin } else { MessageAction::Pin });
             }
             "x" if in_mail && open.is_some() => {

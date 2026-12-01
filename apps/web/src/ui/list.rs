@@ -456,6 +456,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 // Collapse Gmail / multi-label folder duplicates (e.g. Pinned showing
                 // both INBOX and [Gmail]/All Mail copies of the same message).
                 let rank = |fid: FolderId| -> u8 {
+            let flagged = v.iter().any(|m| m.flags.flagged);
                     match role_of(fid) {
                         FolderRole::Inbox => 5,
                         FolderRole::Sent | FolderRole::Drafts => 4,
@@ -466,7 +467,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 };
                 v.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| rank(b.folder_id).cmp(&rank(a.folder_id))));
                 let mut seen: HashSet<(i64, String, u32, &str)> = HashSet::with_capacity(v.len());
-                v.retain(|m| seen.insert((m.date, m.from.email.trim().to_ascii_lowercase(), m.size, m.subject.trim())));
+                v.retain(|m| seen.insert(sync::message_copy_key(m)));
             }
             let latest = v[0];
             let who = if v.len() > 1 {
@@ -503,7 +504,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 who,
                 count: v.len(),
                 unread: v.iter().any(|m| !m.flags.seen),
-                flagged: v.iter().any(|m| m.flags.flagged),
+                flagged,
                 attach: v.iter().any(|m| m.has_attachments),
                 draft: latest.flags.draft || latest_role == FolderRole::Drafts,
                 category: latest.category,
