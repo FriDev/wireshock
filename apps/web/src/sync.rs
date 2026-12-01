@@ -520,13 +520,15 @@ fn send_visibility() {
 }
 
 pub fn sync_now(app: App) {
+    spawn_local(request_sync(app));
+}
+
+pub async fn request_sync(app: App) {
     if let Ok(s) = serde_json::to_string(&ClientEvent::SyncNow { account_id: None }) {
         js::events_send(&s);
     }
-    spawn_local(async move {
-        let _ = api::raw("POST", "/api/sync", Some("{}".into())).await;
-        pull(app).await;
-    });
+    let _ = api::raw("POST", "/api/sync", Some("{}".into())).await;
+    pull(app).await;
 }
 
 fn on_event(app: App, ev: ServerEvent) {

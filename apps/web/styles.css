@@ -412,8 +412,7 @@ code {
   height: 16px;
 }
 .spin .i,
-.i.spin,
-.ptr-icon.spin {
+.i.spin {
   animation: spin 0.9s linear infinite;
 }
 @keyframes spin {
@@ -1039,17 +1038,55 @@ textarea:focus {
   color: var(--muted);
 }
 
-.ptr {
-  height: 0;
-  flex: none;
+.list-scroll-area {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
+}
+.ptr,
+.scroller {
+  translate: 0 var(--pull, 0px);
+  transition: translate 180ms var(--ease);
+}
+.list-scroll-area.pulling > :is(.ptr, .scroller) {
+  transition: none;
+}
+.ptr {
+  position: absolute;
+  top: -52px;
+  inset-inline: 0;
+  height: 52px;
   display: grid;
   place-items: center;
-  color: var(--faint);
-  transition: height 0.2s var(--ease);
+  clip-path: inset(max(0px, calc(52px - var(--pull, 0px))) 0 0);
+  transition-property: translate, clip-path;
+  color: var(--muted);
+  pointer-events: none;
 }
 .ptr.armed {
   color: var(--accent-text);
+}
+.ptr-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+}
+.ptr-icon .i {
+  width: 22px;
+  height: 22px;
+  transform-box: view-box;
+  transform-origin: center;
+}
+.ptr.refreshing .i {
+  animation: ptr-spin 0.8s linear infinite;
+}
+@keyframes ptr-spin {
+  from { transform: rotate(180deg); }
+  to { transform: rotate(540deg); }
 }
 .scroller {
   flex: 1;
@@ -1273,8 +1310,8 @@ textarea:focus {
   outline-offset: -2px;
   border-radius: var(--r-sm);
 }
-.row.settle {
-  transition: transform 0.28s var(--ease), background 0.12s;
+.row-wrap.settle .row {
+  transition: translate 180ms var(--ease), background-color 140ms var(--ease);
 }
 .row-unread {
   position: absolute;
@@ -1410,18 +1447,23 @@ textarea:focus {
   inset: 0;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 26px;
+  gap: 6px;
+  padding: 0 14px;
   color: #fff;
   font-weight: 650;
   font-size: 14px;
-  transition: opacity 0.1s;
+  pointer-events: none;
 }
 .swipe-bg.left {
   justify-content: flex-start;
+  clip-path: inset(0 max(0px, calc(100% - var(--swipe-offset))) 0 0);
 }
 .swipe-bg.right {
   justify-content: flex-end;
+  clip-path: inset(0 0 0 max(0px, calc(100% + var(--swipe-offset))));
+}
+.row-wrap.settle .swipe-bg {
+  transition: clip-path 180ms var(--ease);
 }
 .swipe-bg .i {
   width: 22px;
@@ -1432,20 +1474,20 @@ textarea:focus {
   transform: scale(1.18);
 }
 .sw-archive {
-  background: #10b981;
+  background: #087c5a;
 }
 .sw-trash {
   background: var(--danger);
 }
 .sw-read {
-  background: var(--blue);
+  background: #087588;
 }
 .sw-pin {
   background: #e3a700;
+  color: #182030;
 }
 .sw-none {
-  background: var(--surface-2);
-  color: var(--muted);
+  display: none;
 }
 
 .empty {
@@ -3505,13 +3547,16 @@ textarea:focus {
     bottom: 0;
     width: min(300px, 86vw);
     padding-left: var(--sal);
-    transform: translateX(-102%);
-    transition: transform 0.28s var(--ease), box-shadow 0.28s;
+    transform: translate3d(-102%, 0, 0);
+    transition: transform 150ms ease-in, visibility 0s 150ms;
     visibility: hidden;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .sidebar { transition-delay: 0s; }
+  }
   .drawer-open .sidebar {
-    transform: none;
-    box-shadow: var(--shadow-lg);
+    transform: translate3d(0, 0, 0);
+    transition: transform 180ms var(--ease);
     visibility: visible;
   }
   .scrim {
@@ -3522,7 +3567,7 @@ textarea:focus {
     background: rgba(15, 18, 34, 0.32);
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.25s;
+    transition: opacity 150ms ease-out;
   }
   .drawer-open .scrim {
     opacity: 1;
@@ -4108,6 +4153,7 @@ textarea {
 
 /* Mail rows: clean edge-to-edge rows with luminous left account wire */
 .row {
+  translate: var(--swipe-offset, 0px) 0;
   background: transparent;
   margin: 0;
   height: 100%;
@@ -4209,8 +4255,7 @@ textarea {
 }
 
 /* Frosted glass overlays, command palette, dialogs, compose, auth, onboarding, settings */
-.overlay,
-.scrim {
+.overlay {
   background: rgba(8, 16, 36, 0.34);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
@@ -4261,13 +4306,12 @@ textarea {
   color: #1558d6;
 }
 
-/* Tablet breakpoint: edge-to-edge 2-panel glass + frosted drawer + Prism FAB */
+/* Tablet breakpoint: edge-to-edge 2-panel glass + drawer + Prism FAB */
 @media (max-width: 1099px) {
   .sidebar {
     border-radius: 0;
-    background: var(--glass-strong);
-    -webkit-backdrop-filter: blur(32px) saturate(185%);
-    backdrop-filter: blur(32px) saturate(185%);
+    background: linear-gradient(var(--glass-strong), var(--glass-strong)), var(--bg);
+    box-shadow: var(--shadow-lg);
     border: 0;
     border-right: 1px solid var(--border);
   }

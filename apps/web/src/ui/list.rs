@@ -1252,7 +1252,9 @@ fn VirtualList() -> impl IntoView {
     let scroll_top = RwSignal::new(0.0f64);
     let viewport = RwSignal::new(900.0f64);
     let pull = RwSignal::new(0.0f64);
-    let pull_start = StoredValue::new(None::<f64>);
+    let pull_start = StoredValue::new(None::<(i32, i32)>);
+    let pulling = RwSignal::new(false);
+    const REFRESH_THRESHOLD: f64 = 64.0;
     let refreshing = RwSignal::new(false);
 
     let row_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 64.0 } else { 92.0 });
@@ -1315,9 +1317,8 @@ fn VirtualList() -> impl IntoView {
         }
     };
 
-    // Attach passive scroll + touch listeners directly to the scroller so the
-    // browser compositor never blocks 120Hz scroll startup on the main thread,
-    // and coalesce scroll_top reads to once per display vsync via rAF.
+    // Coalesce passive scroll events into one scroll_top read per frame.
+    // Only touchmove can cancel scrolling, once a downward pull is recognized.
     let listeners_attached = StoredValue::new(false);
     Effect::new(move |_| {
         let Some(el) = scroller.get() else { return };
@@ -1367,12 +1368,12 @@ fn VirtualList() -> impl IntoView {
         );
 
         let touch_start_cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |ev: web_sys::TouchEvent| {
-            let at_top = scroller.get_untracked().map(|e| e.scroll_top() <= 0).unwrap_or(false);
-            if at_top {
-                if let Some(t) = ev.touches().get(0) {
-                    pull_start.set_value(Some(t.client_y() as f64));
-                }
-            }
+            let start = (el.scroll_top() <= 0 && !refreshing.get_untracked() && ev.touches().length() == 1)
+                .then(|| ev.touches().get(0).map(|t| (t.client_x(), t.client_y())))
+                .flatten();
+            pull_start.set_value(start);
+            pulling.set(false);
+            pull.set(0.0);
         });
         let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
             "touchstart",
@@ -1381,36 +1382,58 @@ fn VirtualList() -> impl IntoView {
         );
 
         let touch_move_cb = Closure::<dyn FnMut(web_sys::TouchEvent)>::new(move |ev: web_sys::TouchEvent| {
-            if let (Some(y0), Some(t)) = (pull_start.get_value(), ev.touches().get(0)) {
-                let dy = t.client_y() as f64 - y0;
-                if dy > 0.0 {
-                    pull.set((dy * 0.45).min(96.0));
-                } else {
-                    pull.set(0.0);
+            let Some((x0, y0)) = pull_start.get_value() else { return };
+            let Some(t) = ev.touches().get(0) else { return };
+            let dx = (t.client_x() - x0).abs();
+            let dy = t.client_y() - y0;
+            let active = pulling.get_untracked();
+            if ev.touches().length() != 1 || !ev.cancelable()
+                || (!active && (dy < -6 || (dx > 6 && dx > dy)))
+            {
+                pull_start.set_value(None);
+                pulling.set(false);
+                pull.set(0.0);
+                return;
+            }
+            if active || (dy > 6 && dy > dx) {
+                ev.prevent_default();
+                if !active {
+                    pulling.set(true);
                 }
+                let distance = f64::from(dy.max(0));
+                // Direct tracking up to the threshold, with resistance beyond it.
+                pull.set((distance.min(REFRESH_THRESHOLD)
+                    + (distance - REFRESH_THRESHOLD).max(0.0) * 0.3).min(112.0));
             }
         });
+        let move_opts = web_sys::AddEventListenerOptions::new();
+        move_opts.set_passive(false);
         let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
             "touchmove",
             touch_move_cb.as_ref().unchecked_ref(),
-            &opts,
+            &move_opts,
         );
 
-        let touch_end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            if pull.get_untracked() > 64.0 {
+        let touch_end_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+            if ev.type_() == "touchend" && pull.get_untracked() >= REFRESH_THRESHOLD {
                 refreshing.set(true);
                 crate::js::vibrate(8);
-                sync::sync_now(app);
-                set_timeout(move || refreshing.set(false), std::time::Duration::from_millis(900));
+                spawn_local(async move {
+                    sync::request_sync(app).await;
+                    refreshing.try_set(false);
+                });
             }
+            pulling.set(false);
             pull.set(0.0);
             pull_start.set_value(None);
         });
-        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
-            "touchend",
-            touch_end_cb.as_ref().unchecked_ref(),
-            &opts,
-        );
+        for event in ["touchend", "touchcancel"] {
+            let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+                event,
+                touch_end_cb.as_ref().unchecked_ref(),
+                &opts,
+            );
+        }
 
         // Keep closures alive for the component lifetime, detaching on cleanup.
         let held = StoredValue::new_local((target, scroll_cb, touch_start_cb, touch_move_cb, touch_end_cb));
@@ -1419,7 +1442,9 @@ fn VirtualList() -> impl IntoView {
                 let _ = t.remove_event_listener_with_callback("scroll", sc.as_ref().unchecked_ref());
                 let _ = t.remove_event_listener_with_callback("touchstart", ts.as_ref().unchecked_ref());
                 let _ = t.remove_event_listener_with_callback("touchmove", tm.as_ref().unchecked_ref());
-                let _ = t.remove_event_listener_with_callback("touchend", te.as_ref().unchecked_ref());
+                for event in ["touchend", "touchcancel"] {
+                    let _ = t.remove_event_listener_with_callback(event, te.as_ref().unchecked_ref());
+                }
             });
         });
     });
@@ -1537,38 +1562,43 @@ fn VirtualList() -> impl IntoView {
     });
 
     view! {
-        <div class="ptr" style:height=move || format!("{}px", if refreshing.get() { 56.0 } else { pull.get() })
-             class:armed={move || pull.get() > 64.0 || refreshing.get()} aria-hidden="true">
-            <span class="ptr-icon" class:spin=move || refreshing.get()
-                  style:transform=move || format!("rotate({}deg)", pull.get() * 3.0)>{icon("refresh")}</span>
-        </div>
-        <div class="scroller" node_ref=scroller
-             role="list" aria-label="Conversations" tabindex="-1">
-            <Show when=move || empty.get() && !matches!(ctx.search_state.get(), SearchState::Loading(_)) fallback=|| ()>
-                <EmptyState />
-            </Show>
-            <div class="vlist" style:height=move || format!("{}px", total.get())>
-                <For each=move || visible_keys.get() key=|k| *k let:k>
-                    {match k {
-                        ItemKey::Bundle(sec) => view! { <CategoryBundle sec pos_map offsets /> }.into_any(),
-                        ItemKey::Row(id) => view! { <MessageRow id pos_map offsets multi_account account_emails open_id /> }.into_any(),
-                    }}
-                </For>
+        <div class="list-scroll-area" class:pulling=move || pulling.get()
+             style:--pull=move || format!("{}px", if refreshing.get() { 52.0 } else { pull.get() })>
+            <div class="ptr" class:armed={move || pull.get() >= REFRESH_THRESHOLD || refreshing.get()}
+                 class:refreshing=move || refreshing.get() aria-hidden="true">
+                <span class="ptr-icon"
+                      style:transform=move || format!("rotate({}deg)", pull.get().min(REFRESH_THRESHOLD) * 180.0 / REFRESH_THRESHOLD)>
+                    <svg class="i" viewBox="0 0 24 24"><use href="#i-refresh"></use></svg>
+                </span>
             </div>
-            <Show when=move || ctx.loading_search_page.get()>
-                <div class="list-foot" role="status">"Loading more matches…"</div>
-            </Show>
-            <Show when=move || ctx.next_search_page.with(|cursor| cursor.is_some()) && !ctx.loading_search_page.get()>
-                <div class="list-foot">
-                    <button class="btn sm" disabled=move || !app.online.get()
-                        on:click=move |_| ctx.load_search_page()>
-                        {move || if ctx.failed_search_page.get() { "Retry loading more matches" } else { "Load more matches" }}
-                    </button>
+            <div class="scroller" node_ref=scroller
+                 role="list" aria-label="Conversations" tabindex="-1">
+                <Show when=move || empty.get() && !matches!(ctx.search_state.get(), SearchState::Loading(_)) fallback=|| ()>
+                    <EmptyState />
+                </Show>
+                <div class="vlist" style:height=move || format!("{}px", total.get())>
+                    <For each=move || visible_keys.get() key=|k| *k let:k>
+                        {match k {
+                            ItemKey::Bundle(sec) => view! { <CategoryBundle sec pos_map offsets /> }.into_any(),
+                            ItemKey::Row(id) => view! { <MessageRow id pos_map offsets multi_account account_emails open_id /> }.into_any(),
+                        }}
+                    </For>
                 </div>
-            </Show>
-            <Show when=move || app.loading_older.get()>
-                <div class="list-foot">"Loading older messages…"</div>
-            </Show>
+                <Show when=move || ctx.loading_search_page.get()>
+                    <div class="list-foot" role="status">"Loading more matches…"</div>
+                </Show>
+                <Show when=move || ctx.next_search_page.with(|cursor| cursor.is_some()) && !ctx.loading_search_page.get()>
+                    <div class="list-foot">
+                        <button class="btn sm" disabled=move || !app.online.get()
+                            on:click=move |_| ctx.load_search_page()>
+                            {move || if ctx.failed_search_page.get() { "Retry loading more matches" } else { "Load more matches" }}
+                        </button>
+                    </div>
+                </Show>
+                <Show when=move || app.loading_older.get()>
+                    <div class="list-foot">"Loading older messages…"</div>
+                </Show>
+            </div>
         </div>
     }
 }
@@ -1810,7 +1840,7 @@ fn MessageRow(
     let dx = RwSignal::new(0.0f64);
     let start = StoredValue::new(None::<(f64, f64)>);
     let swiping = StoredValue::new(false);
-    let suppress_click = StoredValue::new(false);
+    let suppress_click = RwSignal::new(false);
     let settling = RwSignal::new(false);
     let is_open = Memo::new(move |_| {
         let Some(o) = open_id.get() else { return false };
@@ -1828,7 +1858,7 @@ fn MessageRow(
     });
 
     let on_down = move |ev: leptos::ev::PointerEvent| {
-        if ev.pointer_type() == "mouse" {
+        if ev.pointer_type() == "mouse" || !ev.is_primary() {
             return;
         }
         start.set_value(Some((ev.client_x() as f64, ev.client_y() as f64)));
@@ -1836,6 +1866,9 @@ fn MessageRow(
         settling.set(false);
     };
     let on_move = move |ev: leptos::ev::PointerEvent| {
+        if !ev.is_primary() {
+            return;
+        }
         let Some((x0, y0)) = start.get_value() else { return };
         let ddx = ev.client_x() as f64 - x0;
         let ddy = ev.client_y() as f64 - y0;
@@ -1854,17 +1887,20 @@ fn MessageRow(
             ev.prevent_default();
             let s = app.settings.get_untracked();
             let allowed = if ddx < 0.0 { s.swipe_left != SwipeAction::None } else { s.swipe_right != SwipeAction::None };
-            let v = if allowed { ddx } else { ddx * 0.15 };
+            let v = if allowed { ddx } else { 0.0 };
             dx.set(v.clamp(-260.0, 260.0));
         }
     };
-    let on_up = move |_ev: leptos::ev::PointerEvent| {
+    let on_up = move |ev: leptos::ev::PointerEvent| {
+        if !ev.is_primary() {
+            return;
+        }
         if swiping.get_value() {
-            suppress_click.set_value(true);
+            suppress_click.set(true);
             let d = dx.get_untracked();
             let s = app.settings.get_untracked();
             settling.set(true);
-            if let Some(row) = row_sig.get_untracked() {
+            if let Some(row) = row_sig.get_untracked().filter(|_| ev.type_() == "pointerup") {
                 if d < -96.0 && s.swipe_left != SwipeAction::None {
                     crate::js::vibrate(10);
                     perform_swipe(app, s.swipe_left, &row);
@@ -1874,7 +1910,7 @@ fn MessageRow(
                 }
             }
             dx.set(0.0);
-            set_timeout(move || suppress_click.set_value(false), std::time::Duration::from_millis(60));
+            set_timeout(move || { suppress_click.try_set(false); }, std::time::Duration::from_millis(60));
         }
         start.set_value(None);
         swiping.set_value(false);
@@ -1904,7 +1940,7 @@ fn MessageRow(
     };
 
     let on_click = move |ev: leptos::ev::MouseEvent| {
-        if suppress_click.get_value() {
+        if suppress_click.get_untracked() {
             ev.prevent_default();
             return;
         }
@@ -1999,21 +2035,22 @@ fn MessageRow(
     };
 
     view! {
-        <div class="row-wrap" style:transform=move || format!("translate3d(0,{}px,0)", top.get()) role="listitem">
+        <div class="row-wrap" class:settle=move || settling.get()
+             style:--swipe-offset=move || format!("{}px", dx.get())
+             style:transform=move || format!("translate3d(0,{}px,0)", top.get()) role="listitem">
             <div class=move || format!("swipe-bg left {}", swipe_right.get().2)
                  class:armed={move || dx.get() > 96.0}
-                 style:opacity={move || if dx.get() > 4.0 { "1" } else { "0" }}>
+                 aria-hidden="true">
                 {move || icon(swipe_right.get().0)}<span>{move || swipe_right.get().1}</span>
             </div>
             <div class=move || format!("swipe-bg right {}", swipe_left.get().2)
                  class:armed={move || dx.get() < -96.0}
-                 style:opacity={move || if dx.get() < -4.0 { "1" } else { "0" }}>
+                 aria-hidden="true">
                 <span>{move || swipe_left.get().1}</span>{move || icon(swipe_left.get().0)}
             </div>
             <a class="row" href=href
-               class:unread=is_unread class:open=move || is_open.get() class:selected=move || is_selected.get() class:settle=move || settling.get()
+               class:unread=is_unread class:open=move || is_open.get() class:selected=move || is_selected.get()
                style:--wire-c=move || row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default())
-               style:transform=move || { let d = dx.get(); if d == 0.0 { String::new() } else { format!("translate3d({d}px,0,0)") } }
                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up
                on:click=on_click on:contextmenu=on_contextmenu
                aria-current=move || is_open.get().then_some("true")
@@ -2027,7 +2064,9 @@ fn MessageRow(
                     on:click=move |ev| {
                         ev.prevent_default();
                         ev.stop_propagation();
-                        toggle_select(ev.shift_key());
+                        if !suppress_click.get_untracked() {
+                            toggle_select(ev.shift_key());
+                        }
                     }>
                     <Avatar addr=init.from.clone() />
                     <span class="row-chk" class:on=move || is_selected.get()>{icon("check")}</span>
