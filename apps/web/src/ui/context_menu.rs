@@ -193,8 +193,8 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                     <div class="ctx-cat-block">
                                         <div class="ctx-cat-label">{icon("tag")}<span>"Smart category"</span></div>
                                         <div class="ctx-cat-pills" role="group" aria-label="Category">
-                                            {[(Category::People, "People"), (Category::Notification, "Notif"), (Category::Newsletter, "News")].into_iter().map(|(cat, lbl)| {
-                                                let active = cat == category;
+                                            {crate::state::category_choices(app).into_iter().map(|(cat, lbl)| {
+                                                let active = app.settings.with(|s| s.inbox_grouping.effective(category) == cat);
                                                 view! {
                                                     <button type="button" class="ctx-cat-pill" class:on=active
                                                         on:click=move |_| run_act(MessageAction::SetCategory { category: cat, remember_sender: remember.get_untracked() })>
@@ -279,12 +279,10 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                                         crate::router::InboxCategory::Pinned => {
                                                             x.flags.flagged && !matches!(r, FolderRole::Trash | FolderRole::Spam)
                                                         }
-                                                        crate::router::InboxCategory::Notification => {
-                                                            r == FolderRole::Inbox && !x.flags.flagged && x.category == Category::Notification
-                                                        }
-                                                        crate::router::InboxCategory::Newsletter => {
-                                                            r == FolderRole::Inbox && !x.flags.flagged && x.category == Category::Newsletter
-                                                        }
+                                                        category => r == FolderRole::Inbox && !x.flags.flagged
+                                                            && category.mail_category() == Some(x.category)
+                                                            && app.settings.with_untracked(|s| s.inbox_grouping.effective(x.category) == x.category),
+
                                                     }
                                                 }
                                             }

@@ -553,8 +553,16 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         <div class="reader-tags">
                             {move || account.get().map(|a| view! { <span class="tag">{dot(a.color.clone())}{a.email.clone()}</span> })}
                             {move || head.get().map(|h| {
-                                let cur_cat = h.category;
-                                let (l, c) = match cur_cat { Category::People => ("People", "cat-people"), Category::Notification => ("Notification", "cat-notif"), Category::Newsletter => ("Newsletter", "cat-news") };
+                                let (cur_cat, l) = app.settings.with(|settings| {
+                                    let grouping = &settings.inbox_grouping;
+                                    (grouping.effective(h.category), grouping.name(h.category).to_string())
+                                });
+                                let c = match cur_cat {
+                                    Category::People => "cat-people",
+                                    Category::Notification => "cat-notif",
+                                    Category::Newsletter => "cat-news",
+                                    Category::Unsorted | Category::Custom(_) => "",
+                                };
                                 view! {
                                     <span class="pop-anchor">
                                         <button type="button" class=format!("tag tag-cat {c}") title="Change Smart Inbox category"
@@ -565,7 +573,8 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                         <Show when=move || cat_open.get()>
                                             <div class="menu cat-pop" role="menu">
                                                 <div class="menu-title">"Move to category"</div>
-                                                {[(Category::People, "People", "users"), (Category::Notification, "Notification", "bell"), (Category::Newsletter, "Newsletter", "news")].into_iter().map(|(cat, lbl, ic)| {
+                                                {crate::state::category_choices(app).into_iter().map(|(cat, lbl)| {
+                                                    let ic = crate::state::category_icon(cat);
                                                     view! {
                                                         <button type="button" role="menuitem" class:on=cat == cur_cat on:click=move |_| {
                                                             let ids = super::list::ctx().ids_for(id);

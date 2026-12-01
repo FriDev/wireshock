@@ -1,21 +1,23 @@
 //! Minimal hash router (`/#/...`) — works with static hosting and keeps the
 //! OAuth return route `/#/accounts/<id>?connected=1` intact.
 use crate::api::enc;
-use wireshock_types::{AccountId, FolderId, FolderRole, MessageId};
+use wireshock_types::{AccountId, Category, FolderId, FolderRole, MessageId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InboxCategory {
     Pinned,
     Notification,
     Newsletter,
+    Custom(u32),
 }
 
 impl InboxCategory {
-    pub fn slug(self) -> &'static str {
+    pub fn slug(self) -> String {
         match self {
-            InboxCategory::Pinned => "pinned",
-            InboxCategory::Notification => "notifications",
-            InboxCategory::Newsletter => "newsletters",
+            InboxCategory::Pinned => "pinned".into(),
+            InboxCategory::Notification => "notifications".into(),
+            InboxCategory::Newsletter => "newsletters".into(),
+            InboxCategory::Custom(id) => Category::Custom(id).key(),
         }
     }
 
@@ -24,17 +26,31 @@ impl InboxCategory {
             "pinned" => Some(InboxCategory::Pinned),
             "notifications" | "notification" => Some(InboxCategory::Notification),
             "newsletters" | "newsletter" => Some(InboxCategory::Newsletter),
-            _ => None,
+            key => match Category::parse(key)? {
+                Category::Custom(id) => Some(Self::Custom(id)),
+                _ => None,
+            },
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            InboxCategory::Pinned => "Pinned",
-            InboxCategory::Notification => "Notifications",
-            InboxCategory::Newsletter => "Newsletters",
-        }
+    pub fn mail_category(self) -> Option<Category> {
+        Some(match self {
+            Self::Pinned => return None,
+            Self::Notification => Category::Notification,
+            Self::Newsletter => Category::Newsletter,
+            Self::Custom(id) => Category::Custom(id),
+        })
     }
+
+    pub fn from_mail_category(category: Category) -> Option<Self> {
+        Some(match category {
+            Category::Notification => Self::Notification,
+            Category::Newsletter => Self::Newsletter,
+            Category::Custom(id) => Self::Custom(id),
+            Category::People | Category::Unsorted => return None,
+        })
+    }
+
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -10,6 +10,7 @@ pub mod accounts;
 pub mod actions;
 pub mod api;
 pub mod assistant;
+pub mod categorization;
 pub mod messages;
 mod mcp;
 pub mod notify;
@@ -42,6 +43,7 @@ pub struct TenantCtx {
     pub store: Store,
     pub host: Rc<dyn TenantHost>,
     mem: RefCell<Mem>,
+    categorizing: std::cell::Cell<bool>,
 }
 
 #[derive(Default)]
@@ -334,6 +336,7 @@ impl Tenant {
                 store,
                 host,
                 mem: RefCell::new(Mem::default()),
+                categorizing: Default::default(),
             }),
         }
     }

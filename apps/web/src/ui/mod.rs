@@ -1,4 +1,5 @@
 mod ai_reply;
+mod categories;
 mod assistant;
 pub mod admin;
 pub mod auth;

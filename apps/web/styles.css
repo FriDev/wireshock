@@ -4750,11 +4750,14 @@ textarea {
 }
 .ctx-cat-pills {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
+  max-height: min(28dvh, 190px);
+  overflow: auto;
 }
 .ctx-cat-pill {
-  height: 28px;
+  min-height: 28px;
+  overflow-wrap: anywhere;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--glass-subtle);
@@ -4813,7 +4816,9 @@ textarea {
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
-  min-width: 224px;
+  width: min(250px, calc(100vw - 40px));
+  max-height: min(50dvh, 360px);
+  overflow: auto;
   z-index: 40;
   padding: 6px;
   border-radius: 13px;
@@ -4828,8 +4833,8 @@ textarea {
   align-items: center;
   gap: 9px;
   width: 100%;
-  height: 34px;
-  padding: 0 10px;
+  min-height: 34px;
+  padding: 4px 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -4839,6 +4844,8 @@ textarea {
 }
 .cat-pop button span {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   text-align: left;
 }
 .cat-pop button:hover,
@@ -5631,7 +5638,8 @@ textarea {
   gap: 8px;
 }
 
-.ai-provider-form input {
+.ai-provider-form input,
+.inbox-category-editor textarea {
   width: 100%;
   min-height: 38px;
   padding: 6px 8px;
@@ -5772,6 +5780,36 @@ textarea {
   .ai-settings-card select,
   .compose-ai button,
   .compose-ai select {
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+}
+
+.inbox-group-settings {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.inbox-category-editor {
+  padding-block: 4px 16px;
+}
+
+.inbox-category-editor textarea {
+  min-height: 62px;
+  resize: vertical;
+}
+
+.inbox-category-editor .assistant-row,
+.inbox-group-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 850px), (pointer: coarse) {
+  .ctx-cat-pill,
+  .cat-pop button,
+  .inbox-group-settings :is(button, select),
+  .inbox-group-settings a.btn {
     min-height: 44px;
     touch-action: manipulation;
   }

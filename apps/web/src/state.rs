@@ -327,11 +327,7 @@ impl App {
                 if account.is_some_and(|aid| a.account_id != aid) {
                     continue;
                 }
-                let c = match cat {
-                    crate::router::InboxCategory::Pinned => a.pinned,
-                    crate::router::InboxCategory::Notification => a.notification,
-                    crate::router::InboxCategory::Newsletter => a.newsletter,
-                };
+                let c = cat.mail_category().map_or(a.pinned, |category| a.bucket(category));
                 out.total = out.total.saturating_add(c.total);
                 out.unread = out.unread.saturating_add(c.unread);
             }
@@ -538,10 +534,18 @@ pub fn signature_block_html(raw: &str) -> String {
     }
 }
 
-pub fn category_label(c: Category) -> &'static str {
-    match c {
-        Category::People => "People",
-        Category::Notification => "Notification",
-        Category::Newsletter => "Newsletter",
+pub fn category_choices(app: App) -> Vec<(Category, String)> {
+    app.settings.with(|settings| settings.inbox_grouping.groups.iter()
+        .map(|group| (group.category, group.name.clone()))
+        .chain(std::iter::once((Category::Unsorted, "Unsorted".into())))
+        .collect())
+}
+
+pub fn category_icon(category: Category) -> &'static str {
+    match category {
+        Category::People => "users",
+        Category::Notification => "bell",
+        Category::Newsletter => "news",
+        Category::Unsorted | Category::Custom(_) => "tag",
     }
 }

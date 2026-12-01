@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::{Host, Url};
 use wireshock_types::{
-    GenerateReply, GeneratedReply, ReplyModel, ReplyProvider, SaveReplyProvider,
+    GenerateReply, GeneratedReply, ManagedAiProvider, ReplyModel, ReplyProvider, SaveReplyProvider,
 };
 
 use super::{messages, TenantCtx};
@@ -17,8 +17,8 @@ const CONNECTIONS: &str = "reply_providers";
 const LEGACY_ID: &str = "legacy";
 const API_KEY_AAD: &str = "reply_provider_key";
 
-#[derive(Serialize, Deserialize)]
-struct Connection {
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Connection {
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -137,7 +137,7 @@ pub fn save(
     };
     let current = index.map(|index| &providers[index]);
 
-    let mut url = endpoint(&input.endpoint)?;
+    let mut url = endpoint(input.managed.map_or(input.endpoint.as_str(), |provider| provider.chat_base()))?;
     let path = url.path().trim_end_matches('/');
     let path = if path.ends_with("/chat/completions") {
         path.to_string()
@@ -146,11 +146,15 @@ pub fn save(
     };
     url.set_path(&path);
     let endpoint = url.to_string();
-    let model = input.model.trim().to_string();
+    let model = if input.model.trim().is_empty() {
+        input.managed.map_or("", ManagedAiProvider::default_reply_model)
+    } else {
+        input.model.trim()
+    }.to_string();
     if !model.is_empty() && !valid_model(&model) {
         return Err(ApiErr::bad_request("Enter a model ID"));
     }
-    let name = input.name.trim();
+    let name = input.managed.map_or(input.name.trim(), |provider| provider.name());
     if name.len() > 120 || name.chars().any(char::is_control) {
         return Err(ApiErr::bad_request("Enter a shorter provider name"));
     }
@@ -168,9 +172,13 @@ pub fn save(
             Some(ctx.cipher()?.encrypt(key.as_bytes(), API_KEY_AAD))
         }
         None => current
-            .filter(|current| current.endpoint == endpoint)
+            .filter(|current| current.endpoint == endpoint
+                || input.managed.is_some() && chat_url(&current.endpoint).is_ok_and(|url| url.as_str() == endpoint))
             .and_then(|current| current.encrypted_key.clone()),
     };
+    if input.managed.is_some() && encrypted_key.is_none() {
+        return Err(ApiErr::bad_request("Enter your provider API key"));
+    }
     let stored = Connection {
         id: current
             .map(|provider| provider.id.clone())
@@ -186,29 +194,35 @@ pub fn save(
         None => providers.push(stored),
     }
     store_connections(ctx, &providers)?;
+    if ManagedAiProvider::from_endpoint(&public.endpoint).is_none() || !public.has_key {
+        super::categorization::disconnect(ctx, &public.id)?;
+    }
     Ok(public)
 }
 
 pub fn remove(ctx: &TenantCtx, id: Option<&str>) -> ApiResult<Response> {
     let mut providers = connections(ctx)?;
-    if let Some(id) = id {
+    let removed = if let Some(id) = id {
         let index = providers
             .iter()
             .position(|provider| provider.id == id)
             .ok_or_else(|| ApiErr::not_found("Reply provider"))?;
-        providers.remove(index);
-    } else if !providers.is_empty() {
-        providers.remove(0);
-    }
+        Some(providers.remove(index))
+    } else {
+        (!providers.is_empty()).then(|| providers.remove(0))
+    };
     store_connections(ctx, &providers)?;
+    if let Some(removed) = removed {
+        super::categorization::disconnect(ctx, &removed.id)?;
+    }
     http::ok()
 }
 
-fn valid_model(value: &str) -> bool {
+pub(super) fn valid_model(value: &str) -> bool {
     !value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_control)
 }
 
-fn provider_headers(ctx: &TenantCtx, stored: &Connection) -> ApiResult<Vec<(String, String)>> {
+pub(super) fn provider_headers(ctx: &TenantCtx, stored: &Connection) -> ApiResult<Vec<(String, String)>> {
     let mut headers = vec![
         ("accept".into(), "application/json".into()),
         ("content-type".into(), "application/json".into()),
@@ -267,22 +281,35 @@ struct DiscoveredModel {
     api: Option<serde_json::Value>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    architecture: Option<ModelArchitecture>,
 }
 
-fn parse_models(body: &[u8], opencode: bool) -> ApiResult<Vec<ReplyModel>> {
+#[derive(Deserialize)]
+struct ModelArchitecture {
+    #[serde(default)]
+    output_modalities: Vec<String>,
+}
+
+fn parse_catalog(body: &[u8], opencode: bool, decisions: bool) -> ApiResult<Vec<ReplyModel>> {
     let mut models = serde_json::from_slice::<ModelList>(body)
         .map_err(|_| ApiErr::connection_failed("Your provider returned an invalid model list"))?
         .data
         .into_iter()
         .filter(|model| valid_model(&model.id))
         .filter(|model| {
-            !matches!(
+            let is_decision = model.kind.as_deref() == Some("decision")
+                || model.architecture.as_ref().is_some_and(|architecture|
+                    architecture.output_modalities.iter().any(|modality| modality == "decisions"));
+            if decisions {
+                return is_decision;
+            }
+            !is_decision && !matches!(
                 model.kind.as_deref(),
                 Some("embedding" | "image" | "decision")
             )
         })
         .filter(|model| {
-            !opencode
+            decisions || !opencode
                 || model
                     .api
                     .as_ref()
@@ -299,6 +326,10 @@ fn parse_models(body: &[u8], opencode: bool) -> ApiResult<Vec<ReplyModel>> {
     models.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     Ok(models)
+}
+
+fn parse_models(body: &[u8], opencode: bool) -> ApiResult<Vec<ReplyModel>> {
+    parse_catalog(body, opencode, false)
 }
 
 fn provider_error(
@@ -360,8 +391,7 @@ pub async fn models(
         ));
     }
     let url = models_url(&stored.endpoint)?;
-    let opencode =
-        url.host_str() == Some("opencode.ai") && !url.path().starts_with("/inference/go/");
+    let opencode = url.host_str() == Some("opencode.ai");
     let headers = provider_headers(ctx, &stored)?;
     let response = ctx
         .env
@@ -379,6 +409,37 @@ pub async fn models(
         return Err(provider_error(&response, "model discovery", &headers));
     }
     parse_models(&response.body, opencode)
+}
+
+pub(super) fn decision_connection(ctx: &TenantCtx, id: &str) -> ApiResult<(Connection, ManagedAiProvider)> {
+    let stored = connections(ctx)?.into_iter()
+        .find(|provider| provider.id == id)
+        .ok_or_else(|| ApiErr::not_found("AI provider"))?;
+    let kind = ManagedAiProvider::from_endpoint(&stored.endpoint)
+        .ok_or_else(|| ApiErr::bad_request("Choose OpenCode Go or OpenRouter for automatic categorization"))?;
+    if stored.encrypted_key.is_none() {
+        return Err(ApiErr::bad_request("Add an API key to this provider first"));
+    }
+    Ok((stored, kind))
+}
+
+pub async fn decision_models(ctx: &TenantCtx, id: &str) -> ApiResult<Vec<ReplyModel>> {
+    let (stored, kind) = decision_connection(ctx, id)?;
+    let url = match kind {
+        ManagedAiProvider::OpenCodeGo => "https://opencode.ai/inference/go/v1/models",
+        ManagedAiProvider::OpenRouter => "https://openrouter.ai/api/v1/models?output_modalities=decisions",
+    };
+    let response = ctx.env.http.fetch_reply(HttpRequest {
+        method: ::http::Method::GET,
+        url: url.into(),
+        headers: provider_headers(ctx, &stored)?,
+        body: None,
+        timeout_ms: 12_000,
+    }).await.map_err(|_| ApiErr::connection_failed("Could not load decision models"))?;
+    if !(200..300).contains(&response.status) {
+        return Err(ApiErr::connection_failed(format!("Could not load decision models (HTTP {})", response.status)));
+    }
+    parse_catalog(&response.body, false, true)
 }
 
 fn opencode_headers(
@@ -528,7 +589,7 @@ pub async fn generate(ctx: &TenantCtx, input: GenerateReply) -> ApiResult<Genera
 #[cfg(test)]
 mod tests {
     use super::{
-        chat_url, endpoint, models_url, opencode_headers, parse_models, provider_error,
+        chat_url, endpoint, models_url, opencode_headers, parse_catalog, parse_models, provider_error,
         HttpResponse,
     };
 
@@ -584,6 +645,23 @@ mod tests {
         );
         assert_eq!(models[0].name.as_deref(), Some("Alpha"));
         assert_eq!(parse_models(body, false).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn decision_catalogs_are_separate_from_reply_models() {
+        let models = br#"{"data":[
+            {"id":"jev-1.14","type":"decision","api":{"systemone":{}}},
+            {"id":"typesafe/jev-1.14","architecture":{"output_modalities":["decisions"]}},
+            {"id":"chat","type":"chat","api":{"chat-completions":{}}},
+            {"id":"embedding","type":"embedding"}
+        ]}"#;
+        let decisions = parse_catalog(models, false, true).unwrap();
+        assert_eq!(
+            decisions.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            ["jev-1.14", "typesafe/jev-1.14"]
+        );
+        assert_eq!(parse_models(models, true).unwrap()[0].id, "chat");
+        assert_eq!(parse_models(models, false).unwrap().len(), 1);
     }
 
     #[test]

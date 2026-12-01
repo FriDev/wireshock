@@ -523,7 +523,7 @@ pub struct Flags {
 
 /// Spark-style smart inbox grouping, computed on ingest.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String", into = "String")]
 pub enum Category {
     /// Mail from real people (default).
     #[default]
@@ -532,6 +532,102 @@ pub enum Category {
     Notification,
     /// Bulk / mailing lists (List-Unsubscribe, List-Id, Precedence: bulk).
     Newsletter,
+    Unsorted,
+    Custom(u32),
+}
+
+impl Category {
+    pub fn key(self) -> String {
+        match self {
+            Self::People => "people".into(),
+            Self::Notification => "notification".into(),
+            Self::Newsletter => "newsletter".into(),
+            Self::Unsorted => "unsorted".into(),
+            Self::Custom(id) => format!("custom-{id}"),
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        Some(match key {
+            "people" => Self::People,
+            "notification" | "notifications" => Self::Notification,
+            "newsletter" | "newsletters" => Self::Newsletter,
+            "unsorted" => Self::Unsorted,
+            key => Self::Custom(key.strip_prefix("custom-")?.parse().ok()?),
+        })
+    }
+}
+
+impl TryFrom<String> for Category {
+    type Error = &'static str;
+
+    fn try_from(key: String) -> Result<Self, Self::Error> {
+        Self::parse(&key).ok_or("Unknown inbox category")
+    }
+}
+
+impl From<Category> for String {
+    fn from(category: Category) -> Self {
+        category.key()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxGroup {
+    pub category: Category,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoCategorization {
+    pub provider_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxGrouping {
+    pub revision: u64,
+    pub next_id: u32,
+    pub groups: Vec<InboxGroup>,
+    pub automatic: Option<AutoCategorization>,
+}
+
+impl InboxGrouping {
+    pub fn effective(&self, category: Category) -> Category {
+        if self.groups.iter().any(|group| group.category == category) {
+            category
+        } else {
+            Category::Unsorted
+        }
+    }
+
+    pub fn name(&self, category: Category) -> &str {
+        self.groups.iter().find(|group| group.category == category)
+            .map_or("Unsorted", |group| group.name.as_str())
+    }
+
+    pub fn bundles(&self) -> impl Iterator<Item = &InboxGroup> {
+        self.groups.iter().filter(|group| group.category != Category::People)
+    }
+}
+
+impl Default for InboxGrouping {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            next_id: 1,
+            groups: [
+                (Category::People, "People", "Personal conversations and direct email from people."),
+                (Category::Notification, "Notifications", "Automated receipts, alerts and account updates."),
+                (Category::Newsletter, "Newsletters", "Mailing lists, newsletters and bulk promotions."),
+            ].into_iter().map(|(category, name, description)| InboxGroup {
+                category, name: name.into(), description: description.into(),
+            }).collect(),
+            automatic: None,
+        }
+    }
+
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -679,6 +775,28 @@ pub struct AccountInboxCounts {
     pub people: CategoryCount,
     pub notification: CategoryCount,
     pub newsletter: CategoryCount,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub custom: std::collections::BTreeMap<u32, CategoryCount>,
+}
+
+impl AccountInboxCounts {
+    pub fn bucket(&self, category: Category) -> CategoryCount {
+        match category {
+            Category::People | Category::Unsorted => self.people,
+            Category::Notification => self.notification,
+            Category::Newsletter => self.newsletter,
+            Category::Custom(id) => self.custom.get(&id).copied().unwrap_or_default(),
+        }
+    }
+
+    pub fn bucket_mut(&mut self, category: Category) -> &mut CategoryCount {
+        match category {
+            Category::People | Category::Unsorted => &mut self.people,
+            Category::Notification => &mut self.notification,
+            Category::Newsletter => &mut self.newsletter,
+            Category::Custom(id) => self.custom.entry(id).or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -827,6 +945,52 @@ pub struct SaveDraftResponse {
 }
 
 /// Connection metadata safe to display after saving the write-only key.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedAiProvider {
+    OpenCodeGo,
+    OpenRouter,
+}
+
+impl ManagedAiProvider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenCodeGo => "OpenCode Go",
+            Self::OpenRouter => "OpenRouter",
+        }
+    }
+
+    pub const fn chat_base(self) -> &'static str {
+        match self {
+            Self::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+        }
+    }
+
+    pub fn default_reply_model(self) -> &'static str {
+        match self {
+            // Go documents general-purpose use of Decisions and coding use of chat.
+            Self::OpenCodeGo => "",
+            Self::OpenRouter => "openrouter/auto",
+        }
+    }
+
+    pub fn decision_model(self) -> &'static str {
+        match self {
+            Self::OpenCodeGo => "jev-1.14",
+            Self::OpenRouter => "typesafe/jev-1.14",
+        }
+    }
+
+    pub fn from_endpoint(endpoint: &str) -> Option<Self> {
+        match endpoint.trim_end_matches('/').trim_end_matches("/chat/completions") {
+            "https://opencode.ai/inference/go/openai/v1" | "https://opencode.ai/zen/go/v1" => Some(Self::OpenCodeGo),
+            "https://openrouter.ai/api/v1" => Some(Self::OpenRouter),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplyProvider {
     pub id: String,
@@ -839,8 +1003,12 @@ pub struct ReplyProvider {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SaveReplyProvider {
     #[serde(default)]
+    pub managed: Option<ManagedAiProvider>,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub endpoint: String,
+    #[serde(default)]
     pub model: String,
     /// None keeps the key only when the endpoint is unchanged; empty clears it.
     pub api_key: Option<String>,
@@ -1052,6 +1220,8 @@ pub struct Settings {
     pub theme: Theme,
     pub smart_inbox: bool,
     #[serde(default)]
+    pub inbox_grouping: InboxGrouping,
+    #[serde(default)]
     pub show_archived: bool,
     pub swipe_left: SwipeAction,
     pub swipe_right: SwipeAction,
@@ -1065,6 +1235,7 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             smart_inbox: true,
+            inbox_grouping: InboxGrouping::default(),
             show_archived: false,
             swipe_left: SwipeAction::Archive,
             swipe_right: SwipeAction::ToggleRead,

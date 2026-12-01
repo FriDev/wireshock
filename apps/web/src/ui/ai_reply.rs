@@ -2,17 +2,17 @@ use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use wireshock_types::{
-    GenerateReply, GeneratedReply, MessageId, ReplyModel, ReplyProvider, SaveReplyProvider,
+    GenerateReply, GeneratedReply, ManagedAiProvider, MessageId, ReplyModel, ReplyProvider, SaveReplyProvider,
 };
 
 use crate::api;
 use crate::state::app;
 
-const PROVIDERS: &str = "/api/assistant/reply-providers";
+pub(super) const PROVIDERS: &str = "/api/assistant/reply-providers";
 const PRESETS: &[(&str, &str)] = &[
-    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("OpenCode Go", ManagedAiProvider::OpenCodeGo.chat_base()),
+    ("OpenRouter", ManagedAiProvider::OpenRouter.chat_base()),
     ("OpenCode", "https://opencode.ai/inference/openai/v1"),
-    ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("Groq", "https://api.groq.com/openai/v1"),
     ("Mistral", "https://api.mistral.ai/v1"),
@@ -23,7 +23,7 @@ const PRESETS: &[(&str, &str)] = &[
 #[derive(Clone, Copy)]
 pub(super) struct ReplyModelChoice(pub RwSignal<Option<(String, String)>>);
 
-type ModelDiscovery = Option<Result<Vec<ReplyModel>, api::ApiErr>>;
+pub(super) type ModelDiscovery = Option<Result<Vec<ReplyModel>, api::ApiErr>>;
 
 async fn discover(provider: &ReplyProvider) -> Result<Vec<ReplyModel>, api::ApiErr> {
     api::get(&format!(
@@ -205,7 +205,7 @@ pub(super) fn AiSettings() -> impl IntoView {
             <Show when=move || !app.demo.get() fallback=|| view! { <div class="set-card empty-card"><p>"AI settings are available in a signed-in mailbox."</p></div> }>
                 <section class="set-card ai-settings-card" aria-labelledby="ai-providers-title">
                     <div class="assistant-row ai-settings-heading">
-                        <h3 id="ai-providers-title">"Reply providers"</h3>
+                        <h3 id="ai-providers-title">"AI providers"</h3>
                         <button type="button" class="btn primary sm"
                             on:click=move |_| editing.set(Some(ProviderEditor::Add))>"Add provider"</button>
                     </div>
@@ -225,14 +225,20 @@ pub(super) fn AiSettings() -> impl IntoView {
                                 let id = provider.id;
                                 view! {
                                     <li class="ai-provider-row">
-                                        <div><strong>{provider.name}</strong><p>{provider.endpoint}</p></div>
+                                        <div><strong>{provider.name}</strong><p>{
+                                            if ManagedAiProvider::from_endpoint(&provider.endpoint).is_some() {
+                                                "Decision models available".into()
+                                            } else {
+                                                provider.endpoint
+                                            }
+                                        }</p></div>
                                         <button type="button" class="btn ghost sm"
                                             on:click=move |_| editing.set(Some(ProviderEditor::Edit(id.clone())))>"Edit"</button>
                                     </li>
                                 }
                             }).collect_view();
                             view! {
-                                {if rows.is_empty() { view! { <p>"No reply providers added."</p> }.into_any() }
+                                {if rows.is_empty() { view! { <p>"No AI providers added."</p> }.into_any() }
                                  else { view! { <ul class="ai-provider-list">{rows}</ul> }.into_any() }}
                                 {current.map(|_| view! { <ProviderForm configured saved removed
                                     on_cancel=Callback::new(move |()| editing.set(None)) /> })}
@@ -240,6 +246,15 @@ pub(super) fn AiSettings() -> impl IntoView {
                         }
                     }}
                 </section>
+                <div class="set-card">
+                    <div class="set-row">
+                        <div class="set-text">
+                            <span class="set-label">"Automatic categorization"</span>
+                            <p>"Choose a decision model in Inbox categories."</p>
+                        </div>
+                        <a class="btn sm" href="#/settings/categories">"Inbox categories"</a>
+                    </div>
+                </div>
                 <super::assistant::AgentConnections />
             </Show>
         </section>
@@ -247,7 +262,7 @@ pub(super) fn AiSettings() -> impl IntoView {
 }
 
 #[component]
-fn ModelPicker(
+pub(super) fn ModelPicker(
     catalog: Signal<ModelDiscovery>,
     refresh: RwSignal<i32>,
     model: Signal<String>,
@@ -362,6 +377,13 @@ fn ProviderForm(
             .map(|p| p.model.clone())
             .unwrap_or_default(),
     );
+    let current_endpoint = endpoint.get_untracked();
+    let initial_preset = ManagedAiProvider::from_endpoint(&current_endpoint).map_or_else(
+        || PRESETS.iter().find(|(_, url)| *url == provider_base(&current_endpoint)).map_or("", |(_, url)| *url),
+        ManagedAiProvider::chat_base,
+    );
+    let preset = RwSignal::new(initial_preset.to_string());
+    let managed = move || ManagedAiProvider::from_endpoint(&preset.get());
     let key = RwSignal::new(String::new());
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -393,8 +415,9 @@ fn ProviderForm(
             || ("POST", PROVIDERS.to_string()),
             |p| ("PUT", format!("{PROVIDERS}/{}", api::enc(&p.id))),
         );
-        let key = key.get_untracked();
+        let key = key.get_untracked().trim().to_string();
         let input = SaveReplyProvider {
+            managed: managed(),
             name: name.get_untracked(),
             endpoint: endpoint.get_untracked(),
             model: model.get_untracked(),
@@ -407,7 +430,7 @@ fn ProviderForm(
             }
             match result {
                 Ok(provider) => {
-                    app.toast_ok("Reply provider saved");
+                    app.toast_ok("AI provider saved");
                     saved.run(provider);
                 }
                 Err(err) => fetch_error(err),
@@ -416,38 +439,44 @@ fn ProviderForm(
     };
     view! {
         <form class="ai-provider-form" on:submit=save_provider>
-            <h4>{if is_edit { "Edit reply provider" } else { "Add reply provider" }}</h4>
-            <label for="ai-preset">"Provider preset"</label>
+            <h4>{if is_edit { "Edit AI provider" } else { "Connect an AI provider" }}</h4>
+            <label for="ai-preset">"Provider"</label>
             <select id="ai-preset" disabled=move || busy.get()
-                prop:value=move || {
-                    let value = endpoint.get();
-                    PRESETS.iter().find(|(_, url)| *url == provider_base(&value)).map_or("", |(_, url)| *url)
-                }
+                prop:value=move || preset.get()
                 on:change=move |ev| {
-                let value = event_target_value(&ev);
-                if let Some((label, url)) = PRESETS.iter().find(|(_, url)| *url == value) {
-                    name.set((*label).into());
-                    endpoint.set((*url).into());
+                    let value = event_target_value(&ev);
+                    preset.set(value.clone());
+                    if let Some((label, url)) = PRESETS.iter().find(|(_, url)| *url == value) {
+                        name.set((*label).into());
+                        endpoint.set((*url).into());
+                    } else {
+                        name.set(String::new());
+                        endpoint.set(String::new());
+                    }
                     model.set(String::new());
                     key.set(String::new());
-                }
-            }>
+                }>
                 <option value="">"Custom endpoint"</option>
                 {PRESETS.iter().map(|(name, url)| view! { <option value=*url>{*name}</option> }).collect_view()}
             </select>
-            <label for="ai-provider-name">"Name"</label>
-            <input id="ai-provider-name" maxlength="120" autocomplete="off" placeholder="Optional"
-                prop:value=move || name.get() disabled=move || busy.get() on:input=move |ev| name.set(event_target_value(&ev)) />
-            <label for="ai-endpoint">"API endpoint"</label>
-            <input id="ai-endpoint" type="url" required maxlength="2048" autocomplete="off" spellcheck="false"
-                placeholder="https://provider.example/v1" prop:value=move || endpoint.get()
-                disabled=move || busy.get() on:input=move |ev| endpoint.set(event_target_value(&ev)) />
+            <Show when=move || managed().is_none()>
+                <label for="ai-provider-name">"Name"</label>
+                <input id="ai-provider-name" maxlength="120" autocomplete="off" placeholder="Optional"
+                    prop:value=move || name.get() disabled=move || busy.get() on:input=move |ev| name.set(event_target_value(&ev)) />
+                <label for="ai-endpoint">"API endpoint"</label>
+                <input id="ai-endpoint" type="url" required maxlength="2048" autocomplete="off" spellcheck="false"
+                    placeholder="https://provider.example/v1" prop:value=move || endpoint.get()
+                    disabled=move || busy.get() on:input=move |ev| endpoint.set(event_target_value(&ev)) />
+            </Show>
             <label for="ai-api-key">"API key"</label>
             <input id="ai-api-key" type="password" maxlength="4096" autocomplete="new-password"
+                required=move || managed().is_some() && !(same_endpoint() && configured.with_value(|p| p.as_ref().is_some_and(|p| p.has_key)))
                 placeholder=move || if same_endpoint() && configured.with_value(|p| p.as_ref().is_some_and(|p| p.has_key)) {
                     "Saved · enter to replace"
-                } else { "If required by your provider" }
+                } else if managed().is_some() { "Enter your provider API key" }
+                else { "If required by your provider" }
                 prop:value=move || key.get() disabled=move || busy.get() on:input=move |ev| key.set(event_target_value(&ev)) />
+            <Show when=move || managed().is_none() || same_endpoint()>
             <Show when=same_endpoint fallback=move || view! {
                 <label for="ai-default-model">"Default model ID (optional)"</label>
                 <input id="ai-default-model" maxlength="200" autocomplete="off" spellcheck="false"
@@ -455,15 +484,16 @@ fn ProviderForm(
             }>
                 <ModelPicker catalog refresh model=Signal::derive(move || model.get())
                     choose=Callback::new(move |value| model.set(value)) busy label="Default model (optional)" />
-                <Show when=move || !model.get().is_empty()>
+                <Show when=move || managed().is_none() && !model.get().is_empty()>
                     <button type="button" class="btn ghost sm" disabled=move || busy.get()
                         on:click=move |_| model.set(String::new())>"Clear default"</button>
                 </Show>
             </Show>
+            </Show>
             <div class="assistant-row">
-                <button type="submit" class="btn primary sm" disabled=move || busy.get()>"Save provider"</button>
+                <button type="submit" class="btn primary sm" disabled=move || busy.get()>{if is_edit { "Save provider" } else { "Connect provider" }}</button>
                 <button type="button" class="btn ghost sm" disabled=move || busy.get()
-                    on:click=move |_| on_cancel.run(())>"Done"</button>
+                    on:click=move |_| on_cancel.run(())>"Cancel"</button>
                 {is_edit.then(|| view! {
                     <button type="button" class="btn ghost sm danger-text" disabled=move || busy.get()
                         on:click=move |_| {

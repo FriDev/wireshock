@@ -372,15 +372,19 @@ pub async fn fetch_insert(
         }
         let fetched = c.fetch_summaries(&UidSet(batch.to_vec())).await?;
         let previews = fetch_previews(c, &fetched).await;
+        let auto_enabled = notify && folder.role() == FolderRole::Inbox
+            && ctx.store.settings().map_err(io)?.inbox_grouping.automatic.is_some();
         for m in &fetched {
             if ctx.is_uid_removed(folder.id, m.uid) {
                 continue;
             }
             let mut row = to_new_msg(account, folder, m, previews.get(&m.uid), on_demand);
-            if let Some(&cat) = sender_rules.get(&row.from.email.trim().to_ascii_lowercase()) {
+            let rule = sender_rules.get(&row.from.email.trim().to_ascii_lowercase());
+            if let Some(&cat) = rule {
                 row.category = cat;
             }
-            let (id, created) = ctx.store.insert_message(&row).map_err(io)?;
+            let decide = auto_enabled && rule.is_none();
+            let (id, created) = ctx.store.insert_synced_message(&row, decide).map_err(io)?;
             if created {
                 report.inserted += 1;
                 if notify && folder.role() == FolderRole::Inbox && !row.flags.seen && row.date > recent {

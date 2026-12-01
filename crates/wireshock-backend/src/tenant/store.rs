@@ -26,6 +26,15 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 
+pub fn inbox_stream_filter(grouping: &InboxGrouping) -> (String, Vec<V>) {
+    let keys = grouping.bundles().map(|group| V::Text(group.category.key())).collect::<Vec<_>>();
+    if keys.is_empty() {
+        ("1 = 1".into(), keys)
+    } else {
+        (format!("category NOT IN ({})", placeholders(keys.len())), keys)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Row types
 // ---------------------------------------------------------------------------
@@ -160,14 +169,7 @@ pub struct MsgRow {
     pub pending_until: i64,
     pub created_at: i64,
     pub seq: i64,
-}
-
-fn category_str(c: Category) -> &'static str {
-    match c {
-        Category::People => "people",
-        Category::Notification => "notification",
-        Category::Newsletter => "newsletter",
-    }
+    pub decision_due: i64,
 }
 
 impl MsgRow {
@@ -196,7 +198,7 @@ impl MsgRow {
     }
 
     pub fn category(&self) -> Category {
-        serde_json::from_value(serde_json::Value::String(self.category.clone())).unwrap_or_default()
+        Category::parse(&self.category).unwrap_or_default()
     }
 
     pub fn summary(&self) -> MessageSummary {
@@ -386,17 +388,26 @@ impl Store {
 
     pub fn set_settings(&self, s: &Settings) -> SqlResult<()> {
         let seq = self.next_seq()?;
-        self.meta_set("settings", &serde_json::to_string(s).unwrap_or_default())?;
-        self.meta_set("settings_seq", &seq.to_string())
+        self.exec(
+            "INSERT INTO meta (key, value) VALUES ('settings', ?), ('settings_seq', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            p![serde_json::to_string(s).unwrap_or_default(), seq.to_string()],
+        )?;
+        Ok(())
     }
 
     // -- sender category rules ------------------------------------------------
 
     pub fn sender_categories(&self) -> SqlResult<std::collections::HashMap<String, Category>> {
-        Ok(self
+        let mut rules: std::collections::HashMap<String, Category> = self
             .meta_get("sender_categories")?
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        if !rules.is_empty() {
+            let grouping = self.settings()?.inbox_grouping;
+            rules.retain(|_, category| grouping.effective(*category) == *category);
+        }
+        Ok(rules)
     }
 
     pub fn sender_category(&self, email: &str) -> SqlResult<Option<Category>> {
@@ -421,12 +432,13 @@ impl Store {
         let Some(m) = self.message(id)? else {
             return Ok(false);
         };
-        let s = category_str(cat);
+        let s = cat.key();
         if m.category == s {
+            self.exec("UPDATE messages SET decision_due = -1 WHERE id = ?", p![id])?;
             return Ok(false);
         }
         let seq = self.next_seq()?;
-        self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![s, seq, id])?;
+        self.exec("UPDATE messages SET category = ?, seq = ?, decision_due = -1 WHERE id = ?", p![s, seq, id])?;
         Ok(true)
     }
 
@@ -436,7 +448,7 @@ impl Store {
         if target.is_empty() {
             return Ok(0);
         }
-        let cat_s = category_str(cat);
+        let cat_s = cat.key();
         #[derive(Deserialize)]
         struct R {
             id: i64,
@@ -446,14 +458,15 @@ impl Store {
         let rows = self.rows::<R>("SELECT id, from_json, category FROM messages", p![])?;
         let mut updated = 0u32;
         for r in rows {
-            if r.category == cat_s {
-                continue;
-            }
             let Ok(from) = serde_json::from_str::<Address>(&r.from_json) else { continue };
             if from.email.trim().eq_ignore_ascii_case(&target) {
-                let seq = self.next_seq()?;
-                self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![cat_s, seq, r.id])?;
-                updated += 1;
+                if r.category != cat_s {
+                    let seq = self.next_seq()?;
+                    self.exec("UPDATE messages SET category = ?, seq = ?, decision_due = -1 WHERE id = ?", p![&cat_s, seq, r.id])?;
+                    updated += 1;
+                } else {
+                    self.exec("UPDATE messages SET decision_due = -1 WHERE id = ?", p![r.id])?;
+                }
             }
         }
         Ok(updated)
@@ -473,7 +486,7 @@ impl Store {
         let rows = self.rows::<R>(
             "SELECT m.id, m.from_json, m.subject, m.category, b.detail
              FROM messages m LEFT JOIN bodies b ON b.message_id = m.id
-             WHERE m.on_demand < 2",
+             WHERE m.on_demand < 2 AND m.decision_due >= 0",
             p![],
         )?;
         let mut updated = 0u32;
@@ -490,7 +503,7 @@ impl Store {
                     .and_then(|d| d.list_unsubscribe);
                 wireshock_mail::mime::categorize_summary(&from, &r.subject, unsub.as_deref())
             };
-            let next_s = category_str(next);
+            let next_s = next.key();
             if r.category != next_s {
                 let seq = self.next_seq()?;
                 self.exec("UPDATE messages SET category = ?, seq = ? WHERE id = ?", p![next_s, seq, r.id])?;
@@ -821,15 +834,19 @@ impl Store {
     /// same Message-ID in the folder so client ids stay stable. Returns the
     /// message id and whether it was newly created.
     pub fn insert_message(&self, m: &NewMsg) -> SqlResult<(i64, bool)> {
-        self.insert_message_with_scope(m, i64::from(m.on_demand))
+        self.insert_synced_message(m, false)
+    }
+
+    pub fn insert_synced_message(&self, m: &NewMsg, decide: bool) -> SqlResult<(i64, bool)> {
+        self.insert_message_with_scope(m, i64::from(m.on_demand), decide)
     }
 
     /// Keep search hits available by ID without extending the paginated window.
     pub fn insert_search_hit(&self, m: &NewMsg) -> SqlResult<i64> {
-        self.insert_message_with_scope(m, 2).map(|(id, _)| id)
+        self.insert_message_with_scope(m, 2, false).map(|(id, _)| id)
     }
 
-    fn insert_message_with_scope(&self, m: &NewMsg, scope: i64) -> SqlResult<(i64, bool)> {
+    fn insert_message_with_scope(&self, m: &NewMsg, scope: i64, decide: bool) -> SqlResult<(i64, bool)> {
         if let Some(mid) = &m.message_id_hdr {
             let placeholder: Option<IdRow> = self.row(
                 "SELECT id FROM messages WHERE folder_id = ? AND uid < 0 AND message_id_hdr = ? LIMIT 1",
@@ -844,12 +861,14 @@ impl Store {
                 return Ok((ph.id, false));
             }
         }
+        let decision_due = if decide { now_ms() } else { 0 };
         if let Some(mut existing) = self.message_by_uid(m.folder_id, m.uid)? {
             if existing.on_demand == 2 && scope < 2 {
                 let seq = self.next_seq()?;
                 self.exec(
-                    "UPDATE messages SET on_demand = ?, snippet = ?, created_at = ?, seq = ? WHERE id = ?",
-                    p![scope, &m.snippet, now_ms(), seq, existing.id],
+                    "UPDATE messages SET on_demand = ?, snippet = ?, created_at = ?, seq = ?,
+                     decision_due = CASE WHEN decision_due = 0 THEN ? ELSE decision_due END WHERE id = ?",
+                    p![scope, &m.snippet, now_ms(), seq, decision_due, existing.id],
                 )?;
                 existing.on_demand = scope;
                 existing.snippet = m.snippet.clone();
@@ -869,8 +888,8 @@ impl Store {
         let r = self.row::<IdRow>(
             "INSERT INTO messages (account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr, from_json,
                to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft, has_attachments,
-               category, size, modseq, on_demand, created_at, seq)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+               category, size, modseq, on_demand, created_at, seq, decision_due)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
             p![
                 &m.account_id,
                 m.folder_id,
@@ -889,12 +908,13 @@ impl Store {
                 m.flags.answered,
                 m.flags.draft,
                 m.has_attachments,
-                category_str(m.category),
+                m.category.key(),
                 m.size,
                 m.modseq,
                 scope,
                 now_ms(),
-                seq
+                seq,
+                decision_due
             ],
         )?;
         let id = r.map(|r| r.id).unwrap_or(0);
@@ -959,8 +979,8 @@ impl Store {
             self.exec(
                 "INSERT OR IGNORE INTO messages (id, account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr,
                    from_json, to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft,
-                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
                 p![
                     m.id,
                     &m.account_id,
@@ -985,7 +1005,8 @@ impl Store {
                     m.modseq,
                     m.on_demand,
                     m.created_at,
-                    seq
+                    seq,
+                    m.decision_due
                 ],
             )?;
             self.fts_reindex(m, "")?;
@@ -1143,6 +1164,7 @@ impl Store {
         let mut by_acc: std::collections::BTreeMap<String, AccountInboxCounts> =
             std::collections::BTreeMap::new();
 
+        let grouping = self.settings()?.inbox_grouping;
         let inbox_rows = self.rows::<InboxRow>(
             "SELECT account_id, thread_id, category, seen, flagged
              FROM messages
@@ -1157,11 +1179,7 @@ impl Store {
         for r in inbox_rows {
             let unread = r.seen == 0;
             let flagged = r.flagged != 0;
-            let cat = match r.category.as_str() {
-                "notification" => Category::Notification,
-                "newsletter" => Category::Newsletter,
-                _ => Category::People,
-            };
+            let cat = grouping.effective(Category::parse(&r.category).unwrap_or_default());
             threads
                 .entry((r.account_id, r.thread_id))
                 .and_modify(|e| {
@@ -1180,11 +1198,7 @@ impl Store {
                     account_id: acc,
                     ..Default::default()
                 });
-            let bucket = match cat {
-                Category::People => &mut entry.people,
-                Category::Notification => &mut entry.notification,
-                Category::Newsletter => &mut entry.newsletter,
-            };
+            let bucket = entry.bucket_mut(cat);
             bucket.total += 1;
             if unread {
                 bucket.unread += 1;
@@ -1239,28 +1253,17 @@ impl Store {
             .into_iter()
             .map(|f| f.to_api())
             .collect();
-        let bundle_cap = (limit / 2).clamp(6, 12) as i64;
-        let people_msgs = self.rows::<MsgRow>(
-            "SELECT * FROM messages
-             WHERE on_demand < 2 AND category = 'people'
-               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
-             ORDER BY date DESC, id DESC LIMIT ?",
-            p![limit as i64],
-        )?;
-        let notif_msgs = self.rows::<MsgRow>(
-            "SELECT * FROM messages
-             WHERE on_demand < 2 AND category = 'notification'
-               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
-             ORDER BY date DESC, id DESC LIMIT ?",
-            p![bundle_cap],
-        )?;
-        let news_msgs = self.rows::<MsgRow>(
-            "SELECT * FROM messages
-             WHERE on_demand < 2 AND category = 'newsletter'
-               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
-             ORDER BY date DESC, id DESC LIMIT ?",
-            p![bundle_cap],
-        )?;
+        let settings = self.settings()?;
+        let bundle_cap = (limit / 2).clamp(6, 12);
+        let (filter, params) = inbox_stream_filter(&settings.inbox_grouping);
+        let inbox = "folder_id IN (SELECT id FROM folders WHERE role = 'inbox')";
+        let mut rows = self.page(&format!("{inbox} AND {filter}"), params, None, limit)?;
+        for group in settings.inbox_grouping.bundles() {
+            rows.extend(self.page(
+                &format!("{inbox} AND category = ?"),
+                p![group.category.key()], None, bundle_cap,
+            )?);
+        }
         let pinned_msgs = self.rows::<MsgRow>(
             "SELECT * FROM messages
              WHERE on_demand < 2 AND flagged = 1
@@ -1268,15 +1271,10 @@ impl Store {
              ORDER BY date DESC, id DESC LIMIT 20",
             p![],
         )?;
-        let cap = people_msgs.len() + notif_msgs.len() + news_msgs.len() + pinned_msgs.len();
+        let cap = rows.len() + pinned_msgs.len();
         let mut seen = std::collections::HashSet::with_capacity(cap);
         let mut messages = Vec::with_capacity(cap);
-        for m in people_msgs
-            .into_iter()
-            .chain(notif_msgs)
-            .chain(news_msgs)
-            .chain(pinned_msgs)
-        {
+        for m in rows.into_iter().chain(pinned_msgs) {
             if seen.insert(m.id) {
                 messages.push(m.summary());
             }
@@ -1291,7 +1289,7 @@ impl Store {
             deleted_accounts: vec![],
             deleted_folders: vec![],
             deleted_messages: vec![],
-            settings: Some(self.settings()?),
+            settings: Some(settings),
             inbox_counts: Some(self.inbox_counts()?),
         })
     }

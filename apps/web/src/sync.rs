@@ -1343,7 +1343,7 @@ pub fn act(app: App, ids: Vec<MessageId>, action: MessageAction) {
 
     if !destructive {
         if let MessageAction::SetCategory { category, remember_sender } = &action {
-            let label = category_label(*category);
+            let label = app.settings.with_untracked(|s| s.inbox_grouping.name(*category).to_string());
             if *remember_sender {
                 app.toast(format!("Moved to {label} · remembered for this sender"));
             } else {
@@ -1764,6 +1764,7 @@ fn apply_count_deltas(
 
     if !touched_threads.is_empty() && app.inbox_counts.with_untracked(|ic| !ic.accounts.is_empty()) {
         let after_threads = snapshot_thread_buckets(app, touched_threads);
+        let grouping = app.settings.with_untracked(|s| s.inbox_grouping.clone());
         app.inbox_counts.update(|ic| {
             let adj = |c: &mut CategoryCount, dt: i32, du: i32| {
                 c.total = (c.total as i64 + dt as i64).max(0) as u32;
@@ -1792,19 +1793,11 @@ fn apply_count_deltas(
                 }
                 if b.inbox != a.inbox {
                     if let Some((cat, u)) = b.inbox {
-                        let bucket = match cat {
-                            Category::People => &mut entry.people,
-                            Category::Notification => &mut entry.notification,
-                            Category::Newsletter => &mut entry.newsletter,
-                        };
+                        let bucket = entry.bucket_mut(grouping.effective(cat));
                         adj(bucket, -1, if u { -1 } else { 0 });
                     }
                     if let Some((cat, u)) = a.inbox {
-                        let bucket = match cat {
-                            Category::People => &mut entry.people,
-                            Category::Notification => &mut entry.notification,
-                            Category::Newsletter => &mut entry.newsletter,
-                        };
+                        let bucket = entry.bucket_mut(grouping.effective(cat));
                         adj(bucket, 1, if u { 1 } else { 0 });
                     }
                 }

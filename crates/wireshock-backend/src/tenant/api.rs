@@ -7,7 +7,7 @@ use ::http::Method;
 use serde::Deserialize;
 use wireshock_types::*;
 
-use super::{accounts, actions, assistant, messages, notify, reply, send, TenantCtx};
+use super::{accounts, actions, assistant, categorization, messages, notify, reply, send, TenantCtx};
 use crate::error::{ApiErr, ApiResult};
 use crate::http::{self, json, percent_decode, Request, Response};
 use crate::sync::{self, SyncRequest};
@@ -201,6 +201,9 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::GET, ["assistant", "reply-providers", id, "models"]) => {
             json(&reply::models(&ctx, Some(id), q.get("endpoint").map(String::as_str)).await?)
         }
+        (Method::GET, ["assistant", "reply-providers", id, "decision-models"]) => {
+            json(&reply::decision_models(&ctx, id).await?)
+        }
         (Method::POST, ["assistant", "generate-reply"]) => json(&reply::generate(&ctx, req.json()?).await?),
         (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
         (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,
@@ -219,8 +222,13 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
 
         // -- settings ------------------------------------------------------------------
         (Method::GET, ["settings"]) => json(&ctx.store.settings()?),
+        (Method::PUT, ["settings", "inbox-grouping"]) => {
+            let settings = categorization::save(&ctx, req.json()?).await?;
+            remember(&ctx, op_id, &settings)
+        }
         (Method::PUT, ["settings"]) => {
-            let s: Settings = req.json()?;
+            let mut s: Settings = req.json()?;
+            s.inbox_grouping = ctx.store.settings()?.inbox_grouping;
             if s.undo_send_seconds > 60 {
                 return Err(ApiErr::bad_request("undo_send_seconds must be ≤ 60"));
             }

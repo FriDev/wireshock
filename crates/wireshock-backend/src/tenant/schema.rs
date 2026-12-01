@@ -2,7 +2,7 @@
 
 use super::store::{SqlResult, Store};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -162,6 +162,15 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
                 key TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             )",
+            p![],
+        )?;
+    }
+    if current < 4 {
+        if store.count("SELECT COUNT(decision_due) AS n FROM messages WHERE 0", p![]).is_err() {
+            store.exec("ALTER TABLE messages ADD COLUMN decision_due INTEGER NOT NULL DEFAULT 0", p![])?;
+        }
+        store.exec(
+            "CREATE INDEX IF NOT EXISTS messages_decision_due ON messages(decision_due) WHERE decision_due > 0",
             p![],
         )?;
     }

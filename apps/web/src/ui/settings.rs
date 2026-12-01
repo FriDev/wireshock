@@ -11,11 +11,12 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wireshock_types::*;
 
-const SECTIONS: [(&str, &str, &str); 10] = [
+const SECTIONS: [(&str, &str, &str); 11] = [
     ("general", "General", "settings"),
     ("accounts", "Accounts", "users"),
     ("signatures", "Signatures", "signature"),
     ("ai", "AI", "sparkles"),
+    ("categories", "Inbox categories", "tag"),
     ("plan", "Plan & usage", "gauge"),
     ("notifications", "Notifications", "bell"),
     ("backup", "Backup", "download"),
@@ -63,6 +64,7 @@ pub fn SettingsPage() -> impl IntoView {
                 {move || match active.get().as_str() {
                     "accounts" => view! { <AccountsSection /> }.into_any(),
                     "ai" => view! { <super::ai_reply::AiSettings /> }.into_any(),
+                    "categories" => view! { <super::categories::CategoriesSettings /> }.into_any(),
                     "signatures" => view! { <SignaturesSection /> }.into_any(),
                     "notifications" => view! { <NotificationsSection /> }.into_any(),
                     "backup" => view! { <BackupSection /> }.into_any(),
@@ -167,8 +169,14 @@ fn GeneralSection() -> impl IntoView {
                         {density_btn(Density::Comfortable, "Comfortable")}{density_btn(Density::Compact, "Compact")}
                     </div>
                 </div>
-                <Toggle label="Smart Inbox" hint="Group your inboxes into People, Notifications and Newsletters, with pinned mail on top."
+                <Toggle label="Smart Inbox" hint="Group your inboxes by category, with pinned mail on top."
                     value=Signal::derive(move || s.get().smart_inbox) on_change=Callback::new(move |v| sync::save_settings(app, |x| x.smart_inbox = v)) />
+                <div class="set-row">
+                    <div class="set-text"><span class="set-label">"Inbox categories"</span>
+                        <p>"Manage your categories and automatic sorting."</p>
+                    </div>
+                    <a class="btn sm" href="#/settings/categories">"Manage categories"</a>
+                </div>
                 <div class="set-row">
                     <div class="set-text">
                         <span class="set-label">"Re-categorize inbox"</span>

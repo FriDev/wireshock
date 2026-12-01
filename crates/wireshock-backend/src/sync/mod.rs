@@ -177,9 +177,6 @@ pub async fn run_pass(ctx: Rc<TenantCtx>, req: SyncRequest) {
         .into_iter()
         .filter(|r| eligible(&ctx, r, &req, now))
         .collect();
-    if rows.is_empty() {
-        return;
-    }
     stream::iter(rows)
         .map(|row| {
             let ctx = ctx.clone();
@@ -189,6 +186,7 @@ pub async fn run_pass(ctx: Rc<TenantCtx>, req: SyncRequest) {
         .buffer_unordered(ctx.env.cfg.sync.account_concurrency.max(1))
         .collect::<Vec<()>>()
         .await;
+    let _ = crate::tenant::categorization::run(&ctx, req.deadline).await;
     if ctx.store.current_seq().unwrap_or(0) != seq_before {
         ctx.broadcast_changed();
     }

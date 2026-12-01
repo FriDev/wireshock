@@ -353,6 +353,10 @@ fn plan_batch(ctx: &TenantCtx, ops: &[ActionOp]) -> ApiResult<Vec<Plan>> {
                         category,
                         remember_sender,
                     } => {
+                        let grouping = ctx.store.settings()?.inbox_grouping;
+                        if grouping.effective(*category) != *category {
+                            return Err(ApiErr::bad_request("This inbox category was deleted"));
+                        }
                         plan.record_snapshot(&row);
                         let sender = if *remember_sender {
                             let e = row.from_addr().email.trim().to_ascii_lowercase();

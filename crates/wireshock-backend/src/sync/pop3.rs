@@ -78,9 +78,10 @@ pub async fn sync_account(
         let h = &parsed.headers;
         let from = h.from.clone().or_else(|| h.sender.clone()).unwrap_or(Address { name: None, email: String::new() });
         let category = sender_rules
-            .get(&from.email.trim().to_ascii_lowercase())
-            .copied()
-            .unwrap_or_else(|| mime::categorize_raw(&top));
+            .get(&from.email.trim().to_ascii_lowercase()).copied();
+        let decide = !initial && category.is_none()
+            && store.settings()?.inbox_grouping.automatic.is_some();
+        let category = category.unwrap_or_else(|| mime::categorize_raw(&top));
         let row = NewMsg {
             account_id: account.id.clone(),
             folder_id,
@@ -102,7 +103,7 @@ pub async fn sync_account(
             on_demand: false,
         };
         next_uid += 1;
-        let (id, created) = store.insert_message(&row)?;
+        let (id, created) = store.insert_synced_message(&row, decide)?;
         if created {
             report.inserted += 1;
             if !initial && row.date > recent {

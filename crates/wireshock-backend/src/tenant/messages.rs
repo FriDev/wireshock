@@ -212,22 +212,37 @@ fn folder_needs_refresh(ctx: &TenantCtx, f: &FolderRow) -> bool {
 pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult<MessagePage> {
     let limit = q.get("limit").and_then(|l| l.parse::<usize>().ok()).unwrap_or(30).clamp(1, 200);
     let before = q.get("before").and_then(|b| b.parse::<i64>().ok());
-    let category_filter: Option<&'static str> = match q.get("category").map(String::as_str) {
+    let category_filter = match q.get("category").map(String::as_str) {
         None | Some("") => None,
-        Some("people") => Some("people"),
-        Some("notification") | Some("notifications") => Some("notification"),
-        Some("newsletter") | Some("newsletters") => Some("newsletter"),
-        Some(_) => return Err(ApiErr::bad_request("Unknown category")),
+        Some("main") => Some(super::store::inbox_stream_filter(&ctx.store.settings()?.inbox_grouping)),
+        Some(key) => {
+            let category = Category::parse(key).ok_or_else(|| ApiErr::bad_request("Unknown category"))?;
+            let grouping = ctx.store.settings()?.inbox_grouping;
+            if grouping.effective(category) != category || category == Category::Unsorted {
+                Some(("1 = 0".into(), vec![]))
+            } else {
+                Some(("category = ?".into(), crate::p![category.key()]))
+            }
+        }
+    };
+    if category_filter.as_ref().is_some_and(|(sql, _)| sql == "1 = 0") {
+        return Ok(MessagePage { messages: vec![], next_before: None });
+    }
+    let append_category = |cond: &mut String, params: &mut Vec<V>| {
+        if let Some((filter, values)) = &category_filter {
+            cond.push_str(" AND ");
+            cond.push_str(filter);
+            params.extend(values.iter().cloned());
+        }
     };
     let mut rows;
     if let Some(fid) = q.get("folder_id") {
         let fid: i64 = fid.parse().map_err(|_| ApiErr::bad_request("folder_id must be an integer"))?;
         let folder = ctx.store.folder(fid)?.ok_or_else(|| ApiErr::not_found("Folder"))?;
-        let (cond, params) = match category_filter {
-            Some(cat) => ("folder_id = ? AND category = ?", crate::p![fid, cat]),
-            None => ("folder_id = ?", crate::p![fid]),
-        };
-        rows = ctx.store.page(cond, params.clone(), before, limit + 1)?;
+        let mut cond = "folder_id = ?".to_string();
+        let mut params = crate::p![fid];
+        append_category(&mut cond, &mut params);
+        rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
 
         let account = ctx.store.account_row(&folder.account_id)?.and_then(|r| r.account());
         let supports_older = account
@@ -251,7 +266,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
                 .await
                 {
                     Some(Ok(n)) if n > 0 => {
-                        rows = ctx.store.page(cond, params, before, limit + 1)?;
+                        rows = ctx.store.page(&cond, params, before, limit + 1)?;
                         ctx.broadcast_changed();
                     }
                     Some(Err(e)) => log::warn!("older page fetch failed: {e}"),
@@ -280,10 +295,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
         }
-        if let Some(cat) = category_filter {
-            cond.push_str(" AND category = ?");
-            params.push(V::Text(cat.to_string()));
-        }
+        append_category(&mut cond, &mut params);
         rows = ctx.store.page(&cond, params, before, limit + 1)?;
         if needs_dedupe {
             rows = dedupe(ctx, rows);
@@ -304,10 +316,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
         }
-        if let Some(cat) = category_filter {
-            cond.push_str(" AND category = ?");
-            params.push(V::Text(cat.to_string()));
-        }
+        append_category(&mut cond, &mut params);
         rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
         if view == "unified_inbox" && rows.len() <= limit && (before.is_some() || category_filter.is_some()) {
             // Pull the next page from remote inboxes that haven't reached their oldest message.
