@@ -86,4 +86,6 @@ render(logo, 32, "favicon-32.png");
 render(fullBleed(0.78), 512, "maskable-512.png", "#1D6BF3");
 // iOS applies its own rounding; must be opaque.
 render(fullBleed(0.90), 180, "apple-touch-icon.png", "#1D6BF3");
+// Let the notification renderer apply its own corner mask.
+render(fullBleed(1), 192, "notification-192.png");
 render(badge, 96, "badge-96.png");

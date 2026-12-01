@@ -248,10 +248,10 @@ export async function localNotify(title, body, url) {
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     if (reg) {
-      await reg.showNotification(title, { body, tag: "wireshock-test", icon: "/icons/icon-192.png", badge: "/icons/badge-96.png", data: { url } });
+      await reg.showNotification(title, { body, tag: "wireshock-test", icon: "/icons/notification-192.png", badge: "/icons/badge-96.png", data: { url } });
       return true;
     }
-    new Notification(title, { body, icon: "/icons/icon-192.png" });
+    new Notification(title, { body, icon: "/icons/notification-192.png" });
     return true;
   } catch (_) {
     return false;

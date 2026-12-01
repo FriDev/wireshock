@@ -14,7 +14,7 @@ const SHELL_CACHE = SHELL_PREFIX + VERSION;
 const RUNTIME_CACHE = "wireshock-runtime-v1";
 const INDEX = "/index.html";
 const NAV_TIMEOUT_MS = 3000;
-const ICON = "/icons/icon-192.png";
+const ICON = "/icons/notification-192.png";
 const BADGE = "/icons/badge-96.png";
 
 const PRECACHE_SET = new Set(PRECACHE);
