@@ -1288,7 +1288,7 @@ function createAccount(b, welcome) {
   const acc = {
     id, email: String(b.email).trim(), display_name: b.display_name || String(b.email).split("@")[0], color: b.color || nextColor(), provider: b.provider || "other",
     protocol: b.protocol || "imap", auth_kind: ["gmail_oauth", "microsoft_oauth"].includes(b.credentials.type) ? b.credentials.type : "password", incoming: clone(b.incoming), outgoing: clone(b.outgoing),
-    username: b.username || b.email, status: { type: "ok" }, notify: b.notify || "people", signature: null, signature_sync: b.credentials.type === "gmail_oauth", signature_source: null, sort_order: sort, last_sync_at: Date.now(), created_at: Date.now(), $seq: ++seq,
+    username: b.username || b.email, status: { type: "ok" }, notify: b.notify || "all", signature: null, signature_sync: b.credentials.type === "gmail_oauth", signature_source: null, sort_order: sort, last_sync_at: Date.now(), created_at: Date.now(), $seq: ++seq,
   };
   accounts.set(id, acc);
   makeFolders(id, acc.provider);

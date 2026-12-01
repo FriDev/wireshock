@@ -40,24 +40,26 @@ pub fn SettingsPage() -> impl IntoView {
         <main class="pane settings" id="main" class:has-section=move || !section.get().is_empty()>
             <nav class="settings-nav" aria-label="Settings sections">
                 <div class="settings-nav-head">
-                    <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button>
+                    <button type="button" class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button>
                     <h1>"Settings"</h1>
                 </div>
-                {move || SECTIONS.iter().filter(|(id, _, _)| *id != "admin" || app.user.with(|u| u.as_ref().is_some_and(|u| u.is_admin))).map(|(id, label, ic)| {
-                    let id = id.to_string();
-                    let id2 = id.clone();
-                    view! {
-                        <a class="nav-item" href=format!("#/settings/{id}") class:active=move || active.get() == id2 || (active.get().is_empty() && id2 == "general")>
-                            {icon(ic)}<span class="nav-label">{*label}</span>{icon("chevron-right")}
-                        </a>
-                    }
-                }).collect_view()}
-                {js::is_android_wrapper().then(|| view! {
-                    <button type="button" class="nav-item" on:click=move |_| js::open_android_connection()>
-                        {icon("settings")}<span class="nav-label">"Android connection"</span>{icon("chevron-right")}
-                    </button>
-                })}
-                <button class="nav-item danger-text" on:click=move |_| sign_out(app)>{icon("logout")}<span class="nav-label">"Sign out"</span></button>
+                <div class="settings-nav-items">
+                    {move || SECTIONS.iter().filter(|(id, _, _)| *id != "admin" || app.user.with(|u| u.as_ref().is_some_and(|u| u.is_admin))).map(|(id, label, ic)| {
+                        let id = id.to_string();
+                        let id2 = id.clone();
+                        view! {
+                            <a class="nav-item" href=format!("#/settings/{id}") class:active=move || active.get() == id2 || (active.get().is_empty() && id2 == "general")>
+                                {icon(ic)}<span class="nav-label">{*label}</span>{icon("chevron-right")}
+                            </a>
+                        }
+                    }).collect_view()}
+                    {js::is_android_wrapper().then(|| view! {
+                        <button type="button" class="nav-item" on:click=move |_| js::open_android_connection()>
+                            {icon("settings")}<span class="nav-label">"Android connection"</span>{icon("chevron-right")}
+                        </button>
+                    })}
+                    <button type="button" class="nav-item settings-sign-out danger-text" on:click=move |_| sign_out(app)>{icon("logout")}<span class="nav-label">"Sign out"</span></button>
+                </div>
             </nav>
             <div class="settings-body">
                 <a class="btn ghost only-mobile settings-back" href="#/settings">{icon("chevron-left")}"Settings"</a>
@@ -862,7 +864,7 @@ fn NotificationsSection() -> impl IntoView {
                             "granted" => if subscribed.get() || app.demo.get() { "On. New mail reaches you even when WireShock is closed." } else { "Allowed — finish setup to receive push." },
                             "denied" => "Blocked in your browser settings. Allow notifications for this site, then come back.",
                             "unsupported" => "This browser doesn't support web push.",
-                            _ => "Off. Turn on to hear about new mail from people.",
+                            _ => "Off. Turn on to hear about new mail.",
                         }}</p>
                     </div>
                     <button class="btn primary sm" disabled=move || busy.get() || perm.get() == "denied" || perm.get() == "unsupported" on:click=move |_| {
@@ -883,7 +885,7 @@ fn NotificationsSection() -> impl IntoView {
                     <button class="btn sm" disabled=move || perm.get() != "granted" on:click=move |_| {
                         spawn_local(async move {
                             if app.demo.get_untracked() {
-                                let _ = js::local_notify("WireShock", "Notifications are working. Mail from people will show up like this.", "/#/all").await;
+                                let _ = js::local_notify("WireShock", "Notifications are working. New mail will show up like this.", "/#/all").await;
                                 return;
                             }
                             let Some(endpoint) = js::push_endpoint().await.ok().and_then(|v| v.as_string()) else {
@@ -909,8 +911,8 @@ fn NotificationsSection() -> impl IntoView {
                         let id = a.id.clone();
                         let current = a.notify;
                         view! {
-                            <div class="set-row">
-                                <div class="set-text"><span class="set-label">{dot(a.color.clone())}" "{a.email.clone()}</span></div>
+                            <label class="set-row account-notification-row">
+                                <span class="set-label">{dot(a.color.clone())}<span>{a.email.clone()}</span></span>
                                 <select prop:value=match current { NotifyMode::All => "all", NotifyMode::People => "people", NotifyMode::Off => "off" }
                                     on:change=move |ev| {
                                         let m = match event_target_value(&ev).as_str() { "all" => NotifyMode::All, "off" => NotifyMode::Off, _ => NotifyMode::People };
@@ -920,7 +922,7 @@ fn NotificationsSection() -> impl IntoView {
                                     <option value="people">"People only"</option>
                                     <option value="off">"Off"</option>
                                 </select>
-                            </div>
+                            </label>
                         }
                     }
                 </For>

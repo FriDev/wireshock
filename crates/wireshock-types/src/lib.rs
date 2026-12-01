@@ -197,9 +197,9 @@ pub enum AuthKind {
 #[serde(rename_all = "lowercase")]
 pub enum NotifyMode {
     /// Notify for every new message in the inbox.
+    #[default]
     All,
     /// Smart: only messages categorised as `people` (Spark-style).
-    #[default]
     People,
     Off,
 }

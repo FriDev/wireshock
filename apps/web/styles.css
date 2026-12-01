@@ -3428,6 +3428,25 @@ textarea:focus {
   color: var(--muted);
   line-height: 1.45;
 }
+.account-notification-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.account-notification-row .set-label > span:last-child {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 767px) {
+  .account-notification-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .account-notification-row select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
 .set-foot {
   margin-top: 28px;
   font-size: 12.5px;
@@ -3770,11 +3789,42 @@ textarea:focus {
     display: none;
   }
   .settings-nav {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
     border-right: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+  .settings-nav-head {
+    gap: 0;
+    padding: calc(6px + var(--sat)) 12px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-nav-head .icon-btn {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    touch-action: manipulation;
+  }
+  .settings-nav-items {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding: 8px 12px calc(12px + var(--sab));
   }
   .settings-nav .nav-item {
-    height: 50px;
-    font-size: 15px;
+    gap: 12px;
+    height: auto;
+    min-height: 50px;
+    padding: 8px 12px;
+    font-size: 16px;
+    touch-action: manipulation;
+  }
+  .settings-nav .nav-item > .i:first-child {
+    width: 20px;
+    height: 20px;
+  }
+  .settings-nav .settings-sign-out {
+    margin-top: 8px;
   }
   .settings-nav .nav-item > .i:last-child {
     display: block;

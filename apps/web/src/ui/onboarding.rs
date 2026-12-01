@@ -252,7 +252,7 @@ pub fn Onboarding() -> impl IntoView {
                 if u.is_empty() { em } else { u }
             },
             credentials: creds,
-            notify: Some(NotifyMode::People),
+            notify: None,
             signature: None,
             signature_sync: None,
         }
@@ -727,7 +727,7 @@ pub fn Onboarding() -> impl IntoView {
                         <section class="ob-card">
                             <div class="ob-success">{icon("check")}</div>
                             <h1>"You're connected"</h1>
-                            <p class="ob-lead">"We're pulling in your recent mail now. Want a heads-up when someone writes to you?"</p>
+                            <p class="ob-lead">"We're pulling in your recent mail now. Want a heads-up when new mail arrives?"</p>
                             {if ios_hint {
                                 view! {
                                     <div class="callout">{icon("share")}<div>"On iPhone and iPad, notifications work once WireShock is on your Home Screen. Tap "<b>"Share"</b>", then "<b>"Add to Home Screen"</b>", and open it from there."</div></div>
@@ -736,7 +736,7 @@ pub fn Onboarding() -> impl IntoView {
                             } else {
                                 view! {
                                     <div class="notify-pitch">
-                                        <div>{icon("users")}<span><b>"People only"</b>" by default. Receipts and newsletters wait quietly in the inbox."</span></div>
+                                        <div>{icon("bell")}<span><b>"All new mail"</b>" is the default. You can change it for each account in Settings."</span></div>
                                     </div>
                                     {move || if notify_state.get() == "granted" {
                                         view! { <p class="ok-line">{icon("check")}"Notifications are on."</p> }.into_any()
