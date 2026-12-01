@@ -58,6 +58,7 @@ pub enum Mailbox {
     All,
     Pinned,
     Snoozed,
+    Tag(u32),
     Category { account: Option<AccountId>, category: InboxCategory },
     Role(FolderRole),
     Account(AccountId),
@@ -117,6 +118,7 @@ pub fn parse(hash: &str) -> Route {
             ["all", "cat", c] => Mailbox::Category { account: None, category: InboxCategory::from_slug(c)? },
             ["snoozed"] => Mailbox::Snoozed,
             ["pinned"] => Mailbox::Pinned,
+            ["tag", id] => Mailbox::Tag(id.parse().ok()?),
             ["sent"] => Mailbox::Role(FolderRole::Sent),
             ["drafts"] => Mailbox::Role(FolderRole::Drafts),
             ["archive"] => Mailbox::Role(FolderRole::Archive),
@@ -151,6 +153,7 @@ pub fn mailbox_path(m: &Mailbox) -> String {
         Mailbox::All => "all".into(),
         Mailbox::Pinned => "pinned".into(),
         Mailbox::Snoozed => "snoozed".into(),
+        Mailbox::Tag(id) => format!("tag/{id}"),
         Mailbox::Category { account: None, category } => format!("all/cat/{}", category.slug()),
         Mailbox::Category { account: Some(a), category } => format!("acc/{}/cat/{}", enc(a), category.slug()),
         Mailbox::Role(r) => match r {

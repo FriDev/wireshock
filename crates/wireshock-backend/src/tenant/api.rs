@@ -140,6 +140,9 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let b: BatchActionRequest = req.json()?;
             json(&actions::handle_batch(&ctx, b).await?)
         }
+        (Method::POST, ["messages", "tags"]) => {
+            json(&super::tags::assign(&ctx, req.json()?)?)
+        }
         (Method::POST, ["messages", "recategorize"]) => {
             let updated = ctx.store.recategorize_all()?;
             if updated > 0 {
@@ -233,9 +236,15 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let settings = categorization::save(&ctx, req.json()?).await?;
             remember(&ctx, op_id, &settings)
         }
+        (Method::PUT, ["settings", "tags"]) => {
+            let settings = super::tags::save(&ctx, req.json()?).await?;
+            remember(&ctx, op_id, &settings)
+        }
         (Method::PUT, ["settings"]) => {
             let mut s: Settings = req.json()?;
-            s.inbox_grouping = ctx.store.settings()?.inbox_grouping;
+            let current = ctx.store.settings()?;
+            s.inbox_grouping = current.inbox_grouping;
+            s.tags = current.tags;
             if s.undo_send_seconds > 60 {
                 return Err(ApiErr::bad_request("undo_send_seconds must be ≤ 60"));
             }

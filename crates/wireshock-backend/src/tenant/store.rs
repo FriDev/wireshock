@@ -182,6 +182,8 @@ pub struct MsgRow {
     pub snoozed_until: Option<i64>,
     #[serde(default)]
     pub resurfaced_at: Option<i64>,
+    pub tag_due: i64,
+    pub tag_ids: String,
 }
 
 impl MsgRow {
@@ -217,11 +219,17 @@ impl MsgRow {
         self.resurfaced_at.unwrap_or(self.date)
     }
 
+    // Negative entries keep an automatic decision from reapplying a manually removed tag.
+    pub fn tag_values(&self) -> Vec<i64> {
+        serde_json::from_str(&self.tag_ids).unwrap_or_default()
+    }
+
     pub fn summary(&self) -> MessageSummary {
         MessageSummary {
             snoozed_until: self.snoozed_until,
             resurfaced_at: self.resurfaced_at,
-            search_only: self.on_demand == 2,
+            tag_ids: self.tag_values().into_iter().filter(|id| *id >= 0).map(|id| id as u32).collect(),
+            search_only: self.on_demand >= 2,
             id: self.id,
             account_id: self.account_id.clone(),
             folder_id: self.folder_id,
@@ -630,6 +638,7 @@ impl Store {
         self.exec("DELETE FROM accounts WHERE id = ?", p![id])?;
         self.exec("DELETE FROM account_sync WHERE account_id = ?", p![id])?;
         self.exec("DELETE FROM scheduled WHERE account_id = ?", p![id])?;
+        self.exec("DELETE FROM mail_tag_assignments WHERE account_id = ?", p![id])?;
         self.tombstone("account", id)
     }
 
@@ -852,19 +861,19 @@ impl Store {
     /// same Message-ID in the folder so client ids stay stable. Returns the
     /// message id and whether it was newly created.
     pub fn insert_message(&self, m: &NewMsg) -> SqlResult<(i64, bool)> {
-        self.insert_synced_message(m, false)
+        self.insert_synced_message(m, false, false)
     }
 
-    pub fn insert_synced_message(&self, m: &NewMsg, decide: bool) -> SqlResult<(i64, bool)> {
-        self.insert_message_with_scope(m, i64::from(m.on_demand), decide)
+    pub fn insert_synced_message(&self, m: &NewMsg, decide: bool, auto_tag: bool) -> SqlResult<(i64, bool)> {
+        self.insert_message_with_scope(m, i64::from(m.on_demand), decide, auto_tag)
     }
 
     /// Keep search hits available by ID without extending the paginated window.
     pub fn insert_search_hit(&self, m: &NewMsg) -> SqlResult<i64> {
-        self.insert_message_with_scope(m, 2, false).map(|(id, _)| id)
+        self.insert_message_with_scope(m, 2, false, false).map(|(id, _)| id)
     }
 
-    fn insert_message_with_scope(&self, m: &NewMsg, scope: i64, decide: bool) -> SqlResult<(i64, bool)> {
+    fn insert_message_with_scope(&self, m: &NewMsg, scope: i64, decide: bool, auto_tag: bool) -> SqlResult<(i64, bool)> {
         if let Some(mid) = &m.message_id_hdr {
             let placeholder: Option<IdRow> = self.row(
                 "SELECT id FROM messages WHERE folder_id = ? AND uid < 0 AND message_id_hdr = ? LIMIT 1",
@@ -879,14 +888,16 @@ impl Store {
                 return Ok((ph.id, false));
             }
         }
+        let tag_due = if auto_tag { now_ms() } else { 0 };
         let decision_due = if decide { now_ms() } else { 0 };
         if let Some(mut existing) = self.message_by_uid(m.folder_id, m.uid)? {
-            if existing.on_demand == 2 && scope < 2 {
+            if existing.on_demand >= 2 && scope < 2 {
                 let seq = self.next_seq()?;
                 self.exec(
                     "UPDATE messages SET on_demand = ?, snippet = ?, created_at = ?, seq = ?,
-                     decision_due = CASE WHEN decision_due = 0 THEN ? ELSE decision_due END WHERE id = ?",
-                    p![scope, &m.snippet, now_ms(), seq, decision_due, existing.id],
+                     decision_due = CASE WHEN decision_due = 0 THEN ? ELSE decision_due END,
+                     tag_due = ? WHERE id = ?",
+                    p![scope, &m.snippet, now_ms(), seq, decision_due, tag_due, existing.id],
                 )?;
                 existing.on_demand = scope;
                 existing.snippet = m.snippet.clone();
@@ -902,12 +913,23 @@ impl Store {
             }
             return Ok((existing.id, false));
         }
+        #[derive(Deserialize)]
+        struct StoredTags {
+            tag_ids: String,
+        }
+        let tag_ids = match m.message_id_hdr.as_deref().filter(|mid| !mid.is_empty()) {
+            Some(mid) => self.row::<StoredTags>(
+                "SELECT tag_ids FROM mail_tag_assignments WHERE account_id = ? AND message_id_hdr = ? AND date = ?",
+                p![&m.account_id, mid, m.date],
+            )?.map(|tags| tags.tag_ids).unwrap_or_else(|| "[]".into()),
+            None => "[]".into(),
+        };
         let seq = self.next_seq()?;
         let r = self.row::<IdRow>(
             "INSERT INTO messages (account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr, from_json,
                to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft, has_attachments,
-               category, size, modseq, on_demand, created_at, seq, decision_due)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+               category, size, modseq, on_demand, created_at, seq, decision_due, tag_due, tag_ids)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
             p![
                 &m.account_id,
                 m.folder_id,
@@ -932,7 +954,9 @@ impl Store {
                 scope,
                 now_ms(),
                 seq,
-                decision_due
+                decision_due,
+                tag_due,
+                tag_ids,
             ],
         )?;
         let id = r.map(|r| r.id).unwrap_or(0);
@@ -997,8 +1021,8 @@ impl Store {
             self.exec(
                 "INSERT OR IGNORE INTO messages (id, account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr,
                    from_json, to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft,
-                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due, snoozed_until, resurfaced_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due, snoozed_until, resurfaced_at, tag_due, tag_ids)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
                 p![
                     m.id,
                     &m.account_id,
@@ -1026,7 +1050,9 @@ impl Store {
                     seq,
                     m.decision_due,
                     m.snoozed_until,
-                    m.resurfaced_at
+                    m.resurfaced_at,
+                    m.tag_due,
+                    &m.tag_ids,
                 ],
             )?;
             self.fts_reindex(m, "")?;
@@ -1087,23 +1113,71 @@ impl Store {
         Ok(n)
     }
 
+    /// Keep assignments consistent across folder copies and retain their identity
+    /// when a move or cache rebuild replaces a message row.
+    pub(super) fn write_message_tags(&self, row: &MsgRow, values: &[i64]) -> SqlResult<()> {
+        let encoded = serde_json::json!(values).to_string();
+        if let Some(mid) = row.message_id_hdr.as_deref().filter(|mid| !mid.is_empty()) {
+            if values.is_empty() {
+                self.exec(
+                    "DELETE FROM mail_tag_assignments WHERE account_id = ? AND message_id_hdr = ? AND date = ?",
+                    p![&row.account_id, mid, row.date],
+                )?;
+            } else {
+                self.exec(
+                    "INSERT INTO mail_tag_assignments (account_id, message_id_hdr, date, tag_ids) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (account_id, message_id_hdr, date) DO UPDATE SET tag_ids = excluded.tag_ids",
+                    p![&row.account_id, mid, row.date, &encoded],
+                )?;
+            }
+            let copies = self.rows::<IdRow>(
+                "SELECT id FROM messages WHERE account_id = ? AND message_id_hdr = ? AND date = ? AND tag_ids <> ?",
+                p![&row.account_id, mid, row.date, &encoded],
+            )?;
+            for copy in copies {
+                let seq = self.next_seq()?;
+                self.exec("UPDATE messages SET tag_ids = ?, seq = ? WHERE id = ?", p![&encoded, seq, copy.id])?;
+            }
+        } else if row.tag_ids != encoded {
+            let seq = self.next_seq()?;
+            self.exec("UPDATE messages SET tag_ids = ?, seq = ? WHERE id = ?", p![encoded, seq, row.id])?;
+        }
+        Ok(())
+    }
+
     /// Enforce the per-folder cache window (keeps recent on-demand pages for a day).
     pub fn enforce_cap(&self, folder: &FolderRow) -> SqlResult<usize> {
         let cap = folder.cache_cap() as i64;
+        let expired = "(id IN (SELECT id FROM messages WHERE folder_id = ? AND on_demand = 0 AND uid > 0 AND snoozed_until IS NULL
+                           ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC LIMIT -1 OFFSET ?)
+                         OR (folder_id = ? AND on_demand IN (1, 2) AND created_at < ?
+                             AND snoozed_until IS NULL AND (resurfaced_at IS NULL OR resurfaced_at < ?)))";
+        let cutoff = now_ms() - 24 * 3600 * 1000;
+        let params = p![folder.id, cap, folder.id, cutoff, cutoff];
+        let tagged = "EXISTS (SELECT 1 FROM json_each(tag_ids) WHERE value >= 0)";
+        // Retained summaries stay available in tag views without extending the
+        // normal mailbox window or shifting the IMAP pagination boundary.
+        for row in self.rows::<IdRow>(&format!("SELECT id FROM messages WHERE {expired} AND {tagged}"), params.clone())? {
+            let seq = self.next_seq()?;
+            self.exec("UPDATE messages SET on_demand = 3, seq = ? WHERE id = ?", p![seq, row.id])?;
+        }
         let n = self.delete_messages_where(
-            "id IN (SELECT id FROM messages WHERE folder_id = ? AND on_demand = 0 AND uid > 0 AND snoozed_until IS NULL
-                    ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC LIMIT -1 OFFSET ?)",
-            p![folder.id, cap],
+            &format!("({expired} OR (folder_id = ? AND on_demand = 3 AND snoozed_until IS NULL)) AND NOT {tagged}"),
+            [params, p![folder.id]].concat(),
         )?;
-        let stale = self.delete_messages_where(
-            "folder_id = ? AND on_demand > 0 AND created_at < ? AND snoozed_until IS NULL AND (resurfaced_at IS NULL OR resurfaced_at < ?)",
-            p![folder.id, now_ms() - 24 * 3600 * 1000, now_ms() - 24 * 3600 * 1000],
-        )?;
-        Ok(n + stale)
+        Ok(n)
     }
 
-    pub fn page(&self, cond: &str, mut params: Vec<V>, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
-        let mut q = format!("SELECT * FROM messages WHERE ({cond}) AND on_demand < 2");
+    pub fn page(&self, cond: &str, params: Vec<V>, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
+        self.page_where(&format!("({cond}) AND on_demand < 2"), params, before, limit)
+    }
+
+    pub fn tagged_page(&self, id: u32, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
+        self.page_where("EXISTS (SELECT 1 FROM json_each(tag_ids) WHERE value = ?)", p![id], before, limit)
+    }
+
+    fn page_where(&self, cond: &str, mut params: Vec<V>, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
+        let mut q = format!("SELECT * FROM messages WHERE ({cond})");
         if let Some(b) = before {
             q.push_str(" AND COALESCE(resurfaced_at, date) < ?");
             params.push(V::Integer(b));
@@ -1597,7 +1671,7 @@ impl Store {
     pub fn wipe(&self) -> SqlResult<()> {
         for t in [
             "messages_fts", "bodies", "messages", "folders", "accounts", "account_sync", "tombstones", "ops",
-            "scheduled", "push_subs", "android_push", "assistant_reviews", "assistant_connections",
+            "scheduled", "push_subs", "android_push", "assistant_reviews", "assistant_connections", "mail_tag_assignments",
         ] {
             self.exec(&format!("DELETE FROM {t}"), p![])?;
         }

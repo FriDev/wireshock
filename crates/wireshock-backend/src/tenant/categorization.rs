@@ -10,9 +10,9 @@ use crate::platform::HttpRequest;
 use crate::util::now_ms;
 
 const MAX_GROUPS: usize = 16;
-const TIMEOUT_MS: i64 = 4_000;
-const RETRY_MS: i64 = 15 * 60_000;
-const MAX_AGE_MS: i64 = 48 * 60 * 60_000;
+pub(super) const TIMEOUT_MS: i64 = 4_000;
+pub(super) const RETRY_MS: i64 = 15 * 60_000;
+pub(super) const MAX_AGE_MS: i64 = 48 * 60 * 60_000;
 
 pub async fn save(ctx: &TenantCtx, mut grouping: InboxGrouping) -> ApiResult<Settings> {
     let mut settings = ctx.store.settings()?;
@@ -117,11 +117,6 @@ async fn evaluate(
     state: &str,
     criteria: &Value,
 ) -> Result<String, String> {
-    let url = match kind {
-        ManagedAiProvider::OpenCodeGo => "https://opencode.ai/inference/go/systemone/v1/systemone",
-        ManagedAiProvider::OpenRouter => "https://openrouter.ai/api/alpha/decisions",
-    };
-    let headers = reply::provider_headers(ctx, connection).map_err(|err| err.message)?;
     let payload = json!({
         "model": model,
         "state": state,
@@ -131,6 +126,26 @@ async fn evaluate(
             "criteria": criteria,
         }},
     });
+    let answer = request_decisions(ctx, connection, kind, payload).await?;
+    let choice = answer
+        .pointer("/answers/category/choice")
+        .and_then(Value::as_str)
+        .filter(|choice| criteria.get(*choice).is_some())
+        .ok_or_else(|| "invalid decision".to_string())?;
+    Ok(choice.to_string())
+}
+
+pub(super) async fn request_decisions(
+    ctx: &TenantCtx,
+    connection: &reply::Connection,
+    kind: ManagedAiProvider,
+    payload: Value,
+) -> Result<Value, String> {
+    let url = match kind {
+        ManagedAiProvider::OpenCodeGo => "https://opencode.ai/inference/go/systemone/v1/systemone",
+        ManagedAiProvider::OpenRouter => "https://openrouter.ai/api/alpha/decisions",
+    };
+    let headers = reply::provider_headers(ctx, connection).map_err(|err| err.message)?;
     let response = ctx
         .env
         .http
@@ -146,15 +161,9 @@ async fn evaluate(
     if !(200..300).contains(&response.status) {
         return Err(format!("HTTP {}", response.status));
     }
-    let answer: Value =
-        serde_json::from_slice(&response.body).map_err(|_| "invalid response".to_string())?;
-    let choice = answer
-        .pointer("/answers/category/choice")
-        .and_then(Value::as_str)
-        .filter(|choice| criteria.get(*choice).is_some())
-        .ok_or_else(|| "invalid decision".to_string())?;
-    Ok(choice.to_string())
+    serde_json::from_slice(&response.body).map_err(|_| "invalid response".to_string())
 }
+
 
 pub async fn run(ctx: &TenantCtx, deadline: i64) -> ApiResult<()> {
     if now_ms() + TIMEOUT_MS >= deadline || ctx.categorizing.replace(true) {

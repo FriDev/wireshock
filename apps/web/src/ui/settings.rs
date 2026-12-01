@@ -11,12 +11,13 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wireshock_types::*;
 
-const SECTIONS: [(&str, &str, &str); 11] = [
+const SECTIONS: [(&str, &str, &str); 12] = [
     ("general", "General", "settings"),
     ("accounts", "Accounts", "users"),
     ("signatures", "Signatures", "signature"),
     ("ai", "AI", "sparkles"),
     ("categories", "Inbox categories", "tag"),
+    ("tags", "Tags", "tag"),
     ("plan", "Plan & usage", "gauge"),
     ("notifications", "Notifications", "bell"),
     ("backup", "Backup", "download"),
@@ -66,6 +67,7 @@ pub fn SettingsPage() -> impl IntoView {
                 {move || match active.get().as_str() {
                     "accounts" => view! { <AccountsSection /> }.into_any(),
                     "ai" => view! { <super::ai_reply::AiSettings /> }.into_any(),
+                    "tags" => view! { <super::tags::TagsSettings /> }.into_any(),
                     "categories" => view! { <super::categories::CategoriesSettings /> }.into_any(),
                     "signatures" => view! { <SignaturesSection /> }.into_any(),
                     "notifications" => view! { <NotificationsSection /> }.into_any(),

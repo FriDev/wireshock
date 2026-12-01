@@ -186,7 +186,10 @@ pub async fn run_pass(ctx: Rc<TenantCtx>, req: SyncRequest) {
         .buffer_unordered(ctx.env.cfg.sync.account_concurrency.max(1))
         .collect::<Vec<()>>()
         .await;
-    let _ = crate::tenant::categorization::run(&ctx, req.deadline).await;
+    let _ = futures_util::join!(
+        crate::tenant::categorization::run(&ctx, req.deadline),
+        crate::tenant::tags::run(&ctx, req.deadline),
+    );
     if ctx.store.current_seq().unwrap_or(0) != seq_before {
         ctx.broadcast_changed();
     }

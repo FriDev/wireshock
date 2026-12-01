@@ -2,7 +2,7 @@
 
 use super::store::{SqlResult, Store};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -69,7 +69,7 @@ const V1: &[&str] = &[
         category TEXT NOT NULL,
         size INTEGER NOT NULL,
         modseq INTEGER,
-        on_demand INTEGER NOT NULL DEFAULT 0,   -- 0 = synced, 1 = older page, 2 = search hit
+        on_demand INTEGER NOT NULL DEFAULT 0,   -- 0 = synced, 1 = older page, 2 = search hit, 3 = retained for tags
         pending_until INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         seq INTEGER NOT NULL,
@@ -185,6 +185,24 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
              WHERE snoozed_until IS NOT NULL",
             p![],
         )?;
+    }
+    if current < 6 {
+        for (name, definition) in [("tag_ids", "TEXT NOT NULL DEFAULT '[]'"), ("tag_due", "INTEGER NOT NULL DEFAULT 0")] {
+            if store.count(&format!("SELECT COUNT({name}) AS n FROM messages WHERE 0"), p![]).is_err() {
+                store.exec(&format!("ALTER TABLE messages ADD COLUMN {name} {definition}"), p![])?;
+            }
+        }
+        store.exec(
+            "CREATE TABLE IF NOT EXISTS mail_tag_assignments (
+                account_id TEXT NOT NULL,
+                message_id_hdr TEXT NOT NULL,
+                date INTEGER NOT NULL,
+                tag_ids TEXT NOT NULL,
+                PRIMARY KEY (account_id, message_id_hdr, date)
+            )",
+            p![],
+        )?;
+        store.exec("CREATE INDEX IF NOT EXISTS messages_tag_due ON messages(tag_due) WHERE tag_due > 0", p![])?;
     }
     store.meta_set("schema_version", &SCHEMA_VERSION.to_string())
 }

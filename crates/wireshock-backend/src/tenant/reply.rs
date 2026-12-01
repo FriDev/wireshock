@@ -196,6 +196,7 @@ pub fn save(
     store_connections(ctx, &providers)?;
     if ManagedAiProvider::from_endpoint(&public.endpoint).is_none() || !public.has_key {
         super::categorization::disconnect(ctx, &public.id)?;
+        super::tags::disconnect(ctx, &public.id)?;
     }
     Ok(public)
 }
@@ -214,6 +215,7 @@ pub fn remove(ctx: &TenantCtx, id: Option<&str>) -> ApiResult<Response> {
     store_connections(ctx, &providers)?;
     if let Some(removed) = removed {
         super::categorization::disconnect(ctx, &removed.id)?;
+        super::tags::disconnect(ctx, &removed.id)?;
     }
     http::ok()
 }

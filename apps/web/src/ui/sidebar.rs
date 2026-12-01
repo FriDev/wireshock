@@ -115,6 +115,30 @@ pub fn Sidebar() -> impl IntoView {
                     {item(Mailbox::Role(FolderRole::Spam), "Spam", "shield", Signal::derive(move || role_unread(FolderRole::Spam)), true)}
                     {item(Mailbox::Role(FolderRole::Trash), "Trash", "trash", Signal::derive(|| 0), true)}
                 </div>
+                <Show when=move || !app.demo.get()>
+                    <div class="nav-group">
+                        <div class="nav-heading">
+                            <span>"Tags"</span>
+                            <a class="icon-btn sm" href="#/settings/tags" aria-label="Manage tags"
+                                data-rail-label="Manage tags" on:click=move |_| app.drawer.set(false)>{icon("plus")}</a>
+                        </div>
+                        <For each=move || app.settings.with(|s| s.tags.tags.clone())
+                            key=|tag| (tag.id, tag.name.clone(), tag.color.clone(), tag.emoji.clone())
+                            let:tag>
+                            {let id = tag.id;
+                            view! {
+                                <a class="nav-item" href=format!("#/tag/{id}")
+                                    data-rail-label=tag.name.clone() aria-label=tag.name.clone()
+                                    class:active=move || current.get() == Some(Mailbox::Tag(id))
+                                    aria-current=move || (current.get() == Some(Mailbox::Tag(id))).then_some("page")
+                                    on:click=move |_| app.drawer.set(false)>
+                                    <span class="mail-tag-icon" style:--mail-tag-color=tag.color aria-hidden="true">{tag.emoji}</span>
+                                    <span class="nav-label">{tag.name.clone()}</span>
+                                </a>
+                            }}
+                        </For>
+                    </div>
+                </Show>
             </div>
             <div class="side-foot">
                 <a class="nav-item" href="#/settings" data-rail-label="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>

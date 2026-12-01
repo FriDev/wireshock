@@ -11,6 +11,7 @@ pub mod actions;
 pub mod api;
 pub mod assistant;
 pub mod categorization;
+pub(crate) mod tags;
 pub mod messages;
 mod mcp;
 pub mod notify;
@@ -44,6 +45,7 @@ pub struct TenantCtx {
     pub store: Store,
     pub host: Rc<dyn TenantHost>,
     mem: RefCell<Mem>,
+    tagging: std::cell::Cell<bool>,
     categorizing: std::cell::Cell<bool>,
 }
 
@@ -340,6 +342,7 @@ impl Tenant {
                 store,
                 host,
                 mem: RefCell::new(Mem::default()),
+                tagging: Default::default(),
                 categorizing: Default::default(),
             }),
         }

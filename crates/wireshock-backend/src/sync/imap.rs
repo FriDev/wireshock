@@ -372,8 +372,10 @@ pub async fn fetch_insert(
         }
         let fetched = c.fetch_summaries(&UidSet(batch.to_vec())).await?;
         let previews = fetch_previews(c, &fetched).await;
-        let auto_enabled = notify && folder.role() == FolderRole::Inbox
-            && ctx.store.settings().map_err(io)?.inbox_grouping.automatic.is_some();
+        let settings = ctx.store.settings().map_err(io)?;
+        let arriving = notify && folder.role() == FolderRole::Inbox;
+        let auto_enabled = arriving && settings.inbox_grouping.automatic.is_some();
+        let auto_tag = arriving && settings.tags.automatic.is_some();
         for m in &fetched {
             if ctx.is_uid_removed(folder.id, m.uid) {
                 continue;
@@ -384,7 +386,7 @@ pub async fn fetch_insert(
                 row.category = cat;
             }
             let decide = auto_enabled && rule.is_none();
-            let (id, created) = ctx.store.insert_synced_message(&row, decide).map_err(io)?;
+            let (id, created) = ctx.store.insert_synced_message(&row, decide, auto_tag).map_err(io)?;
             if created {
                 report.inserted += 1;
                 if notify && folder.role() == FolderRole::Inbox && !row.flags.seen && row.date > recent {

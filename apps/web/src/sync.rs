@@ -167,6 +167,26 @@ pub async fn save_server_draft(app: App, req: SaveDraftRequest) -> Result<Messag
     Ok(summary)
 }
 
+pub async fn assign_tag(app: App, ids: Vec<MessageId>, tag_id: u32, apply: bool) -> Result<(), String> {
+    for batch in ids.chunks(500) {
+        let request = TagAssignment { ids: batch.to_vec(), tag_id, apply };
+        let rows: Vec<MessageSummary> = api::post("/api/messages/tags", &request)
+            .await.map_err(|err| if err.is_offline() { "Connect to the internet and try again.".into() } else { err.message() })?;
+        let mut updated = Vec::new();
+        app.messages.update(|messages| {
+            for row in rows {
+                let tags = row.tag_ids.clone();
+                let entry = messages.entry(row.id).or_insert(row);
+                entry.tag_ids = tags;
+                updated.push(entry.clone());
+            }
+        });
+        idb_put("messages", &updated).await;
+    }
+    pull(app).await;
+    Ok(())
+}
+
 pub async fn recategorize_inbox(app: App) -> Result<u32, String> {
     let r: RecategorizeResponse = api::post("/api/messages/recategorize", &serde_json::json!({}))
         .await

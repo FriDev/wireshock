@@ -44,6 +44,7 @@ pub struct Row {
     pub attach: bool,
     pub draft: bool,
     pub category: Category,
+    pub tag_ids: std::collections::BTreeSet<u32>,
     pub role: FolderRole,
     pub subject: String,
     pub snippet: String,
@@ -390,6 +391,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 _ => !q.is_empty() && q.matches(m),
             };
         }
+        if let Mailbox::Tag(id) = mailbox {
+            return m.tag_ids.contains(id) && settings.tags.tags.iter().any(|tag| tag.id == *id);
+        }
         if m.search_only {
             return false;
         }
@@ -423,7 +427,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
             }
             Mailbox::Account(a) => inbox_match && &m.account_id == a,
             Mailbox::Folder(f) => m.folder_id == *f,
-            Mailbox::Snoozed | Mailbox::Search(_) => false,
+            Mailbox::Snoozed | Mailbox::Search(_) | Mailbox::Tag(_) => false,
         }
     };
 
@@ -503,6 +507,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 attach: v.iter().any(|m| m.has_attachments),
                 draft: latest.flags.draft || latest_role == FolderRole::Drafts,
                 category: latest.category,
+                tag_ids: v.iter().flat_map(|m| m.tag_ids.iter().copied()).collect(),
                 role: latest_role,
                 subject: if latest.subject.trim().is_empty() { "(no subject)".into() } else { latest.subject.clone() },
                 snippet: latest.snippet.clone(),
@@ -631,6 +636,7 @@ fn mailbox_page_query(app: App, mb: &Mailbox) -> Option<String> {
         }),
         Mailbox::Pinned => Some("view=pinned".to_string()),
         Mailbox::Snoozed => Some("view=snoozed".to_string()),
+        Mailbox::Tag(id) => Some(format!("tag_id={id}")),
         Mailbox::Category { account, category } => {
             if let Some(category) = category.mail_category() {
                 if let Some(account) = account {
@@ -679,6 +685,8 @@ pub fn mailbox_title(app: App, m: &Mailbox) -> String {
         Mailbox::All => "All inboxes".into(),
         Mailbox::Pinned => "Pinned".into(),
         Mailbox::Snoozed => "Snoozed".into(),
+        Mailbox::Tag(id) => app.settings.with(|s| s.tags.tags.iter().find(|tag| tag.id == *id)
+            .map(|tag| tag.name.clone()).unwrap_or_else(|| "Tag".into())),
         Mailbox::Category { category, .. } => category_title(app, *category),
         Mailbox::Role(r) => role_label(*r).into(),
         Mailbox::Account(a) => app
@@ -770,7 +778,7 @@ pub fn MailList() -> impl IntoView {
                 .category_count(account.as_deref(), category)
                 .map(|c| c.unread as usize)
                 .unwrap_or_else(|| loaded_unread.get()),
-            Mailbox::Snoozed | Mailbox::Search(_) => loaded_unread.get(),
+            Mailbox::Snoozed | Mailbox::Search(_) | Mailbox::Tag(_) => loaded_unread.get(),
         }
     });
     let search_open = RwSignal::new(false);
@@ -1129,6 +1137,10 @@ fn BulkActionBar() -> impl IntoView {
                 <span>{move || format!("{} selected", count.get())}</span>
             </button>
             <div class="bulk-actions">
+                <Show when=move || !app.demo.get()>
+                    <super::tags::TagPicker ids=Signal::derive(move || selected_rows.with(|rows|
+                        rows.iter().flat_map(|row| row.ids.iter().copied()).collect())) />
+                </Show>
                 <button type="button" class="icon-btn sm" title=move || if all_pinned.get() { "Unpin selected" } else { "Pin selected" }
                     aria-label="Pin selected" class:pin-on=move || all_pinned.get()
                     on:click=move |_| run(if all_pinned.get_untracked() { MessageAction::Unpin } else { MessageAction::Pin })>
@@ -1670,6 +1682,13 @@ fn EmptyState() -> impl IntoView {
                         <p>"Nothing in this view matches the active filter."</p>
                         <button class="btn sm" on:click=move |_| app.list_filter.set(ListFilter::All)>"Show all"</button>
                     }.into_any()
+                } else if matches!(ctx.mailbox.get(), Mailbox::Tag(_)) {
+                    view! {
+                        <div class="empty-mark muted">{icon("tag")}</div>
+                        <h2>"No tagged emails"</h2>
+                        <p>"Open an email and choose Tags to add it here."</p>
+                        <a class="btn sm" href="#/all">{icon("chevron-left")}"Back to inbox"</a>
+                    }.into_any()
                 } else if let Mailbox::Category { account, category } = ctx.mailbox.get() {
                     let parent = match account {
                         Some(id) => Mailbox::Account(id),
@@ -2134,7 +2153,21 @@ fn MessageRow(
                             </time>
                         </span>
                     </span>
-                    <span class="row-subject">{move || row_sig.with(|r| r.as_ref().map(|x| x.subject.clone()).unwrap_or_default())}</span>
+                    <span class="row-subject">
+                        <span class="row-subject-text">{move || row_sig.with(|r| r.as_ref().map(|x| x.subject.clone()).unwrap_or_default())}</span>
+                        {move || {
+                            let ids = row_sig.with(|r| r.as_ref().map(|r| r.tag_ids.clone()).unwrap_or_default());
+                            let tags = app.settings.with(|s| s.tags.tags.iter().filter(|tag| ids.contains(&tag.id)).take(3).cloned().collect::<Vec<_>>());
+                            (!tags.is_empty()).then(|| view! {
+                                <span class="row-mail-tags">
+                                    {tags.into_iter().map(|tag| view! {
+                                        <span class="mail-tag-icon" style:--mail-tag-color=tag.color title=tag.name.clone()
+                                            role="img" aria-label=tag.name>{tag.emoji}</span>
+                                    }).collect_view()}
+                                </span>
+                            })
+                        }}
+                    </span>
                     <span class="row-snippet">{move || row_sig.with(|r| r.as_ref().map(|x| x.snippet.clone()).unwrap_or_default())}</span>
                 </span>
                 <div class="row-hover-actions" role="group" aria-label="Quick actions">

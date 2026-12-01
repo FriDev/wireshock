@@ -557,6 +557,9 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     <header class="reader-head">
                         <h2 class="reader-subject">{move || head.get().map(|h| if h.subject.trim().is_empty() { "(no subject)".to_string() } else { h.subject }).unwrap_or_default()}</h2>
                         <div class="reader-tags">
+                            <Show when=move || !app.demo.get()>
+                                <super::tags::TagPicker ids=Signal::derive(move || thread.with(|messages| messages.iter().map(|message| message.id).collect())) show_chips=true />
+                            </Show>
                             {move || account.get().map(|a| view! { <span class="tag">{dot(a.color.clone())}{a.email.clone()}</span> })}
                             {move || head.get().map(|h| {
                                 let (cur_cat, l) = app.settings.with(|settings| {
@@ -628,7 +631,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     </header>
                     <ol class="thread">
                         <For each=move || thread.get() key=|m| (m.id, m.flags.seen, m.flags.flagged, m.flags.draft) let:m>
-                            <ThreadMessage m=m.clone() expanded light_email />
+                            <ThreadMessage m=m.clone() expanded light_email multi=Signal::derive(move || thread.with(|messages| messages.len() > 1)) />
                         </For>
                     </ol>
                     <div class="reply-row">
@@ -650,7 +653,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
 }
 
 #[component]
-fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, light_email: RwSignal<bool>) -> impl IntoView {
+fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, light_email: RwSignal<bool>, multi: Signal<bool>) -> impl IntoView {
     let app = app();
     let id = m.id;
     let is_exp = Memo::new(move |_| expanded.with(|e| e.contains(&id)));
@@ -728,6 +731,11 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                     </div>
                 </Show>
             </div>
+            <Show when=move || is_exp.get() && multi.get() && !app.demo.get()>
+                <div class="thread-mail-tags">
+                    <super::tags::TagPicker ids=Signal::derive(move || vec![id]) show_chips=true />
+                </div>
+            </Show>
             <Show when=move || is_exp.get() && is_draft>
                 <div class="draft-banner">
                     {icon("pencil")}

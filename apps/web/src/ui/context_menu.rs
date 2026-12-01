@@ -296,6 +296,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                             Mailbox::Account(aid) => r == FolderRole::Inbox && &x.account_id == aid,
                                             Mailbox::Folder(fid) => x.folder_id == *fid,
                                             Mailbox::Snoozed | Mailbox::Search(_) => false,
+                                            Mailbox::Tag(id) => x.tag_ids.contains(id),
                                         }
                                     })
                                     .map(|x| x.id)

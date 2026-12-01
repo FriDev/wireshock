@@ -636,6 +636,8 @@ pub struct MessageSummary {
     pub snoozed_until: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resurfaced_at: Option<i64>,
+    #[serde(default)]
+    pub tag_ids: Vec<u32>,
     /// A sparse IMAP search hit outside the paginated cache.
     #[serde(default)]
     pub search_only: bool,
@@ -1243,6 +1245,40 @@ pub enum ClientEvent {
 // Settings
 // ---------------------------------------------------------------------------
 
+pub const TAG_EMOJIS: &[(&str, &str)] = &[
+    ("🏷️", "Tag"), ("💼", "Briefcase"), ("💰", "Money"), ("🧾", "Receipt"),
+    ("📦", "Package"), ("✈️", "Plane"), ("🏠", "Home"), ("🎓", "Graduation"),
+    ("🛒", "Shopping cart"), ("❤️", "Heart"), ("⭐", "Star"), ("📌", "Pushpin"),
+    ("📅", "Calendar"), ("💬", "Speech bubble"), ("📰", "Newspaper"), ("🎁", "Gift"),
+    ("🔔", "Bell"), ("🚩", "Flag"), ("✅", "Check mark"), ("🛠️", "Tools"),
+    ("💡", "Light bulb"), ("🎨", "Palette"), ("🌱", "Seedling"), ("🔒", "Lock"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MailTag {
+    pub id: u32,
+    pub name: String,
+    pub color: String,
+    pub emoji: String,
+    /// An empty description excludes this tag from automatic tagging.
+    pub criteria: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TagSettings {
+    pub revision: u64,
+    pub next_id: u32,
+    pub tags: Vec<MailTag>,
+    pub automatic: Option<AutoCategorization>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TagAssignment {
+    pub ids: Vec<MessageId>,
+    pub tag_id: u32,
+    pub apply: bool,
+}
+
 /// `GET/PUT /api/settings` — per-user preferences synced across devices.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -1250,6 +1286,8 @@ pub struct Settings {
     pub smart_inbox: bool,
     #[serde(default)]
     pub inbox_grouping: InboxGrouping,
+    #[serde(default)]
+    pub tags: TagSettings,
     #[serde(default)]
     pub show_archived: bool,
     pub swipe_left: SwipeAction,
@@ -1265,6 +1303,7 @@ impl Default for Settings {
             theme: Theme::System,
             smart_inbox: true,
             inbox_grouping: InboxGrouping::default(),
+            tags: TagSettings::default(),
             show_archived: false,
             swipe_left: SwipeAction::Archive,
             swipe_right: SwipeAction::ToggleRead,

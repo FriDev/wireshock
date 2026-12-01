@@ -236,7 +236,14 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
         }
     };
     let mut rows;
-    if let Some(fid) = q.get("folder_id") {
+    if let Some(tag) = q.get("tag_id") {
+        let id: u32 = tag.parse().map_err(|_| ApiErr::bad_request("Invalid tag"))?;
+        rows = if ctx.store.settings()?.tags.tags.iter().any(|tag| tag.id == id) {
+            ctx.store.tagged_page(id, before, limit + 1)?
+        } else {
+            vec![]
+        };
+    } else if let Some(fid) = q.get("folder_id") {
         let fid: i64 = fid.parse().map_err(|_| ApiErr::bad_request("folder_id must be an integer"))?;
         let folder = ctx.store.folder(fid)?.ok_or_else(|| ApiErr::not_found("Folder"))?;
         let mut cond = "folder_id = ?".to_string();
