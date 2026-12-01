@@ -133,8 +133,11 @@ impl HttpClient for FetchHttp {
 
 impl FetchHttp {
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, String> {
-        self.send(req, worker::RequestRedirect::Error, async |mut resp: worker::Response| {
+        self.send(req, worker::RequestRedirect::Manual, async |mut resp: worker::Response| {
             let status = resp.status_code();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                return Err("Outbound HTTP request redirected".into());
+            }
             let mut body = Vec::new();
             if let Ok(mut stream) = resp.stream() {
                 while let Some(chunk) = stream.next().await {
