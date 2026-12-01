@@ -530,11 +530,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     <div class="bar-group">
                         {move || if in_archived.get() {
                             view! {
-                                <button class="icon-btn" title="Move to Inbox" aria-label="Move to Inbox" on:click=move |_| act_on_open(app, MessageAction::NotSpam)>{icon("inbox")}</button>
+                                <button class="icon-btn hide-mobile" title="Move to Inbox" aria-label="Move to Inbox" on:click=move |_| act_on_open(app, MessageAction::NotSpam)>{icon("inbox")}</button>
                             }.into_any()
                         } else {
                             view! {
-                                <button class="icon-btn" title="Archive (e)" aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}</button>
+                                <button class="icon-btn hide-mobile" title="Archive (e)" aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}</button>
                             }.into_any()
                         }}
                         <Show when=move || head_role.get() == FolderRole::Inbox && head.get().is_some_and(|m| !m.search_only)>
@@ -542,7 +542,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                 aria-label=move || if snoozed_until.get().is_some() { "Manage snooze" } else { "Snooze" }
                                 on:click=move |_| super::overlays::open_snooze(app, super::list::ctx().ids_for(id))>{icon("clock")}</button>
                         </Show>
-                        <button class="icon-btn" title=move || if in_trash.get() { "Delete forever (#)" } else { "Trash (#)" } aria-label="Trash"
+                        <button class="icon-btn hide-mobile" title=move || if in_trash.get() { "Delete forever (#)" } else { "Trash (#)" } aria-label="Trash"
                             on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}</button>
                         <button class="icon-btn" title="Move to… (v)" aria-label="Move" on:click=move |_| {
                             let ids = super::list::ctx().ids_for(id);

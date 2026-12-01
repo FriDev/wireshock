@@ -476,6 +476,7 @@
   .reader-bar[role="toolbar"] {
     justify-content: space-between;
     column-gap: 0;
+    padding-block: max(4px, var(--sat)) 4px;
   }
 
   .reader-bar[role="toolbar"] .bar-group:not(.hide-mobile) {
@@ -614,14 +615,6 @@
 
   .palette-list li {
     min-height: 44px;
-  }
-}
-
-@media (max-width: 367px) {
-  .reader-bar[role="toolbar"] {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(44px, 1fr));
-    justify-items: center;
   }
 }
 
