@@ -5354,6 +5354,10 @@ textarea {
   padding-top: 6px;
   border-top: 1px dashed var(--border);
 }
+.sig-editor img,
+.sig-preview-body img {
+  max-width: 100%;
+}
 .sig-preview-body a {
   color: var(--accent-text);
 }

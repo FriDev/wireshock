@@ -95,8 +95,8 @@ fn clean_gmail_api_signature(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let plain = wireshock_mail::mime::html_to_plain(trimmed);
-    if plain.trim().is_empty() {
+    let (plain, has_image) = wireshock_mail::mime::html_text_and_images(trimmed);
+    if plain.trim().is_empty() && !has_image {
         return None;
     }
     Some(trimmed.to_string())
@@ -594,6 +594,8 @@ mod tests {
             select_send_as(&list, "other@gmail.com").map(|e| e.signature.as_str()),
             Some("<div>Alias Sig</div>")
         );
+        let image = r#"<div><img src="https://example.com/logo.png"></div>"#;
+        assert_eq!(clean_gmail_api_signature(image).as_deref(), Some(image));
         assert_eq!(clean_gmail_api_signature("  <div><br></div> "), None);
         assert_eq!(
             clean_gmail_api_signature("  <div>Alex</div> "),

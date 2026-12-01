@@ -519,9 +519,9 @@ pub fn signature_body_html(raw: &str) -> String {
         || trimmed.contains("<a ")
         || trimmed.contains("<span")
         || trimmed.contains("<table")
-        || trimmed.contains("<img");
+        || trimmed.to_ascii_lowercase().contains("<img");
     if looks_html {
-        sanitize_rich_html(trimmed)
+        crate::js::sanitize_compose_html(trimmed, true)
     } else {
         crate::sync::html_escape(trimmed).replace('\n', "<br>")
     }
@@ -529,7 +529,7 @@ pub fn signature_body_html(raw: &str) -> String {
 
 /// Rebuild rich text from an allowlist before inserting it in the app document.
 pub fn sanitize_rich_html(h: &str) -> String {
-    crate::js::sanitize_compose_html(h)
+    crate::js::sanitize_compose_html(h, false)
 }
 
 pub fn signature_block_html(raw: &str) -> String {

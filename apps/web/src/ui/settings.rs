@@ -795,7 +795,7 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
                                  on:input=move |_| {
                                      if let Some(el) = rich_ref.get_untracked() {
                                          let txt = el.inner_text();
-                                         if txt.trim().is_empty() {
+                                         if txt.trim().is_empty() && el.query_selector("img[src]").ok().flatten().is_none() {
                                              draft_val.set(String::new());
                                          } else {
                                              draft_val.set(el.inner_html());

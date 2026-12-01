@@ -590,6 +590,12 @@ fn parse_tag(b: &[u8], i: usize) -> (String, bool, usize) {
 /// Convert HTML to plain text lines for snippets (drops head/style/script,
 /// comments and quoted blockquotes; block tags become newlines).
 pub fn html_to_plain(html: &str) -> String {
+    html_text_and_images(html).0
+}
+
+/// Return visible text and whether the HTML contains an image element.
+pub fn html_text_and_images(html: &str) -> (String, bool) {
+    let mut has_image = false;
     let b = html.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len() / 2);
     let mut i = 0;
@@ -649,6 +655,7 @@ pub fn html_to_plain(html: &str) -> String {
                 out.push(b'\n');
                 continue;
             }
+            has_image |= !closing && name == "img";
             if BLOCK_TAGS.contains(&name.as_str()) {
                 out.push(b'\n');
             } else if name == "td" || name == "th" || name == "img" {
@@ -664,7 +671,7 @@ pub fn html_to_plain(html: &str) -> String {
         }
         i += 1;
     }
-    decode_entities(&String::from_utf8_lossy(&out))
+    (decode_entities(&String::from_utf8_lossy(&out)), has_image)
 }
 
 fn named_entity(name: &str) -> Option<String> {
@@ -1560,8 +1567,9 @@ fn clean_extracted_html_sig(inner: &str) -> Option<String> {
     if s.is_empty() || s.len() > 12_000 {
         return None;
     }
-    let plain = html_to_plain(s).trim().to_string();
-    if plain.is_empty() || plain.len() > 1000 || is_boilerplate_signature(&plain) {
+    let (plain, has_image) = html_text_and_images(s);
+    let plain = plain.trim();
+    if (plain.is_empty() && !has_image) || plain.len() > 1000 || is_boilerplate_signature(plain) {
         return None;
     }
     Some(s.to_string())

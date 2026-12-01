@@ -367,19 +367,36 @@ export async function requestBgSync() {
 const COMPOSE_TAGS = new Set("a b blockquote br caption code dd del div dl dt em h1 h2 h3 h4 h5 h6 hr i li ol p pre s span strong sub sup table tbody td th thead tr u ul".split(" "));
 const COMPOSE_DROP = new Set("script style iframe object embed template noscript svg math".split(" "));
 
-export function sanitizeComposeHtml(html) {
+export function sanitizeComposeHtml(html, allowSignatureImages = false) {
   const input = document.createElement("template");
   input.innerHTML = html;
   const output = document.createElement("div");
-  const pending = [[input.content, output]];
+  const pending = [[input.content, output, allowSignatureImages]];
   while (pending.length) {
-    const [source, parent] = pending.pop();
+    const [source, parent, inSignature] = pending.pop();
     if (source.nodeType === Node.TEXT_NODE) {
       parent.append(document.createTextNode(source.data));
       continue;
     }
     const name = source.localName;
     if (COMPOSE_DROP.has(name)) continue;
+    if (name === "img" && inSignature) {
+      try {
+        const url = new URL(source.getAttribute("src"));
+        if (url.protocol === "https:" && !url.username && !url.password) {
+          const img = document.createElement("img");
+          img.referrerPolicy = "no-referrer";
+          img.alt = source.getAttribute("alt") || "";
+          for (const attr of ["width", "height"]) {
+            const value = source.getAttribute(attr);
+            if (/^[1-9][0-9]{0,3}$/.test(value || "")) img.setAttribute(attr, value);
+          }
+          img.src = url.href;
+          parent.append(img);
+        }
+      } catch (_) {}
+      continue;
+    }
     const target = COMPOSE_TAGS.has(name) ? document.createElement(name) : parent;
     if (target !== parent) {
       if (name === "div") {
@@ -399,8 +416,9 @@ export function sanitizeComposeHtml(html) {
       }
       parent.append(target);
     }
+    const allowChildImages = inSignature || (name === "div" && target.classList.contains("ws-sig"));
     for (let child = source.lastChild; child; child = child.previousSibling) {
-      pending.push([child, target]);
+      pending.push([child, target, allowChildImages]);
     }
   }
   return output.innerHTML;
