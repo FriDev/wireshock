@@ -524,24 +524,9 @@ pub fn signature_body_html(raw: &str) -> String {
     }
 }
 
-/// Strip dangerous tags and event handler attributes from rich HTML snippets
-/// (signatures, quoted replies, drafts) before placing in contenteditable/preview.
+/// Rebuild rich text from an allowlist before inserting it in the app document.
 pub fn sanitize_rich_html(h: &str) -> String {
-    let mut out = h.to_string();
-    for tag in ["script", "style", "iframe", "object", "embed", "form", "meta", "link", "base"] {
-        loop {
-            let l = out.to_lowercase();
-            let Some(s) = l.find(&format!("<{tag}")) else { break };
-            let close = format!("</{tag}>");
-            let e = l[s..]
-                .find(&close)
-                .map(|x| s + x + close.len())
-                .unwrap_or_else(|| l[s..].find('>').map(|x| s + x + 1).unwrap_or(l.len()));
-            out.replace_range(s..e, "");
-        }
-    }
-    out.replace(" on", " data-x-on")
-        .replace("javascript:", "blocked:")
+    crate::js::sanitize_compose_html(h)
 }
 
 pub fn signature_block_html(raw: &str) -> String {

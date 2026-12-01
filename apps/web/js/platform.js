@@ -1,3 +1,5 @@
+import { accountQuery } from "./net.js";
+
 // Browser platform helpers: WebAuthn, backup crypto, push, service worker,
 // email HTML sanitizing for the sandboxed reader iframe, misc DOM helpers.
 
@@ -342,6 +344,49 @@ export async function requestBgSync() {
 // ---------------------------------------------------------------------------
 // Email HTML → safe srcdoc
 // ---------------------------------------------------------------------------
+// Parse in an inert template, then rebuild using only formatting elements.
+const COMPOSE_TAGS = new Set("a b blockquote br caption code dd del div dl dt em h1 h2 h3 h4 h5 h6 hr i li ol p pre s span strong sub sup table tbody td th thead tr u ul".split(" "));
+const COMPOSE_DROP = new Set("script style iframe object embed template noscript svg math".split(" "));
+
+export function sanitizeComposeHtml(html) {
+  const input = document.createElement("template");
+  input.innerHTML = html;
+  const output = document.createElement("div");
+  const pending = [[input.content, output]];
+  while (pending.length) {
+    const [source, parent] = pending.pop();
+    if (source.nodeType === Node.TEXT_NODE) {
+      parent.append(document.createTextNode(source.data));
+      continue;
+    }
+    const name = source.localName;
+    if (COMPOSE_DROP.has(name)) continue;
+    const target = COMPOSE_TAGS.has(name) ? document.createElement(name) : parent;
+    if (target !== parent) {
+      if (name === "div") {
+        for (const className of ["ws-quote", "ws-sig"]) {
+          if (source.classList.contains(className)) target.classList.add(className);
+        }
+      }
+      if (name === "a") {
+        try {
+          const url = new URL(source.getAttribute("href"));
+          if (["https:", "http:", "mailto:"].includes(url.protocol)) {
+            target.href = url.href;
+            target.target = "_blank";
+            target.rel = "noopener noreferrer";
+          }
+        } catch (_) {}
+      }
+      parent.append(target);
+    }
+    for (let child = source.lastChild; child; child = child.previousSibling) {
+      pending.push([child, target]);
+    }
+  }
+  return output.innerHTML;
+}
+
 const DROP = "script,iframe,frame,frameset,object,embed,applet,form,input,button,select,textarea,link,meta,base,noscript,template,portal,audio,video,source,track";
 const URL_ATTRS = ["href", "src", "action", "formaction", "background", "poster", "xlink:href", "srcset"];
 
@@ -355,7 +400,7 @@ const SRCDOC_CACHE_MAX = 40;
 /// Returns { srcdoc, remote, paper } (remote = number of blocked remote resources).
 export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const raw = String(html || "");
-  const cacheKey = `${messageId}|${allowRemote ? 1 : 0}|${dark ? 1 : 0}|${raw.length}|${cidMapJson || ""}`;
+  const cacheKey = `${accountQuery()}|${messageId}|${allowRemote ? 1 : 0}|${dark ? 1 : 0}|${raw.length}|${cidMapJson || ""}`;
   const cached = SRCDOC_CACHE.get(cacheKey);
   if (cached) {
     SRCDOC_CACHE.delete(cacheKey);
@@ -384,7 +429,7 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
           const cid = /^\s*cid:(.+)$/i.exec(v);
           if (cid) {
             const part = cidMap[cid[1].replace(/^<|>$/g, "")];
-            if (part) el.setAttribute(attr.name, `/api/messages/${messageId}/attachments/${encodeURIComponent(part)}`);
+            if (part) el.setAttribute(attr.name, `/api/messages/${messageId}/attachments/${encodeURIComponent(part)}${accountQuery()}`);
             continue;
           }
           if (isRemote(v) && !allowRemote) {

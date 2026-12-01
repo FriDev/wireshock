@@ -37,14 +37,19 @@ async fn api(mut req: Request, env: Env) -> Result<Response> {
     // Kept for WebSocket upgrades, which are forwarded to the DO as-is.
     let url = req.url()?;
     let headers = req.headers().clone();
-    let creq = platform::to_core(&mut req).await?;
+    let creq = match platform::to_core(&mut req).await {
+        Err(worker::Error::RustError(message)) if message == platform::BODY_LIMIT_ERROR => {
+            return Response::error("Request body too large", 413);
+        }
+        result => result?,
+    };
     let tenants = platform::CfTenants(env.clone());
     if let Some(resp) = billing::route(&env, &core_env, &tenants, &creq).await {
         return Ok(platform::to_worker(resp));
     }
     let resp = wireshock_backend::router::handle(&core_env, &tenants, creq).await;
     match &resp.upgrade {
-        Some(Upgrade::Events { user_id }) => {
+        Some(Upgrade::Events { user_id, session_hash }) => {
             let fwd = Headers::new();
             for (k, v) in headers.entries() {
                 if !k.to_ascii_lowercase().starts_with("x-ws-") {
@@ -52,6 +57,7 @@ async fn api(mut req: Request, env: Env) -> Result<Response> {
                 }
             }
             fwd.set(wireshock_backend::router::USER_HEADER, user_id)?;
+            fwd.set(wireshock_backend::router::SESSION_HEADER, session_hash)?;
             let mut init = RequestInit::new();
             init.with_headers(fwd);
             let wreq = Request::new_with_init(url.as_str(), &init)?;

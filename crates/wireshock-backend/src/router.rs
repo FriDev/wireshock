@@ -13,6 +13,7 @@ use crate::platform::Tenants;
 /// Internal header carrying the authenticated user id to a tenant (used by
 /// adapters whose tenants live behind another fetch, e.g. Durable Objects).
 pub const USER_HEADER: &str = "x-ws-user";
+pub const SESSION_HEADER: &str = "x-ws-session";
 
 /// Handle one `/api/*` request.
 pub async fn handle(env: &Env, tenants: &dyn Tenants, req: Request) -> Response {
@@ -97,6 +98,9 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         (&Method::GET, ["auth", "google", "callback"]) => return google::callback(env, &req).await,
         (&Method::POST, ["auth", "logout"]) => {
             let authed = auth::authenticate(env, &req).await?;
+            if let (Some(expected), Some(session)) = (req.header("x-wireshock-account"), authed.as_ref()) {
+                if expected != session.user.id { return Err(ApiErr::unauthorized()); }
+            }
             return auth::logout(env, authed.as_ref()).await;
         }
         (&Method::GET, ["push", "vapid"]) => {
@@ -115,16 +119,33 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         return Err(ApiErr::unauthorized());
     };
     let user_id = authed.user.id.clone();
+    let named_resource = matches!(segs.as_slice(), ["events"] | ["messages", _, "attachments", _]);
+    let expected_owner = req.header("x-wireshock-account").or_else(|| {
+        named_resource.then(|| req.query.get("account_owner").cloned()).flatten()
+    });
+    if expected_owner.as_deref().is_some_and(|owner| owner != user_id)
+        || (expected_owner.is_none()
+            && method == Method::POST
+            && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..]))
+    {
+        return Err(ApiErr::unauthorized());
+    }
     let resp = match (&method, segs.as_slice()) {
         (&Method::POST, ["auth", "passkey", "register", "options"]) => {
+            authed.require_recent_sign_in()?;
             passkey::register_options(env, &authed, &req).await?
         }
         (&Method::POST, ["auth", "passkey", "register", "finish"]) => {
+            authed.require_recent_sign_in()?;
             passkey::register_finish(env, &authed, &req).await?
         }
         (&Method::GET, ["auth", "passkeys"]) => passkey::list(env, &authed).await?,
         (&Method::DELETE, ["auth", "passkeys", id]) => passkey::delete(env, &authed, id).await?,
         (&Method::DELETE, ["me"]) => delete_me(env, tenants, &authed).await?,
+        (&Method::GET, ["accounts", "export"]) => {
+            authed.require_recent_sign_in()?;
+            forward(tenants, req, &user_id).await
+        }
         (&Method::GET, ["me", "usage"]) => forward(tenants, req, &user_id).await,
         (&Method::GET, ["autoconfig"]) => crate::autoconfig::handle(env, &req).await?,
         (&Method::GET, ["oauth", kind, "callback"]) if crate::providers::oauth_by_kind(kind).is_some() => {
@@ -138,7 +159,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
             check_origin(&req, env)?;
             // The adapter accepts the socket and attaches it to the tenant.
             let mut r = Response::new(101, Vec::new());
-            r.upgrade = Some(Upgrade::Events { user_id });
+            r.upgrade = Some(Upgrade::Events { user_id, session_hash: authed.session_hash.clone() });
             return Ok(r);
         }
         (_, [first, ..]) if is_tenant_route(first) => forward(tenants, req, &user_id).await,

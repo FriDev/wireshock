@@ -19,17 +19,15 @@ http = "1"
 url = "2"
 log = "0.4"
 
-# Crypto (all pure Rust, wasm32-unknown-unknown compatible; one coherent
-# RustCrypto generation: digest 0.10 / rand_core 0.6 / getrandom 0.2).
+# Crypto (pure Rust and compatible with wasm32-unknown-unknown).
 sha2 = { version = "0.10", features = ["oid"] }
 hmac = "0.12"
 hkdf = "0.12"
 aes-gcm = "0.10"
-p256 = { version = "0.13", default-features = false, features = ["std", "ecdsa", "ecdh"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "zeroize"] }
-rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "ecdh"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "zeroize"] }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
 getrandom = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -37,4 +35,4 @@ getrandom = { version = "0.2", features = ["js"] }
 js-sys = "0.3"
 
 [dev-dependencies]
-p256 = { version = "0.13", default-features = false, features = ["std", "ecdsa", "ecdh", "pem"] }
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "ecdh", "pem"] }

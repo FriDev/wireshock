@@ -68,6 +68,8 @@ pub struct Config {
     pub log: String,
     pub log_json: bool,
     pub trust_proxy: TrustProxy,
+    pub allow_private_mail: bool,
+    pub allow_plaintext_mail: bool,
     /// Max concurrent account sync passes across all users.
     pub sync_concurrency: usize,
     /// Keep IMAP IDLE connections on server-account inboxes.
@@ -95,6 +97,8 @@ struct FileConfig {
     log: Option<String>,
     log_format: Option<String>,
     trust_proxy: Option<String>,
+    allow_private_mail: Option<bool>,
+    allow_plaintext_mail: Option<bool>,
     sync_concurrency: Option<usize>,
     idle: Option<bool>,
     vapid_subject: Option<String>,
@@ -214,9 +218,9 @@ impl Config {
         let dev_mode = env("DEV").map(|v| truthy(&v)).or(f.dev).unwrap_or(false);
         let log_format = pick("LOG_FORMAT", f.log_format).unwrap_or_else(|| "text".into());
         let trust_proxy = match pick("TRUST_PROXY", f.trust_proxy).as_deref().map(str::to_ascii_lowercase).as_deref() {
-            None | Some("auto") | Some("private") => TrustProxy::Private,
+            Some("auto") | Some("private") => TrustProxy::Private,
             Some("always") | Some("true") | Some("1") => TrustProxy::Always,
-            Some("never") | Some("false") | Some("0") => TrustProxy::Never,
+            None | Some("never") | Some("false") | Some("0") => TrustProxy::Never,
             Some(o) => return Err(format!("trust_proxy must be private, always or never (got {o:?})")),
         };
         let sync_concurrency = match env("SYNC_CONCURRENCY") {
@@ -279,6 +283,8 @@ impl Config {
             log: pick("LOG", f.log).unwrap_or_else(|| "info".into()),
             log_json: log_format.eq_ignore_ascii_case("json"),
             trust_proxy,
+            allow_private_mail: env("ALLOW_PRIVATE_MAIL").map(|v| truthy(&v)).or(f.allow_private_mail).unwrap_or(false),
+            allow_plaintext_mail: env("ALLOW_PLAINTEXT_MAIL").map(|v| truthy(&v)).or(f.allow_plaintext_mail).unwrap_or(false),
             sync_concurrency,
             idle,
             smtp,

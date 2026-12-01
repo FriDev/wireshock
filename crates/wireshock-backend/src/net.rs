@@ -11,6 +11,31 @@ use wireshock_types::{Security, ServerConfig};
 
 use crate::platform::{BoxStream, Net, Transport};
 
+/// Reject local, shared, special-purpose and non-unicast IP ranges.
+pub fn public_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => !matches!(ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0 | 168, ..]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+        ),
+        std::net::IpAddr::V6(ip) => {
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return public_address(ip.into());
+            }
+            let [first, second, ..] = ip.segments();
+            (0x2000..=0x3fff).contains(&first)
+                && first != 0x2002
+                && !(first == 0x2001 && (second <= 0x01ff || second == 0x0db8))
+        }
+    }
+}
+
 pub type Imap = ImapClient<BoxStream>;
 pub type Pop3 = Pop3Client<BoxStream>;
 pub type Smtp = SmtpClient<BoxStream>;
@@ -70,5 +95,21 @@ pub async fn smtp_connect(net: &dyn Net, ehlo: &str, cfg: &ServerConfig) -> Resu
             SmtpClient::after_tls(upgrade(plain, cfg).await?, ehlo).await
         }
         _ => Ok(client),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_address;
+
+    #[test]
+    fn egress_classification_rejects_private_and_translated_addresses() {
+        for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1",
+                     "::1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "fd00::1", "fe80::1"] {
+            assert!(!public_address(host.parse().unwrap()), "{host}");
+        }
+        for host in ["1.1.1.1", "2001:4860:4860::8888"] {
+            assert!(public_address(host.parse().unwrap()), "{host}");
+        }
     }
 }

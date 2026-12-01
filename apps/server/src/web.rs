@@ -292,7 +292,7 @@ fn default_headers(index_html: &str) -> String {
          Cross-Origin-Opener-Policy: same-origin\n\n/sw.js\n  Cache-Control: no-cache\n\n\
          /wireshock-web-*\n  Cache-Control: public, max-age=31536000, immutable\n\n\
          /styles-*\n  Cache-Control: public, max-age=31536000, immutable\n\n\
-         /snippets/*\n  Cache-Control: public, max-age=31536000, immutable\n"
+         /snippets/*\n  Cache-Control: no-cache\n"
     )
 }
 

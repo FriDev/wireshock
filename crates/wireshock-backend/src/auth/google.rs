@@ -215,7 +215,7 @@ pub async fn callback(env: &Env, req: &Request) -> ApiResult<Response> {
         Err(e) if e.code == "invite_required" || e.code == "invalid_invite" || e.code == "signups_closed" => return fail(e.code),
         Err(e) => return Err(e),
     };
-    let cookie = start_session(env, req, &user.id).await?;
+    let cookie = start_session(env, req, &user).await?;
     let resp = with_cookie(http::redirect("/")?, &cookie)?;
     let clear = clear_cookie(&env.cfg, STATE_COOKIE).replace("Path=/;", "Path=/api/auth/google;");
     with_cookie(resp, &clear)

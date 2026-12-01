@@ -330,6 +330,9 @@ async fn handle(
     let auth = auth::authenticate(env, req)
         .await?
         .ok_or_else(ApiErr::unauthorized)?;
+    if req.header("x-wireshock-account").is_some_and(|owner| owner != auth.user.id) {
+        return Err(ApiErr::unauthorized());
+    }
     let user = auth.user;
     let response = match (req.method.clone(), req.path.as_str()) {
         (Method::DELETE, "/api/me") => {

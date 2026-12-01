@@ -85,7 +85,7 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upgrade {
     /// Accept the WebSocket and attach it to this user's tenant event stream.
-    Events { user_id: String },
+    Events { user_id: String, session_hash: String },
 }
 
 #[cfg(target_arch = "wasm32")]

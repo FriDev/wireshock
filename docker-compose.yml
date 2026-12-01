@@ -15,8 +15,10 @@ services:
     environment:
       WIRESHOCK_PUBLIC_URL: https://${WIRESHOCK_DOMAIN:-mail.example.com}
       WIRESHOCK_SIGNUPS: invite            # open | invite | closed
+      # If Caddy is the only proxy and clients cannot reach WireShock directly:
+      # WIRESHOCK_TRUST_PROXY: private
       # WIRESHOCK_INSTANCE_NAME: Family mail
-      # Sign-in emails (magic links + codes). Without SMTP the links are logged.
+      # Sign-in emails (magic links + codes). Configure SMTP to enable email sign-in.
       # WIRESHOCK_SMTP_HOST: smtp.example.com
       # WIRESHOCK_SMTP_PORT: "587"
       # WIRESHOCK_SMTP_USERNAME: wireshock@example.com

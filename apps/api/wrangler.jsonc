@@ -83,7 +83,7 @@
       },
       "send_email": [{ "name": "EMAIL", "remote": true }],
       "triggers": { "crons": ["17 3 * * *"] },
-      "observability": { "enabled": true }
+      "observability": { "enabled": true, "logs": { "invocation_logs": false } }
     }
   }
 }

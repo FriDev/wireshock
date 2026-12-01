@@ -13,9 +13,9 @@ const LITERAL_STEP: usize = 1 << 20;
 
 /// Maximum length of one protocol line (without literals). Gmail can send
 /// very long `* SEARCH` lines, so this is generous.
-pub(crate) const MAX_LINE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LINE: usize = 1024 * 1024;
 /// Maximum size of a single literal / message we accept.
-pub(crate) const MAX_LITERAL: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_LITERAL: usize = 48 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct ReadBuf {
@@ -73,6 +73,9 @@ impl ReadBuf {
         loop {
             let avail = &self.buf[self.start..self.end];
             if let Some(i) = avail.iter().position(|&b| b == b'\n') {
+                if out.len() - base + i + 1 > MAX_LINE {
+                    return Err(MailError::Protocol("line too long".into()));
+                }
                 out.extend_from_slice(&avail[..=i]);
                 self.start += i + 1;
                 return Ok(());

@@ -74,6 +74,16 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
         .or_else(|| b64url_decode(&cleaned))
 }
 
+/// Decode an RSA public key from unsigned big-endian modulus and exponent.
+pub fn rsa_public_key(modulus: &[u8], exponent: &[u8]) -> Option<rsa::PublicKey> {
+    if !(256..=512).contains(&modulus.len()) || exponent.is_empty() || exponent.len() > 4 {
+        return None;
+    }
+    let modulus = rsa::BoxedUint::from_be_slice(modulus, (modulus.len() * 8) as u32).ok()?;
+    let exponent = rsa::BoxedUint::from_be_slice(exponent, (exponent.len() * 8) as u32).ok()?;
+    rsa::PublicKey::new(modulus, exponent).ok()
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }

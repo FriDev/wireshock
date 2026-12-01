@@ -310,28 +310,32 @@ async fn start(app: App) {
         js::set_demo(demo);
         app.demo.set(demo);
         js::idb_use(if demo { "wireshock-demo" } else { "wireshock" });
-        load_cache(app).await;
         load_server_info(app).await;
         match api::get::<SessionInfo>("/api/auth/session").await {
             Ok(s) => {
                 app.methods.set(s.methods.clone());
                 match s.user {
                     Some(u) => {
-                        meta_set("user", &u).await;
-                        app.user.set(Some(u));
-                        app.phase.set(Phase::Ready);
-                        after_sign_in(app).await;
+                        use_session(app, u).await;
                     }
                     None => {
-                        if app.user.get_untracked().is_some() {
-                            wipe_local(app).await;
-                        }
+                        js::set_account_owner(None);
                         app.phase.set(Phase::SignedOut);
                     }
                 }
                 return;
             }
             Err(e) => {
+                if !demo && e.is_offline() {
+                    if let Some(owner) = js::cached_account_owner() {
+                        js::idb_use(&format!("wireshock-user-{owner}"));
+                        if let Some(user) = meta_get::<User>("user").await.filter(|user| user.id == owner) {
+                            js::set_account_owner(Some(owner));
+                            load_cache(app).await;
+                            app.user.set(Some(user));
+                        }
+                    }
+                }
                 let probe_failed = matches!(e, ApiErr::Decode(_) | ApiErr::Http { status: 404, .. } | ApiErr::Http { status: 405, .. })
                     || (e.is_offline() && app.user.get_untracked().is_none());
                 if !demo && js::is_local_host() && probe_failed {
@@ -377,7 +381,6 @@ async fn load_cache(app: App) {
     if let Some(ic) = meta_get::<InboxCounts>("inbox_counts").await {
         app.inbox_counts.set(ic);
     }
-    let user = meta_get::<User>("user").await;
     let cursor = meta_get::<i64>("cursor").await.unwrap_or(0);
     app.cursor.set_value(cursor);
     let mut accounts: Vec<Account> = idb_all("accounts").await;
@@ -390,10 +393,18 @@ async fn load_cache(app: App) {
     app.messages.set(messages.into_iter().map(|m| (m.id, m)).collect());
     set_pending(app, &outbox);
     spawn_local(refresh_local_drafts_count(app));
-    if user.is_some() {
-        app.user.set(user);
-        app.phase.set(Phase::Ready);
+}
+
+pub async fn use_session(app: App, user: User) {
+    if !app.demo.get_untracked() {
+        js::idb_use(&format!("wireshock-user-{}", user.id));
     }
+    js::set_account_owner(Some(user.id.clone()));
+    load_cache(app).await;
+    meta_set("user", &user).await;
+    app.user.set(Some(user));
+    app.phase.set(Phase::Ready);
+    after_sign_in(app).await;
 }
 
 pub async fn after_sign_in(app: App) {
@@ -547,6 +558,7 @@ fn on_event(app: App, ev: ServerEvent) {
 }
 
 pub async fn wipe_local(app: App) {
+    js::set_account_owner(None);
     ACTION_BUFFER.with(|b| b.borrow_mut().clear());
     FLUSH_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     IDB_DIRTY_PUT.with(|s| s.borrow_mut().clear());

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use wireshock_backend::platform::TenantHost;
-use wireshock_backend::router::USER_HEADER;
+use wireshock_backend::router::{SESSION_HEADER, USER_HEADER};
 use wireshock_types::ClientEvent;
 use worker::*;
 
@@ -25,10 +25,13 @@ pub struct Tenant {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SocketMeta {
     foreground: bool,
+    user_id: String,
+    session_hash: String,
 }
 
 struct DoHost {
     state: State,
+    db: wireshock_backend::db::Db,
 }
 
 fn at_time(ms: i64) -> ScheduledTime {
@@ -38,9 +41,22 @@ fn at_time(ms: i64) -> ScheduledTime {
 #[async_trait(?Send)]
 impl TenantHost for DoHost {
     fn broadcast(&self, text: &str) {
-        for ws in self.state.get_websockets() {
-            let _ = ws.send_with_str(text);
-        }
+        let sockets = self.state.get_websockets();
+        if sockets.is_empty() { return; }
+        let db = self.db.clone();
+        let text = text.to_owned();
+        self.state.wait_until(async move {
+            for ws in sockets {
+                let meta = ws.deserialize_attachment::<SocketMeta>().ok().flatten();
+                if let Some(meta) = meta {
+                    if db.session_is_active(&meta.session_hash, &meta.user_id).await {
+                        let _ = ws.send_with_str(&text);
+                        continue;
+                    }
+                }
+                let _ = ws.close(Some(1008), Some("Session ended"));
+            }
+        });
     }
     fn has_clients(&self) -> bool {
         !self.state.get_websockets().is_empty()
@@ -83,12 +99,9 @@ impl TenantHost for DoHost {
 impl DurableObject for Tenant {
     fn new(state: State, env: Env) -> Self {
         crate::logging::init();
-        if let Ok(pair) = worker_sys::WebSocketRequestResponsePair::new(r#"{"type":"ping"}"#, r#"{"type":"pong"}"#) {
-            state.set_websocket_auto_response(&pair);
-        }
         let sql = state.storage().sql();
-        let host = Rc::new(DoHost { state });
         let core_config = core_env(&env).expect("D1 binding `DB` is required");
+        let host = Rc::new(DoHost { state, db: core_config.db.clone() });
         Self {
             core: wireshock_backend::tenant::Tenant::new(core_config, Rc::new(DoSql(sql)), host.clone()),
             host,
@@ -106,7 +119,11 @@ impl DurableObject for Tenant {
             if let Err(e) = self.core.ctx.bind_tenant(&user) {
                 return Ok(to_worker(wireshock_backend::http::error_response(&e)));
             }
-            return self.accept_events();
+            let hash = req.headers().get(SESSION_HEADER)?.unwrap_or_default();
+            if hash.is_empty() || !self.host.db.session_is_active(&hash, &user).await {
+                return Response::error("Session ended", 401);
+            }
+            return self.accept_events(user, hash);
         }
         let creq = to_core(&mut req).await?;
         Ok(to_worker(self.core.fetch(&user, creq).await))
@@ -121,10 +138,19 @@ impl DurableObject for Tenant {
     }
 
     async fn websocket_message(&self, ws: WebSocket, message: WebSocketIncomingMessage) -> Result<()> {
+        let Some(mut meta) = ws.deserialize_attachment::<SocketMeta>().ok().flatten() else {
+            let _ = ws.close(Some(1008), Some("Session ended"));
+            return Ok(());
+        };
+        if !self.host.db.session_is_active(&meta.session_hash, &meta.user_id).await {
+            let _ = ws.close(Some(1008), Some("Session ended"));
+            return Ok(());
+        }
         let text = match message {
             WebSocketIncomingMessage::String(s) => s,
             WebSocketIncomingMessage::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
         };
+        if text.len() > 16 * 1024 { return Ok(()); }
         let Ok(event) = serde_json::from_str::<ClientEvent>(&text) else {
             return Ok(());
         };
@@ -134,10 +160,12 @@ impl DurableObject for Tenant {
                 return Ok(());
             }
             ClientEvent::Foreground => {
-                let _ = ws.serialize_attachment(SocketMeta { foreground: true });
+                meta.foreground = true;
+                let _ = ws.serialize_attachment(&meta);
             }
             ClientEvent::Background => {
-                let _ = ws.serialize_attachment(SocketMeta { foreground: false });
+                meta.foreground = false;
+                let _ = ws.serialize_attachment(&meta);
             }
             ClientEvent::SyncNow { .. } => {}
         }
@@ -157,10 +185,10 @@ impl DurableObject for Tenant {
 
 impl Tenant {
     /// Accept a hibernatable WebSocket for `/api/events`.
-    fn accept_events(&self) -> Result<Response> {
+    fn accept_events(&self, user_id: String, session_hash: String) -> Result<Response> {
         let pair = WebSocketPair::new()?;
         self.host.state.accept_web_socket(&pair.server);
-        let _ = pair.server.serialize_attachment(SocketMeta { foreground: true });
+        let _ = pair.server.serialize_attachment(SocketMeta { foreground: true, user_id, session_hash });
         let _ = pair.server.send_with_str(self.core.hello());
         Response::from_websocket(pair.client)
     }

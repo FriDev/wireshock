@@ -376,7 +376,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             return true;
         }
         let Some(el) = editor.get() else { return false };
-        el.set_inner_html(&initial_html);
+        el.set_inner_html(&sanitize_rich_html(&initial_html));
         if to.get_untracked().is_empty() {
             js::focus_el("#addr-to");
         } else {

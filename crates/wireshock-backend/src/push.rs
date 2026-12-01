@@ -5,7 +5,7 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use serde_json::json;
 use sha2::Sha256;
@@ -47,9 +47,9 @@ pub fn encrypt_with(
     }
     let ua_pub = PublicKey::from_sec1_bytes(ua_public)
         .map_err(|_| PushError("invalid p256dh key".into()))?;
-    let as_public = as_secret.public_key().to_encoded_point(false);
+    let as_public = as_secret.public_key().to_sec1_point(false);
     let as_public = as_public.as_bytes();
-    let ua_public_uncompressed = ua_pub.to_encoded_point(false);
+    let ua_public_uncompressed = ua_pub.to_sec1_point(false);
 
     let shared = p256::ecdh::diffie_hellman(as_secret.to_nonzero_scalar(), ua_pub.as_affine());
 
@@ -84,9 +84,17 @@ pub fn encrypt_with(
     Ok(out)
 }
 
+fn random_secret_key() -> SecretKey {
+    loop {
+        if let Ok(key) = SecretKey::from_slice(&random_bytes::<32>()) {
+            return key;
+        }
+    }
+}
+
 /// RFC 8291 encryption with a fresh ephemeral key and random salt.
 pub fn encrypt(plaintext: &[u8], ua_public: &[u8], auth_secret: &[u8]) -> Result<Vec<u8>, PushError> {
-    let secret = SecretKey::random(&mut rand_core::OsRng);
+    let secret = random_secret_key();
     encrypt_with(plaintext, ua_public, auth_secret, &secret, &random_bytes::<16>())
 }
 
@@ -101,7 +109,7 @@ impl Vapid {
     pub fn from_keys(private_b64url: &str, subject: &str) -> Option<Self> {
         let raw = b64url_decode(private_b64url)?;
         let signing = SigningKey::from_slice(&raw).ok()?;
-        let public_key = b64url(signing.verifying_key().to_encoded_point(false).as_bytes());
+        let public_key = b64url(signing.verifying_key().to_sec1_point(false).as_bytes());
         Some(Self {
             signing,
             public_key,
@@ -111,10 +119,10 @@ impl Vapid {
 
     /// Generate a fresh key pair: (private key, public key), base64url.
     pub fn generate() -> (String, String) {
-        let key = SecretKey::random(&mut rand_core::OsRng);
+        let key = random_secret_key();
         (
             b64url(&key.to_bytes()),
-            b64url(key.public_key().to_encoded_point(false).as_bytes()),
+            b64url(key.public_key().to_sec1_point(false).as_bytes()),
         )
     }
 
@@ -147,6 +155,19 @@ pub enum PushOutcome {
 }
 
 /// Encrypt and POST one push message.
+pub fn supported_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = url::Url::parse(endpoint) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (matches!(host, "fcm.googleapis.com" | "updates.push.services.mozilla.com"
+                           | "web.push.apple.com" | "push.services.mozilla.com")
+            || host.ends_with(".notify.windows.com"))
+}
+
 pub async fn send(
     http: &dyn HttpClient,
     vapid: &Vapid,
@@ -156,7 +177,7 @@ pub async fn send(
     payload: &[u8],
     urgency: &str,
 ) -> PushOutcome {
-    if !endpoint.starts_with("https://") {
+    if !supported_endpoint(endpoint) {
         return PushOutcome::Gone;
     }
     let (Some(ua_public), Some(auth_secret)) = (b64url_decode(p256dh), b64url_decode(auth)) else {
@@ -216,7 +237,7 @@ mod tests {
         let salt: [u8; 16] = d("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
         let secret = SecretKey::from_slice(&as_private).unwrap();
         assert_eq!(
-            b64url(secret.public_key().to_encoded_point(false).as_bytes()),
+            b64url(secret.public_key().to_sec1_point(false).as_bytes()),
             "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"
         );
         let out = encrypt_with(&plaintext, &ua_public, &auth, &secret, &salt).unwrap();
@@ -229,8 +250,8 @@ mod tests {
 
     #[test]
     fn random_encryption_has_expected_shape() {
-        let ua = SecretKey::random(&mut rand_core::OsRng);
-        let ua_pub = ua.public_key().to_encoded_point(false);
+        let ua = random_secret_key();
+        let ua_pub = ua.public_key().to_sec1_point(false);
         let out = encrypt(b"{}", ua_pub.as_bytes(), &[7u8; 16]).unwrap();
         assert_eq!(out.len(), 86 + 2 + 1 + 16);
         assert_eq!(&out[16..20], &4096u32.to_be_bytes());
@@ -239,7 +260,7 @@ mod tests {
 
     #[test]
     fn vapid_jwt_verifies() {
-        let key = SecretKey::random(&mut rand_core::OsRng);
+        let key = random_secret_key();
         let v = Vapid::from_keys(&b64url(&key.to_bytes()), "mailto:support@wireshock.com").unwrap();
         let jwt = v.jwt("https://fcm.googleapis.com/fcm/send/abc", 1_700_000_000).unwrap();
         let parts: Vec<&str> = jwt.split('.').collect();

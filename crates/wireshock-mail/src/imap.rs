@@ -1266,7 +1266,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
                 Err(e) => return Err(e),
             }
             match imap_proto::trailing_literal(&buf[seg_start..]) {
-                Some(n) => self.rbuf.read_exact_into(&mut self.stream, n, &mut buf).await?,
+                Some(n) if buf.len().saturating_add(n) <= crate::io::MAX_LITERAL => {
+                    self.rbuf.read_exact_into(&mut self.stream, n, &mut buf).await?
+                }
+                Some(_) => return Err(MailError::Protocol("IMAP response too large".into())),
                 None => break,
             }
         }

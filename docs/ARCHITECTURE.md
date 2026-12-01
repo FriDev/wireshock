@@ -277,7 +277,7 @@ natively a channel to the user's actor thread. Mutating requests may carry
 * **Magic link + code**: one email carries a 15-minute single-use link and a
   6-digit code (`POST /api/auth/email-code/verify`, max 10 wrong attempts per
   code; SHA-256 hashes stored). Delivered by the adapter's `Mailer` (Email
-  Service binding / SMTP / Resend). Without a mailer the link is logged; in
+  Service binding / SMTP / Resend). Email sign-in requires a mailer outside development. In
   dev mode it is also returned (`dev_link`, `dev_code`).
 * **Sign in with Google**: the instance's own OAuth client, scopes
   `openid email profile`. Hidden when unset.

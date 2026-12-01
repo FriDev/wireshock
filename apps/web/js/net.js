@@ -3,6 +3,32 @@
 
 let demoMod = null;
 
+let accountOwner = null;
+
+export function setAccountOwner(owner) {
+  const previous = accountOwner;
+  accountOwner = owner;
+  if (previous && previous !== owner) {
+    clearTimeout(reconnectTimer);
+    ws?.close();
+  }
+  if (isDemo()) return;
+  try {
+    if (owner) localStorage.setItem("ws.cacheOwner", owner);
+    else if (!previous || cachedAccountOwner() === previous) localStorage.removeItem("ws.cacheOwner");
+  } catch (_) {}
+}
+
+export function cachedAccountOwner() {
+  try { return localStorage.getItem("ws.cacheOwner"); } catch (_) { return null; }
+}
+
+addEventListener("storage", (event) => {
+  if (event.key === "ws.cacheOwner" && accountOwner && event.newValue !== accountOwner && !isDemo()) {
+    location.reload();
+  }
+});
+
 export function isDemo() {
   return !!globalThis.__wsDemo;
 }
@@ -50,6 +76,7 @@ export async function api(method, path, body) {
   const headers = { Accept: "application/json" };
   const init = { method, credentials: "same-origin", headers };
   if (method !== "GET") headers["X-WireShock"] = "1";
+  if (accountOwner) headers["X-WireShock-Account"] = accountOwner;
   if (body != null) {
     headers["Content-Type"] = "application/json";
     init.body = body;
@@ -76,6 +103,7 @@ export function apiKeepalive(method, path, body) {
   const headers = { Accept: "application/json" };
   const init = { method, credentials: "same-origin", headers };
   if (method !== "GET") headers["X-WireShock"] = "1";
+  if (accountOwner) headers["X-WireShock-Account"] = accountOwner;
   if (body != null) {
     headers["Content-Type"] = "application/json";
     init.body = body;
@@ -99,7 +127,7 @@ export async function streamSearch(path, controller, onUpdate) {
     }
     const response = await fetch(path, {
       credentials: "same-origin",
-      headers: { Accept: "text/event-stream, application/json" },
+      headers: { Accept: "text/event-stream, application/json", ...((accountOwner && { "X-WireShock-Account": accountOwner }) || {}) },
       signal: controller.signal,
     });
     if (!response.ok) throw new Error("Search failed");
@@ -130,6 +158,10 @@ export async function streamSearch(path, controller, onUpdate) {
   }
 }
 
+export function accountQuery() {
+  return accountOwner ? `?account_owner=${encodeURIComponent(accountOwner)}` : "";
+}
+
 export async function downloadAttachment(messageId, partId, filename) {
   if (globalThis.__wsDemo) {
     const m = await demo();
@@ -138,7 +170,7 @@ export async function downloadAttachment(messageId, partId, filename) {
     return;
   }
   const a = document.createElement("a");
-  a.href = `/api/messages/${messageId}/attachments/${encodeURIComponent(partId)}`;
+  a.href = `/api/messages/${messageId}/attachments/${encodeURIComponent(partId)}${accountQuery()}`;
   a.download = filename || "";
   a.rel = "noopener";
   document.body.appendChild(a);
@@ -152,7 +184,7 @@ export async function fetchAttachmentText(messageId, partId) {
     const blob = await m.attachment(messageId, partId);
     return await blob.text();
   }
-  const res = await fetch(`/api/messages/${messageId}/attachments/${encodeURIComponent(partId)}`, {
+  const res = await fetch(`/api/messages/${messageId}/attachments/${encodeURIComponent(partId)}${accountQuery()}`, {
     credentials: "same-origin",
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -189,7 +221,10 @@ let started = false;
 export function eventsConnect(onMsg, onState) {
   onMsgCb = onMsg;
   onStateCb = onState;
-  if (started) return;
+  if (started) {
+    if (!isDemo() && (!ws || ws.readyState > 1)) open();
+    return;
+  }
   started = true;
   if (globalThis.__wsDemo) {
     demo().then((m) => {
@@ -212,7 +247,8 @@ function open() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   let sock;
   try {
-    sock = new WebSocket(`${proto}//${location.host}/api/events`);
+    if (!accountOwner) return;
+    sock = new WebSocket(`${proto}//${location.host}/api/events${accountQuery()}`);
   } catch (_) {
     schedule();
     return;

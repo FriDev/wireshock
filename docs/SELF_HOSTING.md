@@ -107,7 +107,9 @@ from `--config` / `WIRESHOCK_CONFIG`, else `./wireshock.toml` if present) →
 | `rp_id` | `WIRESHOCK_RP_ID` | host of `public_url` | WebAuthn RP ID (set to a parent domain to share passkeys across subdomains). |
 | `log` | `WIRESHOCK_LOG` | `info` | Log filter, e.g. `info,wireshock_backend=debug`. |
 | `log_format` | `WIRESHOCK_LOG_FORMAT` | `text` | `text` or `json`. |
-| `trust_proxy` | `WIRESHOCK_TRUST_PROXY` | `private` | Use `X-Forwarded-For` for client IPs (rate limits) from `private` (loopback / LAN / Docker) peers, `always`, or `never`. |
+| `allow_private_mail` | `WIRESHOCK_ALLOW_PRIVATE_MAIL` | `false` | Allow connections to private mail destinations. |
+| `allow_plaintext_mail` | `WIRESHOCK_ALLOW_PLAINTEXT_MAIL` | `false` | Allow mail connections without TLS. |
+| `trust_proxy` | `WIRESHOCK_TRUST_PROXY` | `never` | Use `X-Forwarded-For` for client IPs (rate limits) from `private` (loopback / LAN / Docker) peers, `always`, or `never`. |
 | `sync_concurrency` | `WIRESHOCK_SYNC_CONCURRENCY` | `8` | Max account sync passes running at once (all users). |
 | `idle` | `WIRESHOCK_IDLE` | `true` | Keep an IMAP IDLE connection per account inbox for instant mail. |
 | `vapid_subject` | `WIRESHOCK_VAPID_SUBJECT` | `public_url` (https) | Contact for push services (`mailto:` or `https:`). |

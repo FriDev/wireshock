@@ -326,7 +326,11 @@ function idbDone(tx) {
 }
 
 async function drainOutbox() {
-  const db = await idbOpenExisting("wireshock");
+  const session = await fetch("/api/auth/session", { cache: "no-store", credentials: "same-origin" });
+  if (!session.ok) return;
+  const owner = (await session.json())?.user?.id;
+  if (typeof owner !== "string" || !owner) return;
+  const db = await idbOpenExisting(`wireshock-user-${owner}`);
   if (!db) return;
   try {
     if (!db.objectStoreNames.contains("outbox")) return;
@@ -342,7 +346,7 @@ async function drainOutbox() {
       // Network error rejects here → sync event fails → browser retries later.
       const res = await fetch(item.path, {
         method: "POST",
-        headers: { "content-type": "application/json", "X-WireShock": "1" },
+        headers: { "content-type": "application/json", "X-WireShock": "1", "X-WireShock-Account": owner },
         credentials: "same-origin",
         body: typeof item.body === "string" ? item.body : JSON.stringify(item.body ?? null),
       });

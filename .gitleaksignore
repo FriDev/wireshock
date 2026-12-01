@@ -1,0 +1,7 @@
+# Historical WebAuthn test fixtures.
+98c7e22c408ae46cff5fab93ec8efa109ec52201:crates/wireshock-backend/src/auth/webauthn.rs:generic-api-key:479
+98c7e22c408ae46cff5fab93ec8efa109ec52201:crates/wireshock-backend/src/auth/webauthn.rs:generic-api-key:507
+98c7e22c408ae46cff5fab93ec8efa109ec52201:crates/wireshock-backend/src/auth/webauthn.rs:generic-api-key:530
+a6241effd8d2a9d247fec53b8f65e4e648753bad:apps/api/src/auth/webauthn.rs:generic-api-key:479
+a6241effd8d2a9d247fec53b8f65e4e648753bad:apps/api/src/auth/webauthn.rs:generic-api-key:507
+a6241effd8d2a9d247fec53b8f65e4e648753bad:apps/api/src/auth/webauthn.rs:generic-api-key:530

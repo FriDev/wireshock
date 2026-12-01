@@ -146,11 +146,10 @@ impl Db {
                 Ok(Some(u))
             }
             Some(u) => {
-                self.run("DELETE FROM passkeys WHERE user_id = ?1", p![u.id.as_str()]).await?;
-                self.run("DELETE FROM sessions WHERE user_id = ?1", p![u.id.as_str()]).await?;
                 self.run(
-                    "UPDATE users SET email_verified = 1, name = COALESCE(name, ?2),
-                     avatar_url = COALESCE(avatar_url, ?3) WHERE id = ?1",
+                    "UPDATE users SET email_verified = 1, auth_generation = auth_generation + 1,
+                     name = COALESCE(name, ?2), avatar_url = COALESCE(avatar_url, ?3)
+                     WHERE id = ?1 AND email_verified = 0",
                     p![u.id.as_str(), name, avatar_url],
                 )
                 .await?;
@@ -278,22 +277,28 @@ impl Db {
 
     // -- sessions ---------------------------------------------------------
 
-    pub async fn insert_session(&self, hash: &str, user_id: &str, ua: Option<&str>) -> ApiResult<()> {
+    pub async fn insert_session(&self, hash: &str, user_id: &str, ua: Option<&str>, auth_generation: i64) -> ApiResult<()> {
         let now = now_ms();
         self.run(
-            "INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at, user_agent)
-             VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
-            p![hash, user_id, now, now + SESSION_TTL_MS, ua],
+            "INSERT INTO sessions (id, user_id, created_at, expires_at, last_seen_at, user_agent, auth_generation)
+             VALUES (?1, ?2, ?3, ?4, ?3, ?5, ?6)",
+            p![hash, user_id, now, now + SESSION_TTL_MS, ua, auth_generation],
         )
         .await
     }
 
     pub async fn session(&self, hash: &str) -> ApiResult<Option<SessionRow>> {
         self.first(
-            "SELECT * FROM sessions WHERE id = ?1 AND expires_at > ?2",
+            "SELECT sessions.* FROM sessions JOIN users ON users.id = sessions.user_id
+             WHERE sessions.id = ?1 AND sessions.expires_at > ?2
+               AND sessions.auth_generation = users.auth_generation",
             p![hash, now_ms()],
         )
         .await
+    }
+
+    pub async fn session_is_active(&self, hash: &str, user_id: &str) -> bool {
+        matches!(self.session(hash).await, Ok(Some(session)) if session.user_id == user_id)
     }
 
     pub async fn touch_session(&self, hash: &str) -> ApiResult<()> {
@@ -352,28 +357,30 @@ impl Db {
             invite: Option<String>,
         }
         let now = now_ms();
+        let latest = "SELECT token_hash FROM magic_links WHERE email = ?1 AND code_hash IS NOT NULL
+                      ORDER BY created_at DESC, rowid DESC LIMIT 1";
+        let reserve = format!(
+            "UPDATE magic_links SET attempts = attempts + 1
+             WHERE token_hash = ({latest}) AND used_at IS NULL AND expires_at > ?2
+               AND attempts < ?3
+             RETURNING token_hash, code_hash, attempts, invite"
+        );
         let Some(r) = self
-            .first::<R>(
-                "SELECT token_hash, code_hash, attempts, invite FROM magic_links
-                 WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND code_hash IS NOT NULL
-                 ORDER BY created_at DESC LIMIT 1",
-                p![email, now],
-            )
+            .first::<R>(&reserve, p![email, now, EMAIL_CODE_MAX_ATTEMPTS])
             .await?
         else {
-            return Ok(EmailCodeOutcome::Expired);
+            let status = format!(
+                "SELECT token_hash, code_hash, attempts, invite FROM magic_links
+                 WHERE token_hash = ({latest}) AND used_at IS NULL AND expires_at > ?2"
+            );
+            return Ok(match self.first::<R>(&status, p![email, now]).await? {
+                Some(r) if r.attempts >= EMAIL_CODE_MAX_ATTEMPTS => EmailCodeOutcome::TooManyAttempts,
+                _ => EmailCodeOutcome::Expired,
+            });
         };
-        if r.attempts >= EMAIL_CODE_MAX_ATTEMPTS {
-            return Ok(EmailCodeOutcome::TooManyAttempts);
-        }
         let expected = r.code_hash.unwrap_or_default();
         if !crate::util::ct_eq(expected.as_bytes(), code_hash.as_bytes()) {
-            self.run(
-                "UPDATE magic_links SET attempts = attempts + 1 WHERE token_hash = ?1",
-                p![r.token_hash.as_str()],
-            )
-            .await?;
-            return Ok(if r.attempts + 1 >= EMAIL_CODE_MAX_ATTEMPTS {
+            return Ok(if r.attempts >= EMAIL_CODE_MAX_ATTEMPTS {
                 EmailCodeOutcome::TooManyAttempts
             } else {
                 EmailCodeOutcome::Wrong
@@ -421,19 +428,22 @@ impl Db {
     // -- passkeys ---------------------------------------------------------
 
     pub async fn passkeys_for_user(&self, user_id: &str) -> ApiResult<Vec<PasskeyRow>> {
-        self.all("SELECT * FROM passkeys WHERE user_id = ?1 ORDER BY created_at", p![user_id])
+        self.all("SELECT passkeys.* FROM passkeys JOIN users ON users.id = passkeys.user_id
+                  WHERE passkeys.user_id = ?1 AND passkeys.auth_generation = users.auth_generation
+                  ORDER BY passkeys.created_at", p![user_id])
             .await
     }
 
     pub async fn passkey(&self, id: &str) -> ApiResult<Option<PasskeyRow>> {
-        self.first("SELECT * FROM passkeys WHERE id = ?1", p![id]).await
+        self.first("SELECT passkeys.* FROM passkeys JOIN users ON users.id = passkeys.user_id
+                    WHERE passkeys.id = ?1 AND passkeys.auth_generation = users.auth_generation", p![id]).await
     }
 
     pub async fn insert_passkey(&self, k: &PasskeyRow) -> ApiResult<()> {
         self.run(
             "INSERT INTO passkeys (id, user_id, public_key, alg, sign_count, transports, name,
-                                   backup_eligible, backed_up, created_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                   backup_eligible, backed_up, created_at, last_used_at, auth_generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             p![
                 k.id.as_str(),
                 k.user_id.as_str(),
@@ -445,7 +455,8 @@ impl Db {
                 k.backup_eligible,
                 k.backed_up,
                 k.created_at,
-                k.last_used_at
+                k.last_used_at,
+                k.auth_generation
             ],
         )
         .await
@@ -582,6 +593,8 @@ pub enum EmailCodeOutcome {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UserRow {
+    #[serde(default)]
+    pub auth_generation: i64,
     pub id: String,
     pub email: String,
     pub name: Option<String>,
@@ -648,6 +661,8 @@ pub struct InviteRow {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionRow {
+    #[serde(default)]
+    pub auth_generation: i64,
     pub id: String,
     pub user_id: String,
     pub created_at: i64,
@@ -673,6 +688,8 @@ pub struct ChallengeRow {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PasskeyRow {
+    #[serde(default)]
+    pub auth_generation: i64,
     pub id: String,
     pub user_id: String,
     pub public_key: String,

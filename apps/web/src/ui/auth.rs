@@ -50,10 +50,7 @@ fn api_error(e: ApiErr) -> String {
 
 async fn finish_sign_in(app: App, s: SessionInfo) {
     if let Some(u) = s.user {
-        sync::meta_set("user", &u).await;
-        app.user.set(Some(u));
-        app.phase.set(Phase::Ready);
-        sync::after_sign_in(app).await;
+        sync::use_session(app, u).await;
     }
 }
 
@@ -231,7 +228,7 @@ pub fn AuthScreen() -> impl IntoView {
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         match mode.get_untracked() {
-            Mode::SignUp if methods.get_untracked().passkey && js::passkey_supported() => passkey_signup(),
+            Mode::SignUp if !methods.get_untracked().magic_link && methods.get_untracked().passkey && js::passkey_supported() => passkey_signup(),
             Mode::CodeSent => verify_code(),
             _ => send_email(),
         }
@@ -329,7 +326,7 @@ pub fn AuthScreen() -> impl IntoView {
                                     <input id="auth-email" type="email" inputmode="email" autocomplete="username webauthn" placeholder="you@example.com" required
                                         prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) />
                                 </label>
-                                {if signup && pk {
+                                {if signup && pk && !methods.get().magic_link {
                                     view! { <button class="btn primary lg block" type="submit" disabled=move || busy.get()>{icon("key")}"Create account with a passkey"</button> }.into_any()
                                 } else if signup && methods.get().magic_link {
                                     view! { <button class="btn primary lg block" type="submit" disabled=move || busy.get()>{icon("mail")}"Email me a code"</button> }.into_any()
@@ -338,9 +335,6 @@ pub fn AuthScreen() -> impl IntoView {
                                 } else {
                                     ().into_any()
                                 }}
-                                {(signup && pk && methods.get().magic_link).then(|| view! {
-                                    <button type="button" class="link sm auth-alt" disabled=move || busy.get() on:click=move |_| send_email()>"No passkey? Email me a code instead"</button>
-                                })}
                             </form>
                             <Show when=move || error.get().is_some()>
                                 <p class="form-error" role="alert">{icon("alert")}{move || error.get().unwrap_or_default()}</p>

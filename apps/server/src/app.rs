@@ -51,7 +51,11 @@ pub struct Shared {
 impl Shared {
     /// Core services for the current thread.
     pub fn env(&self) -> Env {
-        let net: Rc<NativeNet> = Rc::new(NativeNet { tls: self.tls.clone() });
+        let net: Rc<NativeNet> = Rc::new(NativeNet {
+            tls: self.tls.clone(),
+            allow_private_mail: self.cfg.allow_private_mail,
+            allow_plaintext_mail: self.cfg.allow_plaintext_mail,
+        });
         let rt = Rc::new(TokioRuntime);
         let mailer: Option<Rc<dyn Mailer>> = self.cfg.smtp.as_ref().map(|s| {
             Rc::new(SmtpMailer {
@@ -156,10 +160,11 @@ async fn api(
         Err(e) => error_response(&e),
     };
     match (&resp.upgrade, ws) {
-        (Some(Upgrade::Events { user_id }), Some(ws)) => {
+        (Some(Upgrade::Events { user_id, session_hash }), Some(ws)) => {
             let user_id = user_id.clone();
+            let session_hash = session_hash.clone();
             let s = shared.clone();
-            ws.on_upgrade(move |socket| events_socket(socket, s, user_id))
+            ws.max_message_size(16 * 1024).on_upgrade(move |socket| events_socket(socket, s, user_id, session_hash))
         }
         (Some(_), None) => to_axum(error_response(&ApiErr::bad_request("Expected a WebSocket upgrade"))),
         (None, _) => to_axum(resp),
@@ -167,7 +172,17 @@ async fn api(
 }
 
 /// Bridge one `/api/events` WebSocket to the user's tenant actor.
-async fn events_socket(socket: WebSocket, shared: Arc<Shared>, user_id: String) {
+async fn events_socket(socket: WebSocket, shared: Arc<Shared>, user_id: String, session_hash: String) {
+    let active = || {
+        let user_id = user_id.clone();
+        let session_hash = session_hash.clone();
+        shared.run_local(|s| async move {
+            s.env().db.session_is_active(&session_hash, &user_id).await
+        })
+    };
+    if !matches!(active().await, Ok(true)) {
+        return;
+    }
     let handle = shared.tenants.get(&shared, &user_id);
     let id = handle.add_socket();
     let mut events = handle.events.subscribe();
@@ -184,7 +199,7 @@ async fn events_socket(socket: WebSocket, shared: Arc<Shared>, user_id: String) 
         tokio::select! {
             ev = events.recv() => match ev {
                 Ok(text) => {
-                    if sink.send(Message::Text(text.as_ref().into())).await.is_err() {
+                    if !matches!(active().await, Ok(true)) || sink.send(Message::Text(text.as_ref().into())).await.is_err() {
                         break;
                     }
                 }
@@ -193,6 +208,7 @@ async fn events_socket(socket: WebSocket, shared: Arc<Shared>, user_id: String) 
             },
             msg = stream.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    if !matches!(active().await, Ok(true)) { break; }
                     let Ok(ev) = serde_json::from_str::<ClientEvent>(text.as_str()) else { continue };
                     match ev {
                         ClientEvent::Ping => {
@@ -213,7 +229,7 @@ async fn events_socket(socket: WebSocket, shared: Arc<Shared>, user_id: String) 
             },
             _ = &mut keepalive => {
                 keepalive.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(50));
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !matches!(active().await, Ok(true)) || sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
             }

@@ -32,7 +32,7 @@ fn rp(env: &Env) -> RelyingParty<'_> {
     RelyingParty {
         rp_id: &env.cfg.rp_id,
         origin: &env.cfg.app_origin,
-        require_user_verification: false,
+        require_user_verification: true,
     }
 }
 
@@ -93,7 +93,7 @@ fn creation_options(
         "authenticatorSelection": {
             "residentKey": "required",
             "requireResidentKey": true,
-            "userVerification": "preferred",
+            "userVerification": "required",
         },
         "excludeCredentials": exclude.iter().map(|p| {
             let transports: Value = p.transports.as_deref()
@@ -122,7 +122,7 @@ fn verify_reg(env: &Env, challenge: &ChallengeRow, cred: &Value) -> ApiResult<we
         .map_err(|e| ApiErr::auth_failed(format!("Passkey registration failed: {e}")))
 }
 
-async fn store_passkey(env: &Env, req: &Request, user_id: &str, reg: &webauthn::Registration) -> ApiResult<()> {
+async fn store_passkey(env: &Env, req: &Request, user: &crate::db::UserRow, reg: &webauthn::Registration) -> ApiResult<()> {
     let id = b64url(&reg.credential_id);
     if env.db.passkey(&id).await?.is_some() {
         return Err(ApiErr::conflict("This passkey is already registered"));
@@ -130,7 +130,8 @@ async fn store_passkey(env: &Env, req: &Request, user_id: &str, reg: &webauthn::
     env.db
         .insert_passkey(&PasskeyRow {
             id,
-            user_id: user_id.into(),
+            user_id: user.id.clone(),
+            auth_generation: user.auth_generation,
             public_key: b64url(&reg.public_key),
             alg: reg.alg,
             sign_count: reg.sign_count as i64,
@@ -147,6 +148,9 @@ async fn store_passkey(env: &Env, req: &Request, user_id: &str, reg: &webauthn::
 // -- signup (new user) --------------------------------------------------------
 
 pub async fn signup_options(env: &Env, req: &Request) -> ApiResult<Response> {
+    if env.mailer.is_some() || env.cfg.dev_mode {
+        return Err(ApiErr::forbidden("Verify your email before adding a passkey."));
+    }
     rate_limit(env, req).await?;
     let body: SignupBody = req.json()?;
     let email = normalize_email(&body.email);
@@ -170,6 +174,9 @@ pub async fn signup_options(env: &Env, req: &Request) -> ApiResult<Response> {
 }
 
 pub async fn signup_finish(env: &Env, req: &Request) -> ApiResult<Response> {
+    if env.mailer.is_some() || env.cfg.dev_mode {
+        return Err(ApiErr::forbidden("Verify your email before adding a passkey."));
+    }
     rate_limit(env, req).await?;
     let body: PasskeyFinish = req.json()?;
     let ch = env
@@ -192,8 +199,8 @@ pub async fn signup_finish(env: &Env, req: &Request) -> ApiResult<Response> {
         ch.invite.as_deref(),
     )
     .await?;
-    store_passkey(env, req, &user.id, &reg).await?;
-    let cookie = start_session(env, req, &user.id).await?;
+    store_passkey(env, req, &user, &reg).await?;
+    let cookie = start_session(env, req, &user).await?;
     with_cookie(http::json(&session_info(env, Some(&user)))?, &cookie)
 }
 
@@ -208,7 +215,7 @@ pub async fn login_options(env: &Env, req: &Request) -> ApiResult<Response> {
             "challenge": ch.challenge,
             "rpId": env.cfg.rp_id,
             "timeout": TIMEOUT_MS,
-            "userVerification": "preferred",
+            "userVerification": "required",
             "allowCredentials": [],
         }),
     })
@@ -244,6 +251,9 @@ pub async fn login_finish(env: &Env, req: &Request) -> ApiResult<Response> {
         .user_by_id(&pk.user_id)
         .await?
         .ok_or_else(|| ApiErr::auth_failed("Account no longer exists"))?;
+    if user.auth_generation != pk.auth_generation {
+        return Err(ApiErr::auth_failed("This passkey is no longer registered with WireShock"));
+    }
     if let Some(handle) = &assertion.user_handle {
         if b64url(handle) != user.webauthn_handle {
             return Err(ApiErr::auth_failed("Passkey does not belong to this account"));
@@ -252,7 +262,7 @@ pub async fn login_finish(env: &Env, req: &Request) -> ApiResult<Response> {
     env.db
         .update_passkey_use(&pk.id, assertion.new_sign_count as i64, assertion.backed_up)
         .await?;
-    let cookie = start_session(env, req, &user.id).await?;
+    let cookie = start_session(env, req, &user).await?;
     with_cookie(http::json(&session_info(env, Some(&user)))?, &cookie)
 }
 
@@ -282,7 +292,7 @@ pub async fn register_finish(env: &Env, authed: &Authed, req: &Request) -> ApiRe
         return Err(ApiErr::forbidden("Challenge belongs to another session"));
     }
     let reg = verify_reg(env, &ch, &body.credential)?;
-    store_passkey(env, req, &authed.user.id, &reg).await?;
+    store_passkey(env, req, &authed.user, &reg).await?;
     list(env, authed).await
 }
 

@@ -168,7 +168,7 @@ fn check_auth_data(ad: &AuthenticatorData, rp: &RelyingParty<'_>) -> Result<()> 
 pub enum CoseKey {
     Es256(p256::ecdsa::VerifyingKey),
     EdDsa(ed25519_dalek::VerifyingKey),
-    Rs256(rsa::RsaPublicKey),
+    Rs256(rsa::PublicKey),
 }
 
 fn map_get(m: &[(Value, Value)], key: i64) -> Option<&Value> {
@@ -235,11 +235,8 @@ impl CoseKey {
                 if n.len() < 256 {
                     return err("RSA keys below 2048 bits are not accepted");
                 }
-                let key = rsa::RsaPublicKey::new(
-                    rsa::BigUint::from_bytes_be(n),
-                    rsa::BigUint::from_bytes_be(e),
-                )
-                .map_err(|_| WebauthnError("invalid RSA key".into()))?;
+                let key = crate::util::rsa_public_key(n, e)
+                    .ok_or_else(|| WebauthnError("invalid RSA public key".into()))?;
                 Ok(CoseKey::Rs256(key))
             }
             _ => err(format!("unsupported COSE key (kty {kty:?}, alg {alg:?})")),
@@ -262,7 +259,7 @@ impl CoseKey {
                     .or_else(|_| p256::ecdsa::Signature::from_slice(signature))
                     .map_err(|_| WebauthnError("malformed ECDSA signature".into()))?;
                 // Accept high-S signatures (authenticators are not required to normalise).
-                let sig = sig.normalize_s().unwrap_or(sig);
+                let sig = sig.normalize_s();
                 k.verify(message, &sig).is_ok()
             }
             CoseKey::EdDsa(k) => {
@@ -273,7 +270,7 @@ impl CoseKey {
             }
             CoseKey::Rs256(k) => {
                 use rsa::signature::Verifier;
-                let vk = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(k.clone());
+                let vk = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(k.clone());
                 match rsa::pkcs1v15::Signature::try_from(signature) {
                     Ok(sig) => vk.verify(message, &sig).is_ok(),
                     Err(_) => false,

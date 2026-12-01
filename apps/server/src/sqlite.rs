@@ -59,7 +59,7 @@ fn to_json(v: ValueRef<'_>) -> serde_json::Value {
 
 pub fn query(conn: &Connection, sql: &str, params: &[SqlValue]) -> SqlResult<Vec<JsonRow>> {
     let mut stmt = conn.prepare_cached(sql).map_err(err)?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+    let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
     let mut rows = stmt.query(rusqlite::params_from_iter(bind(params))).map_err(err)?;
     let mut out = Vec::new();
     while let Some(r) = rows.next().map_err(err)? {
@@ -123,6 +123,47 @@ impl GlobalSql for GlobalDb {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "current_thread")]
+    async fn verified_email_retires_the_previous_auth_generation() {
+        use std::rc::Rc;
+        use wireshock_backend::db::Db;
+
+        let db = Db::new(Rc::new(GlobalDb(Arc::new(Mutex::new(Connection::open_in_memory().unwrap())))));
+        db.migrate().await.unwrap();
+        let user = db.create_user("user@example.com", None, None, false, None).await.unwrap();
+        db.insert_session("unverified", &user.id, None, user.auth_generation).await.unwrap();
+        assert!(db.session_is_active("unverified", &user.id).await);
+
+        let verified = db.existing_user_for_verified_email(&user.email, None, None).await.unwrap().unwrap();
+        assert_eq!(verified.auth_generation, user.auth_generation + 1);
+        assert!(!db.session_is_active("unverified", &user.id).await);
+        db.insert_session("stale-request", &user.id, None, user.auth_generation).await.unwrap();
+        assert!(!db.session_is_active("stale-request", &user.id).await);
+        db.insert_session("verified", &verified.id, None, verified.auth_generation).await.unwrap();
+        assert!(db.session_is_active("verified", &user.id).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn email_codes_only_accept_the_latest_challenge_and_enforce_attempt_budget() {
+        use std::rc::Rc;
+        use wireshock_backend::db::{Db, EmailCodeOutcome, EMAIL_CODE_MAX_ATTEMPTS};
+
+        let db = Db::new(Rc::new(GlobalDb(Arc::new(Mutex::new(Connection::open_in_memory().unwrap())))));
+        db.migrate().await.unwrap();
+        let email = "user@example.com";
+        db.insert_magic_link("older", email, "old-code", None).await.unwrap();
+        db.insert_magic_link("latest", email, "new-code", None).await.unwrap();
+        assert!(matches!(db.verify_email_code(email, "new-code").await.unwrap(), EmailCodeOutcome::Ok { .. }));
+        assert_eq!(db.verify_email_code(email, "old-code").await.unwrap(), EmailCodeOutcome::Expired);
+
+        db.insert_magic_link("third", email, "fresh-code", None).await.unwrap();
+        for _ in 1..EMAIL_CODE_MAX_ATTEMPTS {
+            assert_eq!(db.verify_email_code(email, "wrong").await.unwrap(), EmailCodeOutcome::Wrong);
+        }
+        assert_eq!(db.verify_email_code(email, "wrong").await.unwrap(), EmailCodeOutcome::TooManyAttempts);
+        assert_eq!(db.verify_email_code(email, "fresh-code").await.unwrap(), EmailCodeOutcome::TooManyAttempts);
+    }
+
     use super::*;
 
     #[test]

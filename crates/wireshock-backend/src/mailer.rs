@@ -3,8 +3,7 @@
 //! Delivery is a [`Mailer`] provided by the adapter: SMTP submission via our
 //! own `wireshock-mail` client ([`SmtpMailer`], both platforms), the Resend
 //! HTTP API ([`ResendMailer`]), or Cloudflare's Email Service binding
-//! (`apps/api`). With none configured, the link is logged and, in dev mode,
-//! returned to the client.
+//! (`apps/api`). Without a mailer, email sign-in is unavailable outside dev mode.
 
 use async_trait::async_trait;
 use serde_json::json;

@@ -201,7 +201,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         // -- push -----------------------------------------------------------------------
         (Method::POST, ["push", "subscribe"]) => {
             let s: PushSubscription = req.json()?;
-            if !s.endpoint.starts_with("https://") || s.endpoint.len() > 2048 {
+            if s.endpoint.len() > 2048 || !crate::push::supported_endpoint(&s.endpoint) {
                 return Err(ApiErr::bad_request("Invalid push endpoint"));
             }
             let p256dh = crate::util::b64url_decode(&s.keys.p256dh).unwrap_or_default();

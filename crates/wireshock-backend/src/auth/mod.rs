@@ -27,8 +27,18 @@ const ROLL_INTERVAL_MS: i64 = 24 * 3600 * 1000;
 pub struct Authed {
     pub user: UserRow,
     pub session_hash: String,
+    pub session_created_at: i64,
     /// `Set-Cookie` to attach when the rolling session was extended.
     pub refresh_cookie: Option<String>,
+}
+
+impl Authed {
+    pub fn require_recent_sign_in(&self) -> ApiResult<()> {
+        if now_ms() - self.session_created_at > 5 * 60 * 1000 {
+            return Err(ApiErr::forbidden("Sign in again before performing this action."));
+        }
+        Ok(())
+    }
 }
 
 pub fn session_cookie(cfg: &Config, token: &str) -> String {
@@ -56,6 +66,9 @@ pub async fn authenticate(env: &Env, req: &Request) -> ApiResult<Option<Authed>>
     let Some(user) = env.db.user_by_id(&session.user_id).await? else {
         return Ok(None);
     };
+    if user.auth_generation != session.auth_generation {
+        return Ok(None);
+    }
     let mut refresh_cookie = None;
     if now_ms() - session.last_seen_at > ROLL_INTERVAL_MS {
         env.db.touch_session(&hash).await?;
@@ -64,15 +77,16 @@ pub async fn authenticate(env: &Env, req: &Request) -> ApiResult<Option<Authed>>
     Ok(Some(Authed {
         user,
         session_hash: hash,
+        session_created_at: session.created_at,
         refresh_cookie,
     }))
 }
 
 /// Create a session for `user_id`, returning the `Set-Cookie` header value.
-pub async fn start_session(env: &Env, req: &Request, user_id: &str) -> ApiResult<String> {
+pub async fn start_session(env: &Env, req: &Request, user: &UserRow) -> ApiResult<String> {
     let token = random_token();
     let ua = req.header("user-agent").map(|u| u.chars().take(256).collect::<String>());
-    env.db.insert_session(&token_hash(&token), user_id, ua.as_deref()).await?;
+    env.db.insert_session(&token_hash(&token), &user.id, ua.as_deref(), user.auth_generation).await?;
     Ok(session_cookie(&env.cfg, &token))
 }
 
@@ -166,6 +180,10 @@ pub async fn request_magic_link(env: &Env, req: &Request) -> ApiResult<Response>
         policy::check(env, &email, invite.as_deref()).await?;
     }
 
+    if env.mailer.is_none() && !env.cfg.dev_mode {
+        return Err(ApiErr::not_configured("Email sign-in"));
+    }
+
     let token = random_token();
     let code = random_code();
     env.db
@@ -177,11 +195,8 @@ pub async fn request_magic_link(env: &Env, req: &Request) -> ApiResult<Response>
     if let Some(m) = &env.mailer {
         match m.send(&mailer::magic_link_email(&email, &link, &code)).await {
             Ok(()) => delivered = true,
-            Err(e) => log::error!("sign-in email delivery via {} failed: {e}", m.kind()),
+            Err(_) => log::error!("sign-in email delivery via {} failed", m.kind()),
         }
-    } else {
-        // No mailer: the operator can read the link from the server log.
-        log::warn!("no mailer configured; sign-in link for {email}: {link} (code {code})");
     }
     if env.cfg.dev_mode {
         // Local development only (mail bindings are simulated or absent):
@@ -212,7 +227,7 @@ pub async fn verify_magic_link(env: &Env, req: &Request) -> ApiResult<Response> 
         }
         Err(e) => return Err(e),
     };
-    let cookie = start_session(env, req, &user.id).await?;
+    let cookie = start_session(env, req, &user).await?;
     with_cookie(http::redirect("/")?, &cookie)
 }
 
@@ -238,6 +253,6 @@ pub async fn verify_email_code(env: &Env, req: &Request) -> ApiResult<Response> 
         }
     };
     let user = verified_user(env, &email, None, None, invite.as_deref()).await?;
-    let cookie = start_session(env, req, &user.id).await?;
+    let cookie = start_session(env, req, &user).await?;
     with_cookie(http::json(&session_info(env, Some(&user)))?, &cookie)
 }

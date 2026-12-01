@@ -4,6 +4,10 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/js/net.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = setAccountOwner)]
+    pub fn set_account_owner(owner: Option<String>);
+    #[wasm_bindgen(js_name = cachedAccountOwner)]
+    pub fn cached_account_owner() -> Option<String>;
     #[wasm_bindgen(js_name = isDemo)]
     pub fn is_demo() -> bool;
     #[wasm_bindgen(js_name = setDemo)]
@@ -106,6 +110,8 @@ extern "C" {
     pub fn sw_apply_update();
     #[wasm_bindgen(catch, js_name = requestBgSync)]
     pub async fn request_bg_sync() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = sanitizeComposeHtml)]
+    pub fn sanitize_compose_html(html: &str) -> String;
     #[wasm_bindgen(js_name = buildSrcdoc)]
     pub fn build_srcdoc(html: &str, allow_remote: bool, message_id: f64, dark: bool, cid_map: &str) -> JsValue;
     #[wasm_bindgen(js_name = autoHeight)]

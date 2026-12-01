@@ -98,12 +98,26 @@ impl AsyncWrite for NativeStream {
 /// Outbound TCP with implicit TLS / STARTTLS / plaintext.
 pub struct NativeNet {
     pub tls: TlsConnector,
+    pub allow_private_mail: bool,
+    pub allow_plaintext_mail: bool,
 }
 
 #[async_trait(?Send)]
 impl Net for NativeNet {
     async fn connect(&self, host: &str, port: u16, transport: Transport) -> io::Result<BoxStream> {
-        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        if matches!(transport, Transport::Plain) && !self.allow_plaintext_mail {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Mail transport requires TLS"));
+        }
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+                .await?
+                .filter(|addr| self.allow_private_mail || wireshock_backend::net::public_address(addr.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "No allowed mail destination"));
+            }
+            TcpStream::connect(addresses.as_slice()).await
+        })
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timed out"))??;
         let _ = tcp.set_nodelay(true);
@@ -118,11 +132,48 @@ impl Net for NativeNet {
 /// reqwest-backed HTTPS client.
 pub struct ReqwestHttp(pub reqwest::Client);
 
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| wireshock_backend::net::public_address(addr.ip()))
+                .collect();
+            if addresses.is_empty() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "No allowed HTTP destination").into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn allowed_http_url(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(_)) => true,
+            Some(url::Host::Ipv4(ip)) => wireshock_backend::net::public_address(ip.into()),
+            Some(url::Host::Ipv6(ip)) => wireshock_backend::net::public_address(ip.into()),
+            None => false,
+        }
+}
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("WireShock/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicDns))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 || !allowed_http_url(attempt.url()) {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .expect("HTTP client")
 }
@@ -130,9 +181,13 @@ pub fn http_client() -> reqwest::Client {
 #[async_trait(?Send)]
 impl HttpClient for ReqwestHttp {
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        let url = url::Url::parse(&req.url).map_err(|_| "Invalid outbound URL")?;
+        if !allowed_http_url(&url) {
+            return Err("HTTP destination is unavailable".into());
+        }
         let mut b = self
             .0
-            .request(req.method, &req.url)
+            .request(req.method, url)
             .timeout(Duration::from_millis(req.timeout_ms.max(1)));
         for (k, v) in &req.headers {
             b = b.header(k, v);
@@ -140,15 +195,15 @@ impl HttpClient for ReqwestHttp {
         if let Some(body) = req.body {
             b = b.body(body);
         }
-        let resp = b.send().await.map_err(|e| {
-            if e.is_timeout() {
-                format!("request to {} timed out", req.url)
-            } else {
-                format!("request to {} failed: {e}", req.url)
-            }
-        })?;
+        let mut resp = b.send().await.map_err(|e| e.without_url().to_string())?;
         let status = resp.status().as_u16();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
+                return Err("Outbound HTTP response exceeds 2 MiB".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse { status, body })
     }
 }

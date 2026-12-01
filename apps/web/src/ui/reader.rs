@@ -46,7 +46,7 @@ pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
         let from_me = m.from.email.to_lowercase() == own;
         let quoted_body = match &detail {
             Some(d) => match &d.html {
-                Some(h) => strip_dangerous(h),
+                Some(h) => crate::state::sanitize_rich_html(h),
                 None => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
             },
             None => sync::html_escape(&m.snippet),
@@ -90,30 +90,6 @@ pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
         }
         app.open_compose(c);
     });
-}
-
-/// Very small cleanup for quoting HTML into the editor (the editor is our own
-/// document, so drop active content).
-fn strip_dangerous(h: &str) -> String {
-    let lower = h.to_lowercase();
-    let body = match (lower.find("<body"), lower.rfind("</body>")) {
-        (Some(s), Some(e)) => {
-            let s2 = h[s..].find('>').map(|x| s + x + 1).unwrap_or(s);
-            &h[s2..e]
-        }
-        _ => h,
-    };
-    let mut out = body.to_string();
-    for tag in ["script", "style", "iframe", "object", "embed", "form"] {
-        loop {
-            let l = out.to_lowercase();
-            let Some(s) = l.find(&format!("<{tag}")) else { break };
-            let close = format!("</{tag}>");
-            let e = l[s..].find(&close).map(|x| s + x + close.len()).unwrap_or_else(|| l[s..].find('>').map(|x| s + x + 1).unwrap_or(l.len()));
-            out.replace_range(s..e, "");
-        }
-    }
-    out.replace(" on", " data-x-on")
 }
 
 #[component]

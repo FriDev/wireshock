@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::future::LocalBoxFuture;
+use futures_util::{future::LocalBoxFuture, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use wireshock_backend::db::Db;
 use wireshock_backend::http::{Request as CoreRequest, Response as CoreResponse};
@@ -102,12 +102,24 @@ fn method(m: &http::Method) -> Method {
 #[async_trait(?Send)]
 impl HttpClient for FetchHttp {
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        let url = url::Url::parse(&req.url).map_err(|_| "Invalid outbound URL")?;
+        let service = matches!(url.host_str(),
+            Some("accounts.google.com" | "api.resend.com" | "api.stripe.com" |
+                 "autoconfig.thunderbird.net" | "cloudflare-dns.com" |
+                 "gmail.googleapis.com" | "login.microsoftonline.com" |
+                 "oauth2.googleapis.com" | "www.googleapis.com"));
+        if url.scheme() != "https" || url.port_or_known_default() != Some(443)
+            || !url.username().is_empty() || url.password().is_some()
+            || !(service || wireshock_backend::push::supported_endpoint(&req.url))
+        {
+            return Err("HTTP destination is unavailable".into());
+        }
         let h = Headers::new();
         for (k, v) in &req.headers {
             h.set(k, v).map_err(|e| e.to_string())?;
         }
         let mut init = RequestInit::new();
-        init.with_method(method(&req.method)).with_headers(h);
+        init.with_method(method(&req.method)).with_headers(h).with_redirect(worker::RequestRedirect::Error);
         if let Some(b) = &req.body {
             let arr = worker::js_sys::Uint8Array::from(b.as_slice());
             init.with_body(Some(JsValue::from(arr)));
@@ -116,7 +128,16 @@ impl HttpClient for FetchHttp {
         let fut = async move {
             let mut resp = Fetch::Request(wreq).send().await.map_err(|e| e.to_string())?;
             let status = resp.status_code();
-            let body = resp.bytes().await.map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            if let Ok(mut stream) = resp.stream() {
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| e.to_string())?;
+                    if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
+                        return Err("Outbound HTTP response exceeds 2 MiB".into());
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
             Ok::<_, String>(HttpResponse { status, body })
         };
         wireshock_backend::util::timeout(&WorkerRuntime, req.timeout_ms as i64, fut)
@@ -159,11 +180,19 @@ pub struct SocketNet;
 #[async_trait(?Send)]
 impl Net for SocketNet {
     async fn connect(&self, host: &str, port: u16, transport: Transport) -> io::Result<BoxStream> {
-        let t = match transport {
-            Transport::Tls => SecureTransport::On,
-            Transport::StartTls => SecureTransport::StartTls,
-            Transport::Plain => SecureTransport::Off,
+        let allowed_port = match transport {
+            Transport::Tls => matches!(port, 465 | 993 | 995),
+            Transport::StartTls => matches!(port, 110 | 143 | 587 | 2525),
+            Transport::Plain => false,
         };
+        let allowed_host = host.contains('.') && host.len() <= 253
+            && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            && !host.trim_end_matches('.').to_ascii_lowercase().ends_with(".local")
+            && host.parse::<std::net::IpAddr>().is_err();
+        if !allowed_port || !allowed_host {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Use a public mail hostname, standard port and TLS"));
+        }
+        let t = if transport == Transport::Tls { SecureTransport::On } else { SecureTransport::StartTls };
         Socket::builder()
             .secure_transport(t)
             .connect(host.to_string(), port)
@@ -250,6 +279,24 @@ pub fn core_env(env: &worker::Env) -> worker::Result<wireshock_backend::Env> {
 
 // -- Request / response conversion ---------------------------------------------------
 
+pub const BODY_LIMIT_ERROR: &str = "Request body exceeds size limit";
+
+pub async fn bounded_request_body(req: &mut worker::Request, limit: usize) -> worker::Result<Vec<u8>> {
+    let mut stream = match req.stream() {
+        Err(worker::Error::RustError(message)) if message == "no body for request" => return Ok(Vec::new()),
+        result => result?,
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(worker::Error::RustError(BODY_LIMIT_ERROR.into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 pub async fn to_core(req: &mut worker::Request) -> worker::Result<CoreRequest> {
     let url = req.url()?;
     let method = http::Method::from_bytes(req.method().as_ref().as_bytes()).unwrap_or(http::Method::GET);
@@ -262,7 +309,7 @@ pub async fn to_core(req: &mut worker::Request) -> worker::Result<CoreRequest> {
     let body = if matches!(method, http::Method::GET | http::Method::HEAD) {
         Vec::new()
     } else {
-        req.bytes().await.unwrap_or_default()
+        bounded_request_body(req, wireshock_backend::http::MAX_BODY_BYTES).await?
     };
     Ok(CoreRequest {
         ip: req.headers().get("CF-Connecting-IP").ok().flatten().unwrap_or_else(|| "unknown".into()),

@@ -4,10 +4,9 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use rsa::{
     pkcs1v15::{Signature, VerifyingKey},
     signature::Verifier,
-    BigUint, RsaPublicKey,
+    sha2::Sha256,
 };
 use serde::Deserialize;
-use sha2::Sha256;
 use wireshock_backend::{
     platform::HttpRequest,
     router::USER_HEADER,
@@ -241,11 +240,7 @@ async fn authorized(req: &Request, env: &Env, email: &str) -> Result<bool> {
     let key = SIGNING_KEYS.with_borrow(|cache| {
         let (_, keys) = cache.as_ref()?;
         let key = keys.keys.iter().find(|key| key.kid == header.kid)?;
-        RsaPublicKey::new(
-            BigUint::from_bytes_be(&b64url_decode(&key.n)?),
-            BigUint::from_bytes_be(&b64url_decode(&key.e)?),
-        )
-        .ok()
+        wireshock_backend::util::rsa_public_key(&b64url_decode(&key.n)?, &b64url_decode(&key.e)?)
     });
     let input = &token[..token.rfind('.').expect("three JWT segments")];
     Ok(key.is_some_and(|key| {
@@ -284,7 +279,10 @@ pub async fn webhook(mut req: Request, env: &Env) -> Result<Response> {
     if req.method() != Method::Post || !authorized(&req, env, &email).await? {
         return Response::error("Not found", 404);
     }
-    let Ok(envelope) = req.json::<Envelope>().await else {
+    let Ok(bytes) = crate::platform::bounded_request_body(&mut req, 64 * 1024).await else {
+        return Response::error("Invalid request body", 413);
+    };
+    let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) else {
         return Response::empty();
     };
     let Some(data) = b64url_decode(&envelope.message.data) else {
