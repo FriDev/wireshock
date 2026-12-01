@@ -1,0 +1,6 @@
+[advisories]
+# mail-auth 0.16.1 still requires rsa 0.9. WireShock calls it only to verify
+# DKIM with public keys, so this private-key timing advisory does not apply
+# to that path. WireShock's private-key operations already use rsa 0.10.
+# Remove the exception when mail-auth can use rsa 0.10.
+ignore = ["RUSTSEC-2023-0071"]

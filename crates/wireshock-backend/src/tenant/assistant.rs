@@ -53,10 +53,10 @@ pub fn propose(
 
 pub fn reviews(ctx: &TenantCtx) -> ApiResult<Vec<AssistantReview>> {
     expire(ctx)?;
-    Ok(ctx.store.rows(
+    ctx.store.rows(
         "SELECT id, expires_at, provider, action FROM assistant_reviews ORDER BY expires_at DESC",
         p![],
-    )?.into_iter().map(|row: ReviewRow| row.decode()).collect::<ApiResult<_>>()?)
+    )?.into_iter().map(|row: ReviewRow| row.decode()).collect()
 }
 
 #[derive(serde::Deserialize)]

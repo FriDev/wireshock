@@ -41,9 +41,8 @@ pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
 
 async fn reply_init(app: App, mode: ComposeMode, id: MessageId) -> Option<ComposeInit> {
     let detail = sync::load_body(app, id).await.ok();
-    let Some(m) = app.messages.with_untracked(|map| map.get(&id).cloned()).or_else(|| detail.as_ref().map(|d| d.summary.clone())) else {
-        return None;
-    };
+    let m = app.messages.with_untracked(|map| map.get(&id).cloned())
+        .or_else(|| detail.as_ref().map(|d| d.summary.clone()))?;
     let account = app.account(&m.account_id);
     let own = account.as_ref().map(|a| a.email.to_lowercase()).unwrap_or_default();
     let mut c = ComposeInit::blank();

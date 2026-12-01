@@ -7,6 +7,7 @@
 //! ```
 //! Override addresses with `WS_FAKE_IMAP` / `WS_FAKE_SMTP`.
 
+use std::collections::HashSet;
 use tokio::net::TcpStream;
 use wireshock_mail::imap::{folder_role, ImapClient, StoreOp, UidSet};
 use wireshock_mail::mime;
@@ -52,12 +53,12 @@ async fn full_flow_against_fake_server() {
         .filter_map(|m| m.text_section.clone().map(|s| (m.uid, s)))
         .collect();
     let pv = c.fetch_previews(&previews, 2048).await.unwrap();
-    let mut cats = [0usize; 3];
+    let mut cats = HashSet::new();
     let mut with_att = None;
     for m in &msgs {
         let h = mime::parse_headers(&m.header);
         let cat = mime::categorize(&h);
-        cats[cat as usize] += 1;
+        cats.insert(cat);
         let raw = pv.iter().find(|(u, _)| *u == m.uid).map(|(_, b)| b.as_slice()).unwrap_or(&[]);
         let snip = mime::decode_preview(raw, m.text_encoding.as_deref(), m.text_charset.as_deref(), m.text_is_html);
         println!(
@@ -75,9 +76,9 @@ async fn full_flow_against_fake_server() {
         }
         let _ = mime::thread_key(&h, m.gm_thrid);
     }
-    assert!(cats[Category::People as usize] > 0);
-    assert!(cats[Category::Newsletter as usize] > 0);
-    assert!(cats[Category::Notification as usize] > 0);
+    assert!(cats.contains(&Category::People));
+    assert!(cats.contains(&Category::Newsletter));
+    assert!(cats.contains(&Category::Notification));
 
     // Full message + lazy attachment fetch agree.
     let uid = with_att.expect("a message with an attachment");
