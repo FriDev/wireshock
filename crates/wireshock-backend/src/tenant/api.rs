@@ -190,10 +190,17 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::POST, ["mcp"]) => super::mcp::handle(&ctx, &req, assistant_generation(&req)?).await,
         (Method::GET, ["assistant", "reply-provider"]) => json(&reply::provider(&ctx)?),
         (Method::GET, ["assistant", "reply-provider", "models"]) => {
-            json(&reply::models(&ctx, q.get("endpoint").map(String::as_str)).await?)
+            json(&reply::models(&ctx, None, q.get("endpoint").map(String::as_str)).await?)
         }
-        (Method::PUT, ["assistant", "reply-provider"]) => json(&reply::save(&ctx, req.json()?)?),
-        (Method::DELETE, ["assistant", "reply-provider"]) => reply::remove(&ctx),
+        (Method::PUT, ["assistant", "reply-provider"]) => json(&reply::save(&ctx, None, true, req.json()?)?),
+        (Method::DELETE, ["assistant", "reply-provider"]) => reply::remove(&ctx, None),
+        (Method::GET, ["assistant", "reply-providers"]) => json(&reply::providers(&ctx)?),
+        (Method::POST, ["assistant", "reply-providers"]) => json(&reply::save(&ctx, None, false, req.json()?)?),
+        (Method::PUT, ["assistant", "reply-providers", id]) => json(&reply::save(&ctx, Some(id), false, req.json()?)?),
+        (Method::DELETE, ["assistant", "reply-providers", id]) => reply::remove(&ctx, Some(id)),
+        (Method::GET, ["assistant", "reply-providers", id, "models"]) => {
+            json(&reply::models(&ctx, Some(id), q.get("endpoint").map(String::as_str)).await?)
+        }
         (Method::POST, ["assistant", "generate-reply"]) => json(&reply::generate(&ctx, req.json()?).await?),
         (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
         (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,

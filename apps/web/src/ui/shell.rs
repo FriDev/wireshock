@@ -79,7 +79,6 @@ fn Shell() -> impl IntoView {
     provide_context(ReaderUnsubscribe::new());
     let assistant_open = super::assistant::AssistantOpen(RwSignal::new(false));
     provide_context(assistant_open);
-    provide_context(super::ai_reply::ReplyTarget(RwSignal::new(None)));
     provide_context(super::ai_reply::ReplyModelChoice(RwSignal::new(None)));
     let screen = Memo::new(move |_| match app.route.get() {
         Route::Mail { .. } | Route::Compose | Route::Signup(_) | Route::Login(_) => Screen::Mail,

@@ -5520,18 +5520,6 @@ textarea {
   }
 }
 
-.ai-reply-mobile {
-  min-height: 44px;
-  touch-action: manipulation;
-}
-
-.ai-provider summary {
-  width: fit-content;
-  padding-block: 8px;
-  cursor: pointer;
-  font-weight: 600;
-}
-
 .ai-provider-form {
   display: grid;
   gap: 8px;
@@ -5549,7 +5537,7 @@ textarea {
 }
 
 @media (max-width: 850px), (pointer: coarse) {
-  .ai-provider summary, .ai-provider-form input {
+  .ai-provider-form input {
     min-height: 44px;
   }
 }
@@ -5573,4 +5561,112 @@ textarea {
   background: var(--surface);
   color: var(--text);
   font-size: 16px;
+}
+
+.ai-settings-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  min-width: 0;
+}
+
+.ai-settings-card h3,
+.ai-provider-form h4,
+.ai-settings-card p,
+.compose-ai-controls p {
+  margin: 0;
+}
+
+.ai-settings-heading {
+  justify-content: space-between;
+}
+
+.ai-provider-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-provider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.ai-provider-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ai-provider-row p,
+.compose-ai-controls > p {
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.ai-settings-card select,
+.compose-ai-controls select {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 16px;
+}
+
+.ai-settings-card input,
+.ai-settings-card pre,
+.compose-ai-controls input {
+  min-width: 0;
+}
+
+.compose-ai {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.compose-ai-controls {
+  display: grid;
+  gap: 8px;
+  max-height: min(42dvh, 340px);
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 2px 10px;
+  overflow-wrap: anywhere;
+}
+
+.compose-ai-preview {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+}
+
+.compose-ai-preview p {
+  white-space: pre-wrap;
+}
+
+.compose-ai-preview button {
+  justify-self: start;
+}
+
+@media (max-width: 850px), (pointer: coarse) {
+  .ai-settings-card button,
+  .ai-settings-card select,
+  .compose-ai button,
+  .compose-ai select {
+    min-height: 44px;
+    touch-action: manipulation;
+  }
 }

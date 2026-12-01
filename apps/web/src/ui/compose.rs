@@ -329,6 +329,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let save_timer = StoredValue::new(None::<TimeoutHandle>);
     let sync_timer = StoredValue::new(None::<TimeoutHandle>);
     let status = RwSignal::new(if init.draft_message_id.is_some() { DraftStatus::Synced } else { DraftStatus::Idle });
+    let ai_open = RwSignal::new(false);
     let reply_to_id = init.reply_to_id;
     let forward_of_id = init.forward_of_id;
     let mode = init.mode.clone();
@@ -839,6 +840,31 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             on:input=move |ev| subject.set(event_target_value(&ev)) />
                     </div>
                 </div>
+                {reply_to_id.filter(|_| !app.demo.get_untracked()).map(|message_id| view! {
+                    <div class="compose-ai">
+                        <button type="button" class="btn ghost sm" aria-expanded=move || ai_open.get().to_string()
+                            aria-controls="compose-ai-reply" on:click=move |_| ai_open.update(|open| *open = !*open)>
+                            {icon("sparkles")}"Draft with AI"
+                        </button>
+                        <Show when=move || ai_open.get()>
+                            <super::ai_reply::InlineReply message_id
+                                on_settings=Callback::new(move |()| {
+                                    close(true);
+                                    app.navigate(crate::router::Route::Settings("ai".into()));
+                                })
+                                on_insert=Callback::new(move |text: String| {
+                                    let Some(editor) = editor.get_untracked() else { return };
+                                    let html = format!("<div>{}</div><div><br></div>",
+                                        sync::html_escape(&text).replace('\n', "<br>"));
+                                    if editor.insert_adjacent_html("afterbegin", &html).is_ok() {
+                                        touch();
+                                        ai_open.set(false);
+                                        let _ = editor.focus();
+                                    }
+                                }) />
+                        </Show>
+                    </div>
+                })}
                 <div class="editor" node_ref=editor contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message body"
                      on:input=move |_| touch() spellcheck="true"></div>
                 <Show when={move || !attachments.get().is_empty() || attaching.get() > 0}>

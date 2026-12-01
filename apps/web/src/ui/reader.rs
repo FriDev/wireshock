@@ -39,7 +39,7 @@ pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
     });
 }
 
-pub(super) async fn reply_init(app: App, mode: ComposeMode, id: MessageId) -> Option<ComposeInit> {
+async fn reply_init(app: App, mode: ComposeMode, id: MessageId) -> Option<ComposeInit> {
     let detail = sync::load_body(app, id).await.ok();
     let Some(m) = app.messages.with_untracked(|map| map.get(&id).cloned()).or_else(|| detail.as_ref().map(|d| d.summary.clone())) else {
         return None;
@@ -403,10 +403,6 @@ fn Conversation(id: MessageId) -> impl IntoView {
             .with(|t| t.iter().rev().find(|m| !m.flags.draft).or_else(|| t.last()).map(|m| m.id))
             .unwrap_or(id)
     });
-    let reply_target = expect_context::<super::ai_reply::ReplyTarget>();
-    let assistant_open = expect_context::<super::assistant::AssistantOpen>();
-    Effect::new(move |_| reply_target.0.set(Some((id, last_id.get()))));
-    let show_ai_reply = move |_| assistant_open.0.set(true);
     let unsub = Memo::new(move |_| {
         let latest = last_id.get();
         app.bodies.with(|bodies| {
@@ -610,11 +606,6 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                     })}
                                 })
                             }}
-                            <Show when=move || !app.demo.get()>
-                                <button type="button" class="tag tag-btn only-mobile ai-reply-mobile" on:click=show_ai_reply>
-                                    {icon("sparkles")}"Draft with AI"
-                                </button>
-                            </Show>
                             <Show when=move || unsub.get().is_some()>
                                 <button class="tag tag-btn only-mobile" disabled=unsubscribe_disabled on:click=run_unsubscribe>{unsubscribe_label}</button>
                             </Show>
@@ -626,9 +617,6 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         </For>
                     </ol>
                     <div class="reply-row">
-                        <Show when=move || !app.demo.get()>
-                            <button type="button" class="btn" on:click=show_ai_reply>{icon("sparkles")}"Draft with AI"</button>
-                        </Show>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}"Reply"</button>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}"Reply all"</button>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}"Forward"</button>

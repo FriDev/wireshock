@@ -829,6 +829,8 @@ pub struct SaveDraftResponse {
 /// Connection metadata safe to display after saving the write-only key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplyProvider {
+    pub id: String,
+    pub name: String,
     pub endpoint: String,
     pub model: String,
     pub has_key: bool,
@@ -836,6 +838,8 @@ pub struct ReplyProvider {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SaveReplyProvider {
+    #[serde(default)]
+    pub name: String,
     pub endpoint: String,
     pub model: String,
     /// None keeps the key only when the endpoint is unchanged; empty clears it.
@@ -851,6 +855,7 @@ pub struct ReplyModel {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateReply {
     pub message_id: MessageId,
+    pub provider_id: Option<String>,
     pub endpoint: String,
     pub model: Option<String>,
 }

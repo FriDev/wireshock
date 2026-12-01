@@ -12,11 +12,17 @@ use crate::error::{ApiErr, ApiResult};
 use crate::http::{self, Response};
 use crate::platform::{HttpRequest, HttpResponse};
 
-const CONNECTION: &str = "reply_provider";
+const LEGACY_CONNECTION: &str = "reply_provider";
+const CONNECTIONS: &str = "reply_providers";
+const LEGACY_ID: &str = "legacy";
 const API_KEY_AAD: &str = "reply_provider_key";
 
 #[derive(Serialize, Deserialize)]
 struct Connection {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
     endpoint: String,
     model: String,
     encrypted_key: Option<String>,
@@ -25,6 +31,8 @@ struct Connection {
 impl Connection {
     fn public(&self) -> ReplyProvider {
         ReplyProvider {
+            id: self.id.clone(),
+            name: self.name.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             has_key: self.encrypted_key.is_some(),
@@ -32,15 +40,40 @@ impl Connection {
     }
 }
 
-fn connection(ctx: &TenantCtx) -> ApiResult<Option<Connection>> {
-    ctx.store
-        .meta_get(CONNECTION)?
+fn connections(ctx: &TenantCtx) -> ApiResult<Vec<Connection>> {
+    let invalid = || ApiErr::internal("Invalid saved reply provider");
+    if let Some(value) = ctx.store.meta_get(CONNECTIONS)? {
+        return serde_json::from_str(&value).map_err(|_| invalid());
+    }
+    let Some(legacy) = ctx
+        .store
+        .meta_get(LEGACY_CONNECTION)?
         .filter(|value| !value.is_empty())
-        .map(|value| {
-            serde_json::from_str(&value)
-                .map_err(|_| ApiErr::internal("Invalid saved reply provider"))
-        })
-        .transpose()
+    else {
+        return Ok(vec![]);
+    };
+    let mut legacy: Connection = serde_json::from_str(&legacy).map_err(|_| invalid())?;
+    legacy.id = LEGACY_ID.into();
+    legacy.name = provider_name(&legacy.endpoint);
+    Ok(vec![legacy])
+}
+
+fn provider_name(value: &str) -> String {
+    Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_else(|| "Reply provider".into())
+}
+
+fn store_connections(ctx: &TenantCtx, connections: &[Connection]) -> ApiResult<()> {
+    let payload = serde_json::to_string(connections)
+        .map_err(|_| ApiErr::internal("Could not save reply providers"))?;
+    ctx.store.exec(
+        "INSERT INTO meta (key, value) VALUES (?, ?), (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        p![CONNECTIONS, payload, LEGACY_CONNECTION, ""],
+    )?;
+    Ok(())
 }
 
 /// Restrict outbound model traffic to public HTTPS. The adapters also enforce
@@ -76,10 +109,34 @@ pub fn endpoint(value: &str) -> ApiResult<Url> {
 }
 
 pub fn provider(ctx: &TenantCtx) -> ApiResult<Option<ReplyProvider>> {
-    Ok(connection(ctx)?.map(|stored| stored.public()))
+    Ok(connections(ctx)?.first().map(Connection::public))
 }
 
-pub fn save(ctx: &TenantCtx, input: SaveReplyProvider) -> ApiResult<ReplyProvider> {
+pub fn providers(ctx: &TenantCtx) -> ApiResult<Vec<ReplyProvider>> {
+    Ok(connections(ctx)?.iter().map(Connection::public).collect())
+}
+
+pub fn save(
+    ctx: &TenantCtx,
+    id: Option<&str>,
+    legacy: bool,
+    input: SaveReplyProvider,
+) -> ApiResult<ReplyProvider> {
+    let mut providers = connections(ctx)?;
+    let index = if legacy {
+        (!providers.is_empty()).then_some(0)
+    } else if let Some(id) = id {
+        Some(
+            providers
+                .iter()
+                .position(|provider| provider.id == id)
+                .ok_or_else(|| ApiErr::not_found("Reply provider"))?,
+        )
+    } else {
+        None
+    };
+    let current = index.map(|index| &providers[index]);
+
     let mut url = endpoint(&input.endpoint)?;
     let path = url.path().trim_end_matches('/');
     let path = if path.ends_with("/chat/completions") {
@@ -93,6 +150,15 @@ pub fn save(ctx: &TenantCtx, input: SaveReplyProvider) -> ApiResult<ReplyProvide
     if !model.is_empty() && !valid_model(&model) {
         return Err(ApiErr::bad_request("Enter a model ID"));
     }
+    let name = input.name.trim();
+    if name.len() > 120 || name.chars().any(char::is_control) {
+        return Err(ApiErr::bad_request("Enter a shorter provider name"));
+    }
+    let name = if name.is_empty() {
+        provider_name(&endpoint)
+    } else {
+        name.to_string()
+    };
     let encrypted_key = match input.api_key {
         Some(key) if key.is_empty() => None,
         Some(key) => {
@@ -101,23 +167,40 @@ pub fn save(ctx: &TenantCtx, input: SaveReplyProvider) -> ApiResult<ReplyProvide
             }
             Some(ctx.cipher()?.encrypt(key.as_bytes(), API_KEY_AAD))
         }
-        None => connection(ctx)?
+        None => current
             .filter(|current| current.endpoint == endpoint)
-            .and_then(|current| current.encrypted_key),
+            .and_then(|current| current.encrypted_key.clone()),
     };
     let stored = Connection {
+        id: current
+            .map(|provider| provider.id.clone())
+            .unwrap_or_else(crate::util::random_token),
+        name,
         endpoint,
         model,
         encrypted_key,
     };
-    let payload = serde_json::to_string(&stored)
-        .map_err(|_| ApiErr::internal("Could not save reply provider"))?;
-    ctx.store.meta_set(CONNECTION, &payload)?;
-    Ok(stored.public())
+    let public = stored.public();
+    match index {
+        Some(index) => providers[index] = stored,
+        None => providers.push(stored),
+    }
+    store_connections(ctx, &providers)?;
+    Ok(public)
 }
 
-pub fn remove(ctx: &TenantCtx) -> ApiResult<Response> {
-    ctx.store.meta_set(CONNECTION, "")?;
+pub fn remove(ctx: &TenantCtx, id: Option<&str>) -> ApiResult<Response> {
+    let mut providers = connections(ctx)?;
+    if let Some(id) = id {
+        let index = providers
+            .iter()
+            .position(|provider| provider.id == id)
+            .ok_or_else(|| ApiErr::not_found("Reply provider"))?;
+        providers.remove(index);
+    } else if !providers.is_empty() {
+        providers.remove(0);
+    }
+    store_connections(ctx, &providers)?;
     http::ok()
 }
 
@@ -144,8 +227,14 @@ fn provider_headers(ctx: &TenantCtx, stored: &Connection) -> ApiResult<Vec<(Stri
 
 fn chat_url(value: &str) -> ApiResult<Url> {
     let mut url = endpoint(value)?;
-    if url.host_str() == Some("opencode.ai") && url.path() == "/zen/v1/chat/completions" {
-        url.set_path("/inference/openai/v1/chat/completions");
+    if url.host_str() == Some("opencode.ai") {
+        match url.path() {
+            "/zen/v1/chat/completions" => url.set_path("/inference/openai/v1/chat/completions"),
+            "/zen/go/v1/chat/completions" => {
+                url.set_path("/inference/go/openai/v1/chat/completions")
+            }
+            _ => {}
+        }
     }
     Ok(url)
 }
@@ -157,11 +246,10 @@ fn models_url(value: &str) -> ApiResult<Url> {
         .trim_end_matches('/')
         .strip_suffix("/chat/completions")
         .ok_or_else(|| ApiErr::bad_request("Enter a Chat Completions endpoint"))?;
-    let discovery_path = if url.host_str() == Some("opencode.ai") && path == "/inference/openai/v1"
-    {
-        "/inference/v1/models".into()
-    } else {
-        format!("{path}/models")
+    let discovery_path = match (url.host_str(), path) {
+        (Some("opencode.ai"), "/inference/openai/v1") => "/inference/v1/models".into(),
+        (Some("opencode.ai"), "/inference/go/openai/v1") => "/inference/go/v1/models".into(),
+        _ => format!("{path}/models"),
     };
     url.set_path(&discovery_path);
     Ok(url)
@@ -177,6 +265,8 @@ struct DiscoveredModel {
     id: String,
     name: Option<String>,
     api: Option<serde_json::Value>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 fn parse_models(body: &[u8], opencode: bool) -> ApiResult<Vec<ReplyModel>> {
@@ -185,6 +275,12 @@ fn parse_models(body: &[u8], opencode: bool) -> ApiResult<Vec<ReplyModel>> {
         .data
         .into_iter()
         .filter(|model| valid_model(&model.id))
+        .filter(|model| {
+            !matches!(
+                model.kind.as_deref(),
+                Some("embedding" | "image" | "decision")
+            )
+        })
         .filter(|model| {
             !opencode
                 || model
@@ -251,17 +347,21 @@ fn provider_error(
 
 pub async fn models(
     ctx: &TenantCtx,
+    id: Option<&str>,
     expected_endpoint: Option<&str>,
 ) -> ApiResult<Vec<ReplyModel>> {
-    let stored =
-        connection(ctx)?.ok_or_else(|| ApiErr::bad_request("Save an AI reply provider first"))?;
+    let stored = connections(ctx)?
+        .into_iter()
+        .find(|provider| id.is_none_or(|id| provider.id == id))
+        .ok_or_else(|| ApiErr::not_found("Reply provider"))?;
     if expected_endpoint.is_some_and(|expected| expected != stored.endpoint) {
         return Err(ApiErr::conflict(
             "The reply provider changed. Reopen the assistant and try again.",
         ));
     }
     let url = models_url(&stored.endpoint)?;
-    let opencode = url.host_str() == Some("opencode.ai");
+    let opencode =
+        url.host_str() == Some("opencode.ai") && !url.path().starts_with("/inference/go/");
     let headers = provider_headers(ctx, &stored)?;
     let response = ctx
         .env
@@ -281,9 +381,36 @@ pub async fn models(
     parse_models(&response.body, opencode)
 }
 
+fn opencode_headers(
+    url: &Url,
+    tenant: &str,
+    account: &str,
+    thread: &str,
+    version: &str,
+) -> Vec<(String, String)> {
+    if url.host_str() != Some("opencode.ai") {
+        return vec![];
+    }
+    let session = crate::util::token_hash(&format!("wireshock-reply:{tenant}:{account}:{thread}"));
+    vec![
+        (
+            "x-opencode-session".into(),
+            format!("ses_{}", &session[..32]),
+        ),
+        ("user-agent".into(), format!("WireShock/{version}")),
+    ]
+}
+
 pub async fn generate(ctx: &TenantCtx, input: GenerateReply) -> ApiResult<GeneratedReply> {
-    let stored =
-        connection(ctx)?.ok_or_else(|| ApiErr::bad_request("Save an AI reply provider first"))?;
+    let stored = connections(ctx)?
+        .into_iter()
+        .find(|provider| {
+            input
+                .provider_id
+                .as_deref()
+                .map_or(provider.endpoint == input.endpoint, |id| provider.id == id)
+        })
+        .ok_or_else(|| ApiErr::not_found("Reply provider"))?;
     if stored.endpoint != input.endpoint {
         return Err(ApiErr::conflict(
             "The reply provider changed. Reopen the assistant and try again.",
@@ -299,6 +426,16 @@ pub async fn generate(ctx: &TenantCtx, input: GenerateReply) -> ApiResult<Genera
         .store
         .message(input.message_id)?
         .ok_or_else(|| ApiErr::not_found("Message"))?;
+    let url = chat_url(&stored.endpoint)?;
+    let mut headers = provider_headers(ctx, &stored)?;
+    let tenant = ctx.tenant_id().ok_or_else(ApiErr::unauthorized)?;
+    headers.extend(opencode_headers(
+        &url,
+        &tenant,
+        &selected.account_id,
+        &selected.thread_id,
+        &ctx.env.cfg.version,
+    ));
     let mut rows = ctx.store.rows::<super::store::MsgRow>(
         "SELECT messages.* FROM messages JOIN folders ON folders.id = messages.folder_id
          WHERE messages.account_id = ? AND messages.thread_id = ?
@@ -360,13 +497,12 @@ pub async fn generate(ctx: &TenantCtx, input: GenerateReply) -> ApiResult<Genera
             { "role": "user", "content": serde_json::to_string(&history).unwrap_or_default() }
         ]
     });
-    let headers = provider_headers(ctx, &stored)?;
     let response = ctx
         .env
         .http
         .fetch_reply(HttpRequest {
             method: ::http::Method::POST,
-            url: chat_url(&stored.endpoint)?.into(),
+            url: url.into(),
             headers: headers.clone(),
             body: Some(body.to_string().into_bytes()),
             timeout_ms: 20_000,
@@ -391,7 +527,34 @@ pub async fn generate(ctx: &TenantCtx, input: GenerateReply) -> ApiResult<Genera
 
 #[cfg(test)]
 mod tests {
-    use super::{chat_url, endpoint, models_url, parse_models, provider_error, HttpResponse};
+    use super::{
+        chat_url, endpoint, models_url, opencode_headers, parse_models, provider_error,
+        HttpResponse,
+    };
+
+    #[test]
+    fn opencode_session_is_stable_for_the_conversation_and_origin_scoped() {
+        let url = chat_url("https://opencode.ai/inference/go/openai/v1/chat/completions").unwrap();
+        assert_eq!(
+            models_url(url.as_str()).unwrap().as_str(),
+            "https://opencode.ai/inference/go/v1/models"
+        );
+        let first = opencode_headers(&url, "user", "mailbox", "thread", "1.0");
+        assert_eq!(
+            first,
+            opencode_headers(&url, "user", "mailbox", "thread", "1.0")
+        );
+        assert_ne!(
+            first,
+            opencode_headers(&url, "user", "mailbox", "different", "1.0")
+        );
+        assert_eq!(first[0].0, "x-opencode-session");
+        assert!(first[0].1.starts_with("ses_"));
+        assert_eq!(first[0].1.len(), 36);
+        assert_eq!(first[1].1, "WireShock/1.0");
+        let other = chat_url("https://opencode.ai.example/chat/completions").unwrap();
+        assert!(opencode_headers(&other, "user", "mailbox", "thread", "1.0").is_empty());
+    }
 
     #[test]
     fn discovery_keeps_the_provider_origin_and_filters_explicitly_incompatible_models() {

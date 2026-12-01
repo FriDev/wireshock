@@ -1,207 +1,269 @@
+use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use wireshock_types::{
     GenerateReply, GeneratedReply, MessageId, ReplyModel, ReplyProvider, SaveReplyProvider,
 };
 
-use super::assistant::AssistantOpen;
-use super::reader::reply_init;
-use crate::router::Route;
-use crate::state::{app, ComposeMode};
-use crate::{api, sync};
+use crate::api;
+use crate::state::app;
 
-const PROVIDER_PATH: &str = "/api/assistant/reply-provider";
+const PROVIDERS: &str = "/api/assistant/reply-providers";
 const PRESETS: &[(&str, &str)] = &[
     ("OpenRouter", "https://openrouter.ai/api/v1"),
     ("OpenCode", "https://opencode.ai/inference/openai/v1"),
+    ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("OpenAI", "https://api.openai.com/v1"),
     ("Groq", "https://api.groq.com/openai/v1"),
     ("Mistral", "https://api.mistral.ai/v1"),
     ("DeepSeek", "https://api.deepseek.com/v1"),
     ("xAI", "https://api.x.ai/v1"),
-    ("Custom", ""),
 ];
-
-#[derive(Clone, Copy)]
-pub(super) struct ReplyTarget(pub RwSignal<Option<(MessageId, MessageId)>>);
 
 #[derive(Clone, Copy)]
 pub(super) struct ReplyModelChoice(pub RwSignal<Option<(String, String)>>);
 
-fn selected_model(provider: &ReplyProvider, choice: Option<(String, String)>) -> String {
-    choice
-        .filter(|(endpoint, _)| endpoint == &provider.endpoint)
-        .map(|(_, model)| model)
-        .unwrap_or_else(|| provider.model.clone())
-}
-
 type ModelDiscovery = Option<Result<Vec<ReplyModel>, api::ApiErr>>;
 
+async fn discover(provider: &ReplyProvider) -> Result<Vec<ReplyModel>, api::ApiErr> {
+    api::get(&format!(
+        "{PROVIDERS}/{}/models?endpoint={}",
+        api::enc(&provider.id),
+        api::enc(&provider.endpoint)
+    ))
+    .await
+}
+
 #[component]
-pub(super) fn AiReply() -> impl IntoView {
-    let app = app();
-    let open = expect_context::<AssistantOpen>().0;
-    let target = expect_context::<ReplyTarget>().0;
+pub(super) fn InlineReply(
+    message_id: MessageId,
+    on_insert: Callback<String>,
+    on_settings: Callback<()>,
+) -> impl IntoView {
     let choice = expect_context::<ReplyModelChoice>().0;
-    let model_refresh = RwSignal::new(0);
-    let refresh = RwSignal::new(0);
-    let status = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-    let config = LocalResource::new(move || {
-        refresh.track();
-        api::get::<Option<ReplyProvider>>(PROVIDER_PATH)
-    });
-    let catalog = LocalResource::new(move || {
-        model_refresh.track();
-        let provider = config.get();
-        async move {
-            let provider = provider?.ok()??;
-            let path = format!(
-                "{PROVIDER_PATH}/models?endpoint={}",
-                api::enc(&provider.endpoint)
-            );
-            Some(api::get::<Vec<ReplyModel>>(&path).await)
-        }
-    });
-    let active_thread = move || {
-        let Route::Mail {
-            open: Some(current),
-            ..
-        } = app.route.get()
-        else {
-            return None;
-        };
-        target.get().filter(|(route, _)| *route == current)
+    let providers = LocalResource::new(move || api::get::<Vec<ReplyProvider>>(PROVIDERS));
+    let selected = RwSignal::new(choice.get_untracked().map(|(id, _)| id).unwrap_or_default());
+    let active = move || {
+        let providers = providers.get()?.ok()?;
+        let id = selected.get();
+        providers
+            .iter()
+            .find(|p| p.id == id)
+            .or_else(|| providers.first())
+            .cloned()
     };
+    let model = Signal::derive(move || {
+        let Some(provider) = active() else {
+            return String::new();
+        };
+        choice
+            .get()
+            .filter(|(id, _)| *id == provider.id)
+            .map(|(_, model)| model)
+            .unwrap_or(provider.model)
+    });
+    let choose = Callback::new(move |model| {
+        if let Some(provider) = active() {
+            choice.set(Some((provider.id, model)));
+        }
+    });
+    let refresh = RwSignal::new(0);
+    let discovery = LocalResource::new(move || {
+        refresh.track();
+        let provider = active();
+        async move {
+            let provider = provider?;
+            Some((provider.id.clone(), discover(&provider).await))
+        }
+    });
+    let catalog = Signal::derive(move || {
+        let provider = active()?;
+        discovery
+            .get()
+            .flatten()
+            .filter(|(id, _)| *id == provider.id)
+            .map(|(_, result)| result)
+    });
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let preview = RwSignal::new(None::<String>);
+    let insert = NodeRef::<html::Button>::new();
+    Effect::new(move |_| {
+        if preview.with(Option::is_some) {
+            if let Some(button) = insert.get() {
+                let _ = button.focus();
+            }
+        }
+    });
     let generate = move |_| {
-        let Some((current, message_id)) = active_thread() else {
-            return;
-        };
-        if app.compose.get_untracked().is_some() {
-            status.set(Some(
-                "Close or save your current draft before generating a reply.".into(),
-            ));
+        let Some(provider) = active() else { return };
+        let model = model.get_untracked().trim().to_string();
+        if model.is_empty() || busy.get_untracked() {
             return;
         }
-        let Some(provider) = config.get_untracked().and_then(Result::ok).flatten() else {
-            return;
-        };
-        let model = selected_model(&provider, choice.get_untracked())
-            .trim()
-            .to_string();
-        if model.is_empty() {
-            return;
-        }
-        status.set(None);
         busy.set(true);
+        error.set(None);
         spawn_local(async move {
-            let response = api::post::<_, GeneratedReply>(
+            let result = api::post::<_, GeneratedReply>(
                 "/api/assistant/generate-reply",
                 &GenerateReply {
                     message_id,
+                    provider_id: Some(provider.id),
                     endpoint: provider.endpoint,
                     model: Some(model),
                 },
             )
             .await;
-            let text = match response {
-                Ok(reply) => reply.text,
-                Err(err) => {
-                    if busy.try_set(false).is_none() {
-                        status.set(Some(err.message()));
-                    }
-                    return;
-                }
-            };
-            let draft = reply_init(app, ComposeMode::Reply, message_id).await;
             if busy.try_set(false).is_some() {
                 return;
             }
-            if !matches!(app.route.get_untracked(), Route::Mail { open: Some(id), .. } if id == current)
-                || app.compose.get_untracked().is_some()
-            {
-                status.set(Some(
-                    "Return to the thread with no draft open and try again.".into(),
-                ));
-                return;
+            match result {
+                Ok(reply) => preview.set(Some(reply.text)),
+                Err(err) => error.set(Some(err.message())),
             }
-            let Some(mut draft) = draft else {
-                status.set(Some("The reply target is no longer available.".into()));
-                return;
-            };
-            draft.html = sync::html_escape(&text).replace('\n', "<br>");
-            app.open_compose(draft);
-            open.set(false);
         });
     };
-
     view! {
-        <section class="assistant-section" aria-labelledby="ai-reply-title">
-            <h3 id="ai-reply-title">"Draft a reply"</h3>
-            {move || match config.get() {
-                None => view! { <p role="status">"Loading reply provider…"</p> }.into_any(),
-                Some(Err(err)) => view! {
-                    <p role="alert">{err.message()}</p>
-                    <button type="button" class="btn sm" on:click=move |_| refresh.update(|n| *n += 1)>"Retry"</button>
+        <section class="compose-ai-controls" id="compose-ai-reply" aria-label="AI reply">
+            {move || match providers.get() {
+                None => view! { <p role="status">"Loading AI providers…"</p> }.into_any(),
+                Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                Some(Ok(items)) if items.is_empty() => view! {
+                    <p>"Add a provider to draft replies with AI."</p>
+                    <button type="button" class="btn sm" on:click=move |_| on_settings.run(())>"Open AI settings"</button>
                 }.into_any(),
-                Some(Ok(saved)) => {
-                    let configured = saved.is_some();
-                    let session_provider = saved.clone();
-                    let generation = move || session_provider.clone()
-                        .map(|provider| {
-                            let host = provider.endpoint.strip_prefix("https://").unwrap_or(&provider.endpoint)
-                                .split('/').next().unwrap_or_default();
-                            let destination = format!("Recent thread text will be shared with {host} to generate this draft.");
-                            let provider = StoredValue::new(provider);
-                            let model = Signal::derive(move || provider.with_value(|provider| selected_model(provider, choice.get())));
-                            let choose = Callback::new(move |value| {
-                                choice.set(Some((provider.with_value(|provider| provider.endpoint.clone()), value)));
-                            });
-                            view! {
-                                <ModelPicker catalog refresh=model_refresh model choose busy />
-                                <Show when=move || active_thread().is_some()>
-                                <p>{destination.clone()}</p>
-                                <button type="button" class="btn primary sm"
-                                    disabled=move || busy.get() || model.get().trim().is_empty() on:click=generate>
-                                    {move || if busy.get() { "Generating…" } else { "Generate reply" }}
-                                </button>
-                                </Show>
-                            }
-                        });
+                Some(Ok(items)) => {
+                    let choices = items.clone();
                     view! {
-                        {generation}
-                        <Show when=move || configured && active_thread().is_none()>
-                            <p>"Open an email thread to generate a reply."</p>
-                        </Show>
-                        <details class="ai-provider" open=!configured>
-                            <summary>{if configured { "Reply provider settings" } else { "Set up a reply provider" }}</summary>
-                            <ProviderForm saved refresh disabled=busy choice />
-                        </details>
-                    }.into_any()
-                }
+                    <label for="compose-ai-provider">"Provider"</label>
+                    <select id="compose-ai-provider" disabled=move || busy.get()
+                        prop:value=move || active().map(|p| p.id).unwrap_or_default()
+                        on:change=move |ev| {
+                            let id = event_target_value(&ev);
+                            let fallback = choices.iter().find(|p| p.id == id).map(|p| p.model.clone()).unwrap_or_default();
+                            selected.set(id.clone());
+                            choice.set(Some((id, fallback)));
+                            preview.set(None);
+                            error.set(None);
+                        }>
+                        {items.into_iter().map(|provider| view! {
+                            <option value=provider.id>{provider.name}</option>
+                        }).collect_view()}
+                    </select>
+                    <ModelPicker catalog refresh model choose busy label="Model" />
+                    <p>{move || active().map(|p| {
+                        let host = p.endpoint.strip_prefix("https://").unwrap_or(&p.endpoint).split('/').next().unwrap_or_default();
+                        format!("Generating shares recent thread text with {host}.")
+                    })}</p>
+                    <div class="assistant-row">
+                        <button type="button" class="btn primary sm" on:click=generate
+                            disabled=move || busy.get() || model.get().trim().is_empty()>
+                            {move || if busy.get() { "Generating…" } else { "Generate reply" }}
+                        </button>
+                    </div>
+                }.into_any()
+                },
             }}
-            {move || status.get().map(|message| view! { <p class="assistant-error" role="alert">{message}</p> })}
+            {move || error.get().map(|value| view! { <p role="alert" class="assistant-error">{value}</p> })}
+            {move || preview.get().map(|text| view! {
+                <div class="compose-ai-preview">
+                    <p>{text.clone()}</p>
+                    <button node_ref=insert type="button" class="btn sm" disabled=move || busy.get()
+                        on:click=move |_| on_insert.run(text.clone())>"Insert draft"</button>
+                </div>
+            })}
+        </section>
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum ProviderEditor {
+    Add,
+    Edit(String),
+}
+
+#[component]
+pub(super) fn AiSettings() -> impl IntoView {
+    let app = app();
+    let refresh = RwSignal::new(0);
+    let editing = RwSignal::new(None::<ProviderEditor>);
+    let providers = LocalResource::new(move || {
+        refresh.track();
+        api::get::<Vec<ReplyProvider>>(PROVIDERS)
+    });
+    let saved = Callback::new(move |provider: ReplyProvider| {
+        editing.set(Some(ProviderEditor::Edit(provider.id)));
+        refresh.update(|n| *n += 1);
+    });
+    let removed = Callback::new(move |()| {
+        editing.set(None);
+        refresh.update(|n| *n += 1);
+    });
+    view! {
+        <section class="set-section">
+            <h2>"AI"</h2>
+            <Show when=move || !app.demo.get() fallback=|| view! { <div class="set-card empty-card"><p>"AI settings are available in a signed-in mailbox."</p></div> }>
+                <section class="set-card ai-settings-card" aria-labelledby="ai-providers-title">
+                    <div class="assistant-row ai-settings-heading">
+                        <h3 id="ai-providers-title">"Reply providers"</h3>
+                        <button type="button" class="btn primary sm"
+                            on:click=move |_| editing.set(Some(ProviderEditor::Add))>"Add provider"</button>
+                    </div>
+                    {move || match providers.get() {
+                        None => view! { <p role="status">"Loading providers…"</p> }.into_any(),
+                        Some(Err(err)) => view! {
+                            <p role="alert">{err.message()}</p>
+                            <button type="button" class="btn sm" on:click=move |_| refresh.update(|n| *n += 1)>"Retry"</button>
+                        }.into_any(),
+                        Some(Ok(items)) => {
+                            let current = editing.get();
+                            let configured = match &current {
+                                Some(ProviderEditor::Edit(id)) => items.iter().find(|p| &p.id == id).cloned(),
+                                _ => None,
+                            };
+                            let rows = items.into_iter().map(|provider| {
+                                let id = provider.id;
+                                view! {
+                                    <li class="ai-provider-row">
+                                        <div><strong>{provider.name}</strong><p>{provider.endpoint}</p></div>
+                                        <button type="button" class="btn ghost sm"
+                                            on:click=move |_| editing.set(Some(ProviderEditor::Edit(id.clone())))>"Edit"</button>
+                                    </li>
+                                }
+                            }).collect_view();
+                            view! {
+                                {if rows.is_empty() { view! { <p>"No reply providers added."</p> }.into_any() }
+                                 else { view! { <ul class="ai-provider-list">{rows}</ul> }.into_any() }}
+                                {current.map(|_| view! { <ProviderForm configured saved removed
+                                    on_cancel=Callback::new(move |()| editing.set(None)) /> })}
+                            }.into_any()
+                        }
+                    }}
+                </section>
+                <super::assistant::AgentConnections />
+            </Show>
         </section>
     }
 }
 
 #[component]
 fn ModelPicker(
-    catalog: LocalResource<ModelDiscovery>,
+    catalog: Signal<ModelDiscovery>,
     refresh: RwSignal<i32>,
     model: Signal<String>,
     choose: Callback<String>,
     busy: RwSignal<bool>,
+    label: &'static str,
 ) -> impl IntoView {
     view! {
         <div class="ai-model-picker">
             <div class="assistant-row">
-                <label for="ai-reply-model">"Model"</label>
+                <label for="ai-reply-model">{label}</label>
                 <button type="button" class="icon-btn" title="Refresh models" aria-label="Refresh models"
                     disabled=move || busy.get()
                     on:click=move |_| refresh.update(|n| *n += 1)>{super::icon("refresh")}</button>
             </div>
-            {move || match catalog.get().flatten() {
+            {move || match catalog.get() {
                 Some(Ok(options)) if !options.is_empty() => view! {
                     <ModelOptions options model choose busy />
                 }.into_any(),
@@ -267,107 +329,159 @@ fn ModelOptions(
     }
 }
 
+fn provider_base(value: &str) -> &str {
+    value
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches("/chat/completions")
+}
+
 #[component]
 fn ProviderForm(
-    saved: Option<ReplyProvider>,
-    refresh: RwSignal<i32>,
-    disabled: RwSignal<bool>,
-    choice: RwSignal<Option<(String, String)>>,
+    configured: Option<ReplyProvider>,
+    saved: Callback<ReplyProvider>,
+    removed: Callback<()>,
+    on_cancel: Callback<()>,
 ) -> impl IntoView {
     let app = app();
+    let name = RwSignal::new(
+        configured
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_default(),
+    );
     let endpoint = RwSignal::new(
-        saved
+        configured
             .as_ref()
             .map(|p| p.endpoint.clone())
             .unwrap_or_default(),
     );
-    let model = RwSignal::new(saved.as_ref().map(|p| p.model.clone()).unwrap_or_default());
-    let key = RwSignal::new(String::new());
-    let saving = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let locked = move || saving.get() || disabled.get();
-    let saved_endpoint = StoredValue::new(
-        saved
+    let model = RwSignal::new(
+        configured
             .as_ref()
-            .filter(|p| p.has_key)
-            .map(|p| p.endpoint.clone()),
+            .map(|p| p.model.clone())
+            .unwrap_or_default(),
     );
-    let has_key = move || {
-        saved_endpoint.get_value().is_some_and(|saved| {
-            let value = endpoint.get();
-            saved
-                .trim_end_matches("/chat/completions")
-                .trim_end_matches('/')
-                == value
-                    .trim_end_matches("/chat/completions")
-                    .trim_end_matches('/')
-                || saved == value
+    let key = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let refresh = RwSignal::new(0);
+    let is_edit = configured.is_some();
+    let configured = StoredValue::new(configured);
+    let same_endpoint = move || {
+        configured.with_value(|p| {
+            p.as_ref()
+                .is_some_and(|p| provider_base(&p.endpoint) == provider_base(&endpoint.get()))
         })
     };
-    view! {
-        <form class="ai-provider-form" on:submit=move |ev| {
-            ev.prevent_default();
-            if locked() { return; }
-            saving.set(true);
-            error.set(None);
-            let value = key.get_untracked();
-            let input = SaveReplyProvider {
-                endpoint: endpoint.get_untracked(),
-                model: model.get_untracked(),
-                api_key: (!value.is_empty()).then_some(value),
-            };
-            spawn_local(async move {
-                let result = api::send::<_, ReplyProvider>("PUT", PROVIDER_PATH, &input).await;
-                if saving.try_set(false).is_some() { return; }
-                match result {
-                    Ok(_) => {
-                        choice.set(None);
-                        app.toast_ok("Reply provider saved");
-                        refresh.update(|n| *n += 1);
-                    }
-                    Err(err) => error.set(Some(err.message())),
+    let catalog = LocalResource::new(move || {
+        refresh.track();
+        let provider = configured.get_value();
+        async move { Some(discover(&provider?).await) }
+    });
+    let catalog = Signal::derive(move || catalog.get().flatten());
+    let fetch_error = move |err: api::ApiErr| error.set(Some(err.message()));
+    let save_provider = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let current = configured.get_value();
+        let (method, url) = current.map_or_else(
+            || ("POST", PROVIDERS.to_string()),
+            |p| ("PUT", format!("{PROVIDERS}/{}", api::enc(&p.id))),
+        );
+        let key = key.get_untracked();
+        let input = SaveReplyProvider {
+            name: name.get_untracked(),
+            endpoint: endpoint.get_untracked(),
+            model: model.get_untracked(),
+            api_key: (!key.is_empty()).then_some(key),
+        };
+        spawn_local(async move {
+            let result = api::send::<_, ReplyProvider>(method, &url, &input).await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(provider) => {
+                    app.toast_ok("Reply provider saved");
+                    saved.run(provider);
                 }
-            });
-        }>
+                Err(err) => fetch_error(err),
+            }
+        });
+    };
+    view! {
+        <form class="ai-provider-form" on:submit=save_provider>
+            <h4>{if is_edit { "Edit reply provider" } else { "Add reply provider" }}</h4>
             <label for="ai-preset">"Provider preset"</label>
-            <select id="ai-preset" disabled=locked on:change=move |ev| {
-                endpoint.set(event_target_value(&ev));
-                key.set(String::new());
+            <select id="ai-preset" disabled=move || busy.get()
+                prop:value=move || {
+                    let value = endpoint.get();
+                    PRESETS.iter().find(|(_, url)| *url == provider_base(&value)).map_or("", |(_, url)| *url)
+                }
+                on:change=move |ev| {
+                let value = event_target_value(&ev);
+                if let Some((label, url)) = PRESETS.iter().find(|(_, url)| *url == value) {
+                    name.set((*label).into());
+                    endpoint.set((*url).into());
+                    model.set(String::new());
+                    key.set(String::new());
+                }
             }>
-                <option value="" selected>"Choose a preset"</option>
+                <option value="">"Custom endpoint"</option>
                 {PRESETS.iter().map(|(name, url)| view! { <option value=*url>{*name}</option> }).collect_view()}
             </select>
+            <label for="ai-provider-name">"Name"</label>
+            <input id="ai-provider-name" maxlength="120" autocomplete="off" placeholder="Optional"
+                prop:value=move || name.get() disabled=move || busy.get() on:input=move |ev| name.set(event_target_value(&ev)) />
             <label for="ai-endpoint">"API endpoint"</label>
             <input id="ai-endpoint" type="url" required maxlength="2048" autocomplete="off" spellcheck="false"
                 placeholder="https://provider.example/v1" prop:value=move || endpoint.get()
-                disabled=locked on:input=move |ev| endpoint.set(event_target_value(&ev)) />
-            <label for="ai-model">"Default model ID (optional)"</label>
-            <input id="ai-model" maxlength="200" autocomplete="off" spellcheck="false"
-                prop:value=move || model.get() disabled=locked on:input=move |ev| model.set(event_target_value(&ev)) />
+                disabled=move || busy.get() on:input=move |ev| endpoint.set(event_target_value(&ev)) />
             <label for="ai-api-key">"API key"</label>
             <input id="ai-api-key" type="password" maxlength="4096" autocomplete="new-password"
-                placeholder=move || if has_key() { "Saved · enter to replace" } else { "Optional for endpoints without a key" }
-                prop:value=move || key.get() disabled=locked on:input=move |ev| key.set(event_target_value(&ev)) />
+                placeholder=move || if same_endpoint() && configured.with_value(|p| p.as_ref().is_some_and(|p| p.has_key)) {
+                    "Saved · enter to replace"
+                } else { "If required by your provider" }
+                prop:value=move || key.get() disabled=move || busy.get() on:input=move |ev| key.set(event_target_value(&ev)) />
+            <Show when=same_endpoint fallback=move || view! {
+                <label for="ai-default-model">"Default model ID (optional)"</label>
+                <input id="ai-default-model" maxlength="200" autocomplete="off" spellcheck="false"
+                    prop:value=move || model.get() disabled=move || busy.get() on:input=move |ev| model.set(event_target_value(&ev)) />
+            }>
+                <ModelPicker catalog refresh model=Signal::derive(move || model.get())
+                    choose=Callback::new(move |value| model.set(value)) busy label="Default model (optional)" />
+                <Show when=move || !model.get().is_empty()>
+                    <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                        on:click=move |_| model.set(String::new())>"Clear default"</button>
+                </Show>
+            </Show>
             <div class="assistant-row">
-                <button class="btn primary sm" type="submit" disabled=locked>
-                    {move || if saving.get() { "Saving…" } else { "Save provider" }}
-                </button>
-                {saved.is_some().then(|| view! {
-                    <button class="btn ghost sm" type="button" disabled=locked on:click=move |_| {
-                        saving.set(true);
-                        error.set(None);
-                        spawn_local(async move {
-                            let result = api::delete::<wireshock_types::OkResponse>(PROVIDER_PATH).await;
-                            if saving.try_set(false).is_some() { return; }
-                            match result {
-                                Ok(_) => { choice.set(None); refresh.update(|n| *n += 1); },
-                                Err(err) => error.set(Some(err.message())),
-                            }
-                        });
-                    }>"Remove provider"</button>
+                <button type="submit" class="btn primary sm" disabled=move || busy.get()>"Save provider"</button>
+                <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                    on:click=move |_| on_cancel.run(())>"Done"</button>
+                {is_edit.then(|| view! {
+                    <button type="button" class="btn ghost sm danger-text" disabled=move || busy.get()
+                        on:click=move |_| {
+                            let Some(provider) = configured.get_value() else { return };
+                            busy.set(true);
+                            error.set(None);
+                            spawn_local(async move {
+                                let result = api::delete::<wireshock_types::OkResponse>(&format!("{PROVIDERS}/{}", api::enc(&provider.id))).await;
+                                if busy.try_set(false).is_some() { return; }
+                                match result {
+                                    Ok(_) => removed.run(()),
+                                    Err(err) => fetch_error(err),
+                                }
+                            });
+                        }>"Remove provider"</button>
                 })}
             </div>
-            {move || error.get().map(|message| view! { <p class="assistant-error" role="alert">{message}</p> })}
+            {move || error.get().map(|value| view! { <p role="alert" class="assistant-error">{value}</p> })}
         </form>
     }
 }

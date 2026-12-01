@@ -47,9 +47,6 @@ pub fn AssistantToggle() -> impl IntoView {
 #[component]
 pub fn AssistantPanel() -> impl IntoView {
     let open = expect_context::<AssistantOpen>().0;
-    let app = app();
-    let provider = RwSignal::new(CLIENTS[0].0.to_string());
-    let credential = RwSignal::new(None::<Credential>);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let refresh = RwSignal::new(0);
@@ -67,10 +64,6 @@ pub fn AssistantPanel() -> impl IntoView {
         }
     });
 
-    let connections = LocalResource::new(move || {
-        refresh.track();
-        api::get::<Vec<String>>("/api/assistant/connections")
-    });
     let review_poll = RwSignal::new(0);
     if let Ok(timer) = leptos::leptos_dom::helpers::set_interval_with_handle(
         move || {
@@ -95,6 +88,61 @@ pub fn AssistantPanel() -> impl IntoView {
         if let Some(button) = close_button.get() {
             let _ = button.focus();
         }
+    });
+    view! {
+        <aside class="assistant-panel" id="assistant-panel" aria-labelledby="assistant-title"
+            on:keydown=move |ev| {
+                ev.stop_propagation();
+                if ev.key() == "Escape" {
+                    ev.prevent_default();
+                    open.set(false);
+                }
+            }>
+            <header class="assistant-head">
+                {icon("sparkles")}
+                <h2 id="assistant-title">"AI assistant"</h2>
+                <button node_ref=close_button type="button" class="icon-btn" aria-label="Close AI assistant"
+                    on:click=move |_| open.set(false)>{icon("x")}</button>
+            </header>
+            <div class="assistant-body">
+                <section class="assistant-section" aria-labelledby="assistant-review-title">
+                    <div class="assistant-row">
+                        <h3 id="assistant-review-title">"Pending approvals"</h3>
+                        <button type="button" class="icon-btn" title="Refresh approvals" aria-label="Refresh approvals"
+                            disabled=move || busy.get() on:click=move |_| refresh.update(|value| *value += 1)>
+                            {icon("refresh")}
+                        </button>
+                    </div>
+                    {move || match reviews.get() {
+                        None => view! { <p role="status">"Loading approvals…"</p> }.into_any(),
+                        Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                        Some(Ok(items)) if items.is_empty() => view! {
+                            <p>"Requests to send, schedule, or delete mail will appear here for you to review."</p>
+                        }.into_any(),
+                        Some(Ok(items)) => view! {
+                            <For each=move || items.clone() key=|review| review.id.clone()
+                                children=move |review| view! { <ReviewCard review busy error refresh /> } />
+                        }.into_any(),
+                    }}
+                </section>
+                <a class="btn ghost" href="#/settings/ai">"AI settings"</a>
+                {move || error.get().map(|msg| view! { <p role="alert" class="assistant-error">{msg}</p> })}
+            </div>
+        </aside>
+    }
+}
+
+#[component]
+pub(super) fn AgentConnections() -> impl IntoView {
+    let app = app();
+    let provider = RwSignal::new(CLIENTS[0].0.to_string());
+    let credential = RwSignal::new(None::<Credential>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let refresh = RwSignal::new(0);
+    let connections = LocalResource::new(move || {
+        refresh.track();
+        api::get::<Vec<String>>("/api/assistant/connections")
     });
     let active = move || {
         connections
@@ -142,93 +190,55 @@ pub fn AssistantPanel() -> impl IntoView {
     };
 
     view! {
-        <aside class="assistant-panel" id="assistant-panel" aria-labelledby="assistant-title"
-            on:keydown=move |ev| {
-                ev.stop_propagation();
-                if ev.key() == "Escape" {
-                    ev.prevent_default();
-                    open.set(false);
-                }
-            }>
-            <header class="assistant-head">
-                {icon("sparkles")}
-                <h2 id="assistant-title">"AI assistant"</h2>
-                <button node_ref=close_button type="button" class="icon-btn" aria-label="Close AI assistant"
-                    on:click=move |_| open.set(false)>{icon("x")}</button>
-            </header>
-            <div class="assistant-body">
-                <super::ai_reply::AiReply />
-                <section class="assistant-section" aria-labelledby="assistant-review-title">
+        <section class="set-card ai-settings-card ai-agent-settings" aria-labelledby="assistant-connect-title">
+            <h3 id="assistant-connect-title">"Agent connections (MCP)"</h3>
+            <p>"Connected agents can read and search mail, save drafts, and archive messages."</p>
+            <label for="assistant-client">"Agent client"</label>
+            <select id="assistant-client" prop:value=move || provider.get() disabled=move || busy.get()
+                on:change=move |ev| {
+                    provider.set(event_target_value(&ev));
+                    credential.set(None);
+                }>
+                {CLIENTS.iter().map(|(id, label)| view! {
+                    <option value=*id>{*label}</option>
+                }).collect_view()}
+            </select>
+            {move || match connections.get() {
+                None => view! { <p role="status">"Loading connections…"</p> }.into_any(),
+                Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                Some(Ok(_)) => view! {
                     <div class="assistant-row">
-                        <h3 id="assistant-review-title">"Pending approvals"</h3>
-                        <button type="button" class="icon-btn" title="Refresh approvals" aria-label="Refresh approvals"
-                            disabled=move || busy.get() on:click=move |_| refresh.update(|value| *value += 1)>
-                            {icon("refresh")}
-                        </button>
+                        <button type="button" class="btn primary sm" disabled=move || busy.get()
+                            on:click=create_key>{move || if active() { "Replace access key" } else { "Create access key" }}</button>
+                        <Show when=active>
+                            <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                                on:click=disconnect>"Revoke access"</button>
+                        </Show>
                     </div>
-                    {move || match reviews.get() {
-                        None => view! { <p role="status">"Loading approvals…"</p> }.into_any(),
-                        Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
-                        Some(Ok(items)) if items.is_empty() => view! {
-                            <p>"Requests to send, schedule, or delete mail will appear here for you to review."</p>
-                        }.into_any(),
-                        Some(Ok(items)) => view! {
-                            <For each=move || items.clone() key=|review| review.id.clone()
-                                children=move |review| view! { <ReviewCard review busy error refresh /> } />
-                        }.into_any(),
-                    }}
-                </section>
-                <section class="assistant-section" aria-labelledby="assistant-connect-title">
-                    <h3 id="assistant-connect-title">"Connect an agent"</h3>
-                    <p>"Connected agents can read and search mail, save drafts, and archive messages."</p>
-                    <label for="assistant-client">"Agent client"</label>
-                    <select id="assistant-client" prop:value=move || provider.get() disabled=move || busy.get()
-                        on:change=move |ev| {
-                            provider.set(event_target_value(&ev));
-                            credential.set(None);
-                        }>
-                        {CLIENTS.iter().map(|(id, label)| view! {
-                            <option value=*id>{*label}</option>
-                        }).collect_view()}
-                    </select>
-                    {move || match connections.get() {
-                        None => view! { <p role="status">"Loading connections…"</p> }.into_any(),
-                        Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
-                        Some(Ok(_)) => view! {
-                            <div class="assistant-row">
-                                <button type="button" class="btn primary sm" disabled=move || busy.get()
-                                    on:click=create_key>{move || if active() { "Replace access key" } else { "Create access key" }}</button>
-                                <Show when=active>
-                                    <button type="button" class="btn ghost sm" disabled=move || busy.get()
-                                        on:click=disconnect>"Revoke access"</button>
-                                </Show>
-                            </div>
-                            <Show when=active>
-                                <p>"Replacing or revoking the key ends access for the previous setup."</p>
-                            </Show>
-                        }.into_any(),
-                    }}
-                    {move || credential.get().map(|key| {
-                        let setup = client_config(&provider.get(), &key);
-                        view! {
-                            <p>"Use this configuration in your agent. The key is shown here once. Keep it private."</p>
-                            <p><strong>{setup.0}</strong></p>
-                            <pre class="assistant-config">{setup.1.clone()}</pre>
-                            <button type="button" class="btn sm" on:click=move |_| {
-                                let value = setup.1.clone();
-                                spawn_local(async move {
-                                    match js::copy_text(&value).await {
-                                        Ok(_) => app.toast_ok("Configuration copied"),
-                                        Err(_) => app.toast_err("Could not copy configuration"),
-                                    }
-                                });
-                            }>"Copy configuration"</button>
-                        }
-                    })}
-                </section>
-                {move || error.get().map(|msg| view! { <p role="alert" class="assistant-error">{msg}</p> })}
-            </div>
-        </aside>
+                    <Show when=active>
+                        <p>"Replacing or revoking the key ends access for the previous setup."</p>
+                    </Show>
+                }.into_any(),
+            }}
+            {move || credential.get().map(|key| {
+                let setup = client_config(&provider.get(), &key);
+                view! {
+                    <p>"Use this configuration in your agent. The key is shown here once. Keep it private."</p>
+                    <p><strong>{setup.0}</strong></p>
+                    <pre class="assistant-config">{setup.1.clone()}</pre>
+                    <button type="button" class="btn sm" on:click=move |_| {
+                        let value = setup.1.clone();
+                        spawn_local(async move {
+                            match js::copy_text(&value).await {
+                                Ok(_) => app.toast_ok("Configuration copied"),
+                                Err(_) => app.toast_err("Could not copy configuration"),
+                            }
+                        });
+                    }>"Copy configuration"</button>
+                }
+            })}
+            {move || error.get().map(|msg| view! { <p role="alert" class="assistant-error">{msg}</p> })}
+        </section>
     }
 }
 
