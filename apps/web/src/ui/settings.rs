@@ -37,19 +37,35 @@ pub fn SettingsPage() -> impl IntoView {
         let s = section.get();
         if s.starts_with("account-") { "accounts".to_string() } else { s }
     });
+    let body = NodeRef::<html::Div>::new();
+    Effect::new(move |previous: Option<String>| {
+        let current = section.get();
+        if previous.as_ref().is_some_and(|previous| previous != &current) {
+            if let Some(body) = body.get_untracked() {
+                body.set_scroll_top(0);
+            }
+            if current.is_empty() {
+                js::focus_el(".settings-nav h1");
+            } else {
+                js::focus_el(".settings .set-section h2");
+            }
+        }
+        current
+    });
     view! {
         <main class="pane settings" id="main" class:has-section=move || !section.get().is_empty()>
             <nav class="settings-nav" aria-label="Settings sections">
                 <div class="settings-nav-head">
                     <button type="button" class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button>
-                    <h1>"Settings"</h1>
+                    <h1 tabindex="-1">"Settings"</h1>
                 </div>
                 <div class="settings-nav-items">
                     {move || SECTIONS.iter().filter(|(id, _, _)| *id != "admin" || app.user.with(|u| u.as_ref().is_some_and(|u| u.is_admin))).map(|(id, label, ic)| {
                         let id = id.to_string();
                         let id2 = id.clone();
+                        let selected = move || active.get() == id2 || (active.get().is_empty() && id2 == "general");
                         view! {
-                            <a class="nav-item" href=format!("#/settings/{id}") class:active=move || active.get() == id2 || (active.get().is_empty() && id2 == "general")>
+                            <a class="nav-item" href=format!("#/settings/{id}") class:active=selected.clone() aria-current=move || selected().then_some("page")>
                                 {icon(ic)}<span class="nav-label">{*label}</span>{icon("chevron-right")}
                             </a>
                         }
@@ -62,8 +78,10 @@ pub fn SettingsPage() -> impl IntoView {
                     <button type="button" class="nav-item settings-sign-out danger-text" on:click=move |_| sign_out(app)>{icon("logout")}<span class="nav-label">"Sign out"</span></button>
                 </div>
             </nav>
-            <div class="settings-body">
-                <a class="btn ghost only-mobile settings-back" href="#/settings">{icon("chevron-left")}"Settings"</a>
+            <div class="settings-body" node_ref=body>
+                <div class="settings-section-header">
+                    <a class="btn ghost only-mobile settings-back" href="#/settings">{icon("chevron-left")}"Settings"</a>
+                </div>
                 {move || match active.get().as_str() {
                     "accounts" => view! { <AccountsSection /> }.into_any(),
                     "ai" => view! { <super::ai_reply::AiSettings /> }.into_any(),
@@ -102,8 +120,11 @@ fn Toggle(label: &'static str, hint: &'static str, value: Signal<bool>, on_chang
     view! {
         <div class="set-row">
             <div class="set-text"><label for=id.clone()>{label}</label><p>{hint}</p></div>
-            <input id=id type="checkbox" role="switch" class="switch" prop:checked=move || value.get()
-                on:change=move |ev| on_change.run(event_target_checked(&ev)) />
+            <div class="setting-switch">
+                <input id=id.clone() type="checkbox" role="switch" class="switch" prop:checked=move || value.get()
+                    on:change=move |ev| on_change.run(event_target_checked(&ev)) />
+                <label for=id aria-hidden="true"></label>
+            </div>
         </div>
     }
 }
@@ -134,20 +155,21 @@ fn GeneralSection() -> impl IntoView {
     let s = app.settings;
     let theme_btn = move |t: Theme, label: &'static str| {
         view! {
-            <button type="button" role="radio" aria-checked=move || (s.get().theme == t).to_string() class:on=move || s.get().theme == t
+            <button type="button" aria-pressed=move || (s.get().theme == t).to_string() class:on=move || s.get().theme == t
                 on:click=move |_| sync::save_settings(app, |x| x.theme = t)>{label}</button>
         }
     };
     let density_btn = move |d: Density, label: &'static str| {
         view! {
-            <button type="button" role="radio" aria-checked=move || (s.get().density == d).to_string() class:on=move || s.get().density == d
+            <button type="button" aria-pressed=move || (s.get().density == d).to_string() class:on=move || s.get().density == d
                 on:click=move |_| sync::save_settings(app, |x| x.density = d)>{label}</button>
         }
     };
     let swipe_select = move |left: bool| {
         let current = move || swipe_key(if left { s.get().swipe_left } else { s.get().swipe_right });
+        let id = if left { "swipe-left" } else { "swipe-right" };
         view! {
-            <select prop:value=current on:change=move |ev| {
+            <select id=id prop:value=current on:change=move |ev| {
                 let v = event_target_value(&ev);
                 let a = swipe_options().into_iter().find(|(a, _)| swipe_key(*a) == v).map(|x| x.0).unwrap_or(SwipeAction::None);
                 sync::save_settings(app, |x| if left { x.swipe_left = a } else { x.swipe_right = a });
@@ -159,17 +181,17 @@ fn GeneralSection() -> impl IntoView {
     let recat_busy = RwSignal::new(false);
     view! {
         <section class="set-section">
-            <h2>"General"</h2>
+            <h2 tabindex="-1">"General"</h2>
             <div class="set-card">
                 <div class="set-row">
                     <div class="set-text"><span class="set-label">"Appearance"</span><p>"Follow your device, or pick a side."</p></div>
-                    <div class="seg" role="radiogroup" aria-label="Theme">
+                    <div class="seg" role="group" aria-label="Theme">
                         {theme_btn(Theme::System, "Auto")}{theme_btn(Theme::Light, "Light")}{theme_btn(Theme::Dark, "Dark")}
                     </div>
                 </div>
                 <div class="set-row">
                     <div class="set-text"><span class="set-label">"Density"</span><p>"Compact fits more conversations on screen."</p></div>
-                    <div class="seg" role="radiogroup" aria-label="Density">
+                    <div class="seg" role="group" aria-label="Density">
                         {density_btn(Density::Comfortable, "Comfortable")}{density_btn(Density::Compact, "Compact")}
                     </div>
                 </div>
@@ -210,8 +232,8 @@ fn GeneralSection() -> impl IntoView {
             </div>
             <h3>"Swipe actions"</h3>
             <div class="set-card">
-                <div class="set-row"><div class="set-text"><span class="set-label">"Swipe left"</span><p>"On touch screens, swipe a conversation to the left."</p></div>{swipe_select(true)}</div>
-                <div class="set-row"><div class="set-text"><span class="set-label">"Swipe right"</span><p>"Swipe a conversation to the right."</p></div>{swipe_select(false)}</div>
+                <div class="set-row"><div class="set-text"><label for="swipe-left">"Swipe left"</label><p>"On touch screens, swipe a conversation to the left."</p></div>{swipe_select(true)}</div>
+                <div class="set-row"><div class="set-text"><label for="swipe-right">"Swipe right"</label><p>"Swipe a conversation to the right."</p></div>{swipe_select(false)}</div>
             </div>
             <p class="set-foot">{move || if app.demo.get() {
                 "WireShock demo · changes stay in this browser tab.".to_string()
@@ -232,7 +254,7 @@ fn AccountsSection() -> impl IntoView {
     view! {
         <section class="set-section">
             <div class="set-head-row">
-                <h2>"Accounts"</h2>
+                <h2 tabindex="-1">"Accounts"</h2>
                 <a class="btn primary sm" href="#/add-account">{icon("plus")}"Add account"</a>
             </div>
 
@@ -363,7 +385,7 @@ fn AccountCard(acc_id: AccountId) -> impl IntoView {
                                         let c = c.to_string();
                                         let c2 = c.clone();
                                         let on = cur_color.eq_ignore_ascii_case(&c);
-                                        view! { <button type="button" role="radio" aria-checked=on.to_string() class="swatch" class:on=on style=format!("--c:{c}") aria-label=c.clone()
+                                        view! { <button type="button" aria-pressed=on.to_string() class="swatch" class:on=on style=format!("--c:{c}") aria-label=c.clone()
                                             on:click=move |_| patch(app, id_sv.get_value(), UpdateAccount { color: Some(c2.clone()), ..Default::default() })></button> }
                                     }).collect_view()}
                                 </div>
@@ -371,7 +393,7 @@ fn AccountCard(acc_id: AccountId) -> impl IntoView {
                             <div class="field"><span>"Notify me about"</span>
                                 <div class="seg" role="radiogroup" aria-label="Notifications for this account">
                                     {[(NotifyMode::All, "All mail"), (NotifyMode::People, "People only"), (NotifyMode::Off, "Nothing")].into_iter().map(|(m, l)| {
-                                        view! { <button type="button" role="radio" aria-checked=(cur_notify == m).to_string() class:on=cur_notify == m
+                                        view! { <button type="button" aria-pressed=(cur_notify == m).to_string() class:on=cur_notify == m
                                             on:click=move |_| patch(app, id_sv.get_value(), UpdateAccount { notify: Some(m), ..Default::default() })>{l}</button> }
                                     }).collect_view()}
                                 </div>
@@ -428,7 +450,7 @@ fn SignaturesSection() -> impl IntoView {
     view! {
         <section class="set-section">
             <div class="set-head-row">
-                <h2>"Signatures"</h2>
+                <h2 tabindex="-1">"Signatures"</h2>
                 <span class="sig-sync-pill">{icon("check")}"Synced across devices"</span>
             </div>
             <p class="set-intro">"WireShock automatically pulls existing signatures from Gmail, Outlook, and your Sent mail whenever possible. Edit or preview each account's signature below, or sync directly with your provider when available."</p>
@@ -843,7 +865,7 @@ fn NotificationsSection() -> impl IntoView {
     let ios_hint = js::is_ios() && !js::is_standalone();
     view! {
         <section class="set-section">
-            <h2>"Notifications"</h2>
+            <h2 tabindex="-1">"Notifications"</h2>
             {if js::is_android_wrapper() {
                 view! {
                     <div class="set-card">
@@ -938,7 +960,7 @@ fn BackupSection() -> impl IntoView {
     let app = app();
     view! {
         <section class="set-section">
-            <h2>"Backup"</h2>
+            <h2 tabindex="-1">"Backup"</h2>
             <p class="set-intro">"Save your account logins to an encrypted file, so you can restore everything in one step on a new device or after starting fresh. The file is locked with a passphrase only you know. We can't recover it if you forget."</p>
             <div class="set-card">
                 <div class="set-row">
@@ -957,16 +979,20 @@ fn BackupSection() -> impl IntoView {
 #[component]
 fn SecuritySection() -> impl IntoView {
     let app = app();
-    let keys = RwSignal::new(None::<Vec<PasskeyInfo>>);
+    let keys = RwSignal::new(None::<Result<Vec<PasskeyInfo>, String>>);
+    let adding = RwSignal::new(false);
     let load = move || {
+        keys.set(None);
         spawn_local(async move {
-            keys.set(api::get::<Vec<PasskeyInfo>>("/api/auth/passkeys").await.ok());
+            keys.try_set(Some(api::get::<Vec<PasskeyInfo>>("/api/auth/passkeys").await.map_err(|e| e.message())));
         })
     };
     load();
     let add = move |_| {
+        if adding.get_untracked() { return; }
+        let Some(u) = app.user.get_untracked() else { return };
+        adding.set(true);
         spawn_local(async move {
-            let Some(u) = app.user.get_untracked() else { return };
             let res: Result<(), String> = async {
                 let opts: PasskeyOptions = api::post("/api/auth/passkey/register/options", &PasskeySignupRequest { email: u.email.clone(), name: u.name.clone(), invite_code: None })
                     .await
@@ -983,6 +1009,7 @@ fn SecuritySection() -> impl IntoView {
                 Ok(())
             }
             .await;
+            if adding.try_set(false).is_some() { return; }
             match res {
                 Ok(()) => {
                     app.toast_ok("Passkey added");
@@ -994,7 +1021,7 @@ fn SecuritySection() -> impl IntoView {
     };
     view! {
         <section class="set-section">
-            <h2>"Security"</h2>
+            <h2 tabindex="-1">"Security"</h2>
             <div class="set-card">
                 <div class="set-row">
                     <div class="set-text"><span class="set-label">"Signed in as"</span><p>{move || app.user.get().map(|u| u.email).unwrap_or_default()}</p></div>
@@ -1003,13 +1030,14 @@ fn SecuritySection() -> impl IntoView {
             </div>
             <div class="set-head-row">
                 <h3>"Passkeys"</h3>
-                <button class="btn sm" disabled=!js::passkey_supported() on:click=add>{icon("plus")}"Add a passkey"</button>
+                <button class="btn sm" disabled=move || adding.get() || !js::passkey_supported() on:click=add>{icon("plus")}{move || if adding.get() { "Waiting for your passkey…" } else { "Add a passkey" }}</button>
             </div>
             <div class="set-card">
                 {move || match keys.get() {
-                    None => view! { <div class="set-row"><p class="muted">"Loading…"</p></div> }.into_any(),
-                    Some(k) if k.is_empty() => view! { <div class="set-row"><p class="muted">"No passkeys yet. Add one to sign in with Face ID, Touch ID, Windows Hello or a security key."</p></div> }.into_any(),
-                    Some(k) => k.into_iter().map(|p| {
+                    None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading passkeys…" /></p></div> }.into_any(),
+                    Some(Err(error)) => view! { <div class="set-row"><p role="alert">{error}</p><button type="button" class="btn sm" on:click=move |_| load()>"Try again"</button></div> }.into_any(),
+                    Some(Ok(k)) if k.is_empty() => view! { <div class="set-row"><p class="muted">"No passkeys yet. Add one to sign in with Face ID, Touch ID, Windows Hello or a security key."</p></div> }.into_any(),
+                    Some(Ok(k)) => k.into_iter().map(|p| {
                         let id = p.id.clone();
                         view! {
                             <div class="set-row">
@@ -1077,7 +1105,7 @@ pub const SHORTCUTS: [(&str, &str); 21] = [
 fn ShortcutsSection() -> impl IntoView {
     view! {
         <section class="set-section">
-            <h2>"Keyboard shortcuts"</h2>
+            <h2 tabindex="-1">"Keyboard shortcuts"</h2>
             <div class="set-card">
                 <dl class="kbd-list">
                     {SHORTCUTS.iter().map(|(k, d)| view! { <div><dt><kbd>{*k}</kbd></dt><dd>{*d}</dd></div> }).collect_view()}

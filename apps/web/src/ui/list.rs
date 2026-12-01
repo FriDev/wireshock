@@ -864,7 +864,7 @@ pub fn MailList() -> impl IntoView {
     let has_rows = Memo::new(move |_| ctx.items.with(|it| it.iter().any(|i| matches!(i, Item::Row(_)))));
 
     view! {
-        <section class="pane list-pane" class:selecting=move || app.selected.with(|s| !s.is_empty()) aria-label="Messages">
+        <section class="pane list-pane" id="mail-list" tabindex="-1" class:selecting=move || app.selected.with(|s| !s.is_empty()) aria-label="Messages">
             <header class="list-head">
                 <div class="list-head-row">
                     {move || match active_category.get() {
@@ -881,7 +881,7 @@ pub fn MailList() -> impl IntoView {
                             }.into_any()
                         }
                         None => view! {
-                            <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>
+                            <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" aria-controls="mailbox-navigation" aria-expanded=move || app.drawer.get().to_string() on:click=move |_| app.drawer.set(true)>
                                 {icon("menu")}
                             </button>
                         }.into_any(),
@@ -1566,6 +1566,9 @@ fn VirtualList() -> impl IntoView {
         }
     });
 
+    // Infinite loading: reveal the next local batch or fetch the next page from
+    // the server when scrolling near the bottom (or when rapid archiving drops
+    // the remaining rows below one viewport).
     let grow_local_window = move || {
         let visible = if ctx.mailbox.get_untracked() == Mailbox::Pinned {
             ctx.items.with_untracked(Vec::len)
@@ -1635,8 +1638,27 @@ fn VirtualList() -> impl IntoView {
             </div>
             <div class="scroller" node_ref=scroller
                  role="list" aria-label="Conversations" tabindex="-1">
-                <Show when=move || empty.get() && !matches!(ctx.search_state.get(), SearchState::Loading(_)) fallback=|| ()>
-                    <EmptyState />
+                <Show when=move || empty.get()>
+                    {move || {
+                        let searching = matches!(ctx.search_state.get(), SearchState::Loading(_));
+                        let syncing = ctx.query.with(|q| q.is_empty()) && app.list_filter.get() == ListFilter::All
+                            && (app.syncing.get() || app.loading_older.get());
+                        if searching || syncing {
+                            view! {
+                                <div class="list-skeleton" role="status">
+                                    <span class="sr-only">{if searching { "Searching mail…" } else { "Checking for mail…" }}</span>
+                                    {(0..5).map(|_| view! {
+                                        <div class="list-skeleton-row" aria-hidden="true">
+                                            <span class="list-skeleton-avatar"></span>
+                                            <span class="list-skeleton-lines"><span></span><span></span></span>
+                                        </div>
+                                    }).collect_view()}
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! { <EmptyState /> }.into_any()
+                        }
+                    }}
                 </Show>
                 <div class="vlist" style:height=move || format!("{}px", total.get())>
                     <For each=move || visible_keys.get() key=|k| *k let:k>
@@ -1658,7 +1680,7 @@ fn VirtualList() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || app.loading_older.get()>
-                    <div class="list-foot">"Loading older messages…"</div>
+                    <div class="list-foot" role="status">"Loading older messages…"</div>
                 </Show>
             </div>
         </div>
@@ -2032,9 +2054,7 @@ fn MessageRow(
         }
     };
 
-    let on_contextmenu = move |ev: leptos::ev::MouseEvent| {
-        ev.prevent_default();
-        ev.stop_propagation();
+    let open_actions = move |x: f64, y: f64| {
         let Some(row) = row_sig.get_untracked() else { return };
         let sel = app.selected.get_untracked();
         if sel.len() > 1 && sel.contains(&id) {
@@ -2043,8 +2063,8 @@ fn MessageRow(
             let unread = sel_rows.iter().any(|x| x.unread);
             let flagged = sel_rows.iter().all(|x| x.flagged);
             app.context_menu.set(Some(ContextMenu::Message {
-                x: ev.client_x() as f64,
-                y: ev.client_y() as f64,
+                x,
+                y,
                 row_id: row.id,
                 ids: all_ids,
                 account_id: row.account_id,
@@ -2059,8 +2079,8 @@ fn MessageRow(
             }));
         } else {
             app.context_menu.set(Some(ContextMenu::Message {
-                x: ev.client_x() as f64,
-                y: ev.client_y() as f64,
+                x,
+                y,
                 row_id: row.id,
                 ids: row.ids,
                 account_id: row.account_id,
@@ -2073,6 +2093,13 @@ fn MessageRow(
                 role: row.role,
                 conv_count: 1,
             }));
+        }
+    };
+
+    let actions_at_target = move |target: Option<web_sys::EventTarget>| {
+        if let Some(element) = target.and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let rect = element.get_bounding_client_rect();
+            open_actions(rect.right(), rect.bottom());
         }
     };
 
@@ -2126,18 +2153,29 @@ fn MessageRow(
                  aria-hidden="true">
                 <span>{move || swipe_left.get().1}</span>{move || icon(swipe_left.get().0)}
             </div>
-            <a class="row" href=href
+            <div class="row"
                class:unread=is_unread class:open=move || is_open.get() class:selected=move || is_selected.get()
                style:--wire-c=move || row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default())
                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up
-               on:click=on_click on:contextmenu=on_contextmenu
-               aria-current=move || is_open.get().then_some("true")
-               aria-label=move || row_sig.with(|r| match r {
-                   Some(x) => format!("{}{}, {}, {}", if x.unread { "Unread, " } else { "" }, x.who, x.subject, date_memo.get()),
-                   None => String::new(),
-               })>
+               on:contextmenu=move |ev| {
+                   ev.prevent_default();
+                   ev.stop_propagation();
+                   open_actions(ev.client_x() as f64, ev.client_y() as f64);
+               }>
+                <a class="row-link" href=href on:click=on_click
+                   on:keydown=move |ev| {
+                       if ev.key() == "ContextMenu" || (ev.shift_key() && ev.key() == "F10") {
+                           ev.prevent_default();
+                           actions_at_target(ev.current_target());
+                       }
+                   }
+                   aria-current=move || is_open.get().then_some("true")
+                   aria-label=move || row_sig.with(|r| match r {
+                       Some(x) => format!("{}{}, {}, {}", if x.unread { "Unread, " } else { "" }, x.who, x.subject, date_memo.get()),
+                       None => String::new(),
+                   })></a>
                 <span class="row-unread" aria-hidden="true"></span>
-                <button type="button" class="row-avatar-btn" aria-label="Select conversation"
+                <button type="button" class="row-avatar-btn" aria-label=move || row_sig.with(|r| r.as_ref().map(|x| format!("Select conversation from {}", x.who)).unwrap_or_else(|| "Select conversation".into()))
                     aria-pressed=move || is_selected.get().to_string()
                     on:click=move |ev| {
                         ev.prevent_default();
@@ -2195,6 +2233,12 @@ fn MessageRow(
                     </span>
                     <span class="row-snippet">{move || row_sig.with(|r| r.as_ref().map(|x| x.snippet.clone()).unwrap_or_default())}</span>
                 </span>
+                <button type="button" class="icon-btn row-more" aria-label="Conversation actions" aria-haspopup="menu"
+                    on:click=move |ev| {
+                        if !suppress_click.get_untracked() {
+                            actions_at_target(ev.current_target());
+                        }
+                    }>{icon("more")}</button>
                 <div class="row-hover-actions" role="group" aria-label="Quick actions">
                     <Show when=move || !is_draft()>
                         <button type="button" class="icon-btn sm" class:pin-on=is_flagged
@@ -2223,7 +2267,7 @@ fn MessageRow(
                         {icon("trash")}
                     </button>
                 </div>
-            </a>
+            </div>
         </div>
     }.into_any()
 }

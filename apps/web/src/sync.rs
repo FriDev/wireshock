@@ -245,11 +245,11 @@ pub async fn sync_signature(
 pub fn boot(app: App) {
     // Route tracking.
     let set_route = move || {
-        let r = router::parse(&router::current_hash());
+        let mut r = router::parse(&router::current_hash());
         if r == Route::Compose {
             app.compose.set(Some(ComposeInit::blank()));
-            router::replace(&Route::default());
-            return;
+            r = Route::default();
+            router::replace_entry(&r);
         }
         let mailbox_changed = app.route.with_untracked(|previous| match (previous, &r) {
             (Route::Mail { mailbox: a, .. }, Route::Mail { mailbox: b, .. }) => a != b,

@@ -4,7 +4,6 @@ use leptos::html;
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use wireshock_types::{AssistantAction, AssistantMail, AssistantReview};
 
@@ -37,6 +36,7 @@ pub fn AssistantToggle() -> impl IntoView {
         <Show when=move || !app.demo.get()>
             <button type="button" class="icon-btn assistant-toggle" class:on=move || open.get()
                 aria-label="AI assistant" title="AI assistant" aria-expanded=move || open.get().to_string()
+                aria-controls=move || open.get().then_some("assistant-panel")
                 on:click=move |_| open.update(|value| *value = !*value)>
                 {icon("sparkles")}
             </button>
@@ -51,18 +51,16 @@ pub fn AssistantPanel() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let refresh = RwSignal::new(0);
     let close_button = NodeRef::<html::Button>::new();
-    let previous_focus = StoredValue::new_local(
+    let panel = NodeRef::<html::Aside>::new();
+    let is_fullscreen = || {
         web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.active_element()),
-    );
-    on_cleanup(move || {
-        if let Some(Some(element)) = previous_focus.try_get_value() {
-            if let Ok(element) = element.dyn_into::<web_sys::HtmlElement>() {
-                let _ = element.focus();
-            }
-        }
-    });
+            .and_then(|window| window.match_media("(max-width: 600px)").ok().flatten())
+            .is_some_and(|media| media.matches())
+    };
+    let fullscreen = RwSignal::new(is_fullscreen());
+    let resize = window_event_listener(leptos::ev::resize, move |_| fullscreen.set(is_fullscreen()));
+    on_cleanup(move || resize.remove());
+    super::overlays::restore_focus_on_cleanup();
 
     let review_poll = RwSignal::new(0);
     if let Ok(timer) = leptos::leptos_dom::helpers::set_interval_with_handle(
@@ -90,12 +88,18 @@ pub fn AssistantPanel() -> impl IntoView {
         }
     });
     view! {
-        <aside class="assistant-panel" id="assistant-panel" aria-labelledby="assistant-title"
+        <aside class="assistant-panel" id="assistant-panel" node_ref=panel aria-labelledby="assistant-title"
+            role=move || if fullscreen.get() { "dialog" } else { "complementary" }
+            aria-modal=move || fullscreen.get().then_some("true")
             on:keydown=move |ev| {
                 ev.stop_propagation();
                 if ev.key() == "Escape" {
                     ev.prevent_default();
                     open.set(false);
+                } else if fullscreen.get_untracked() {
+                    if let Some(panel) = panel.get_untracked() {
+                        super::overlays::trap_tab(&ev, &panel);
+                    }
                 }
             }>
             <header class="assistant-head">
@@ -114,7 +118,7 @@ pub fn AssistantPanel() -> impl IntoView {
                         </button>
                     </div>
                     {move || match reviews.get() {
-                        None => view! { <p role="status">"Loading approvals…"</p> }.into_any(),
+                        None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading approvals…" /></p> }.into_any(),
                         Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
                         Some(Ok(items)) if items.is_empty() => view! {
                             <p>"Requests to send, schedule, or delete mail will appear here for you to review."</p>
@@ -204,7 +208,7 @@ pub(super) fn AgentConnections() -> impl IntoView {
                 }).collect_view()}
             </select>
             {move || match connections.get() {
-                None => view! { <p role="status">"Loading connections…"</p> }.into_any(),
+                None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading connections…" /></p> }.into_any(),
                 Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
                 Some(Ok(_)) => view! {
                     <div class="assistant-row">

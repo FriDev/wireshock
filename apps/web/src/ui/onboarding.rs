@@ -106,7 +106,8 @@ pub fn Onboarding() -> impl IntoView {
     let step = RwSignal::new(if connected.get_untracked().is_some() { Step::Notify } else { Step::Email });
     let email = RwSignal::new(String::new());
     let display_name = RwSignal::new(app.user.with_untracked(|u| u.as_ref().and_then(|u| u.name.clone())).unwrap_or_default());
-    let busy = RwSignal::new(false);
+    let pending = RwSignal::new(None::<&'static str>);
+    let busy = Signal::derive(move || pending.get().is_some());
     let error = RwSignal::new(None::<String>);
     let auto = RwSignal::new(None::<AutoConfig>);
     let protocol = RwSignal::new(Protocol::Imap);
@@ -143,11 +144,21 @@ pub fn Onboarding() -> impl IntoView {
         }
     });
     // Moving between steps clears stale errors and scrolls to the top.
-    Effect::new(move |_| {
-        step.track();
+    Effect::new(move |previous: Option<Step>| {
+        let current = step.get();
         error.set(None);
         if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.query_selector(".onboard").ok().flatten()) {
             el.set_scroll_top(0);
+        }
+        if previous.is_some_and(|previous| previous != current) {
+            js::focus_el(".onboard .ob-card h1");
+        }
+        current
+    });
+
+    Effect::new(move |_| {
+        if error.with(Option::is_some) {
+            js::focus_el("#onboard-error");
         }
     });
 
@@ -162,13 +173,14 @@ pub fn Onboarding() -> impl IntoView {
     };
 
     let lookup = move || {
+        if busy.get_untracked() { return; }
         let em = email.get_untracked().trim().to_string();
         if !em.contains('@') || em.ends_with('@') {
             error.set(Some("Enter a full email address, like you@example.com.".into()));
             return;
         }
         error.set(None);
-        busy.set(true);
+        pending.set(Some("Finding mailbox settings…"));
         spawn_local(async move {
             match api::get::<AutoConfig>(&format!("/api/autoconfig?email={}", enc(&em))).await {
                 Ok(a) => {
@@ -213,7 +225,7 @@ pub fn Onboarding() -> impl IntoView {
                     }
                 }
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
@@ -258,28 +270,43 @@ pub fn Onboarding() -> impl IntoView {
         }
     };
 
+    Effect::new(move |_| {
+        password.track();
+        username.track();
+        incoming.host.track();
+        incoming.port.track();
+        incoming.security.track();
+        outgoing.host.track();
+        outgoing.port.track();
+        outgoing.security.track();
+        protocol.track();
+        test.set(None);
+    });
+
     let run_test = move || {
+        if busy.get_untracked() { return; }
         error.set(None);
         test.set(None);
         if password.get_untracked().is_empty() {
             error.set(Some("Enter your password or app password.".into()));
             return;
         }
-        busy.set(true);
+        pending.set(Some("Testing your connection…"));
         let acc = build(AccountCredentials::Password { password: password.get_untracked() });
         spawn_local(async move {
             match api::post::<_, TestAccountResult>("/api/accounts/test", &acc).await {
                 Ok(r) => test.set(Some(r)),
                 Err(e) => error.set(Some(e.message())),
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
     // Server account creation (self-hosted / demo).
     let create_with = move |acc: NewAccount| {
+        if busy.get_untracked() { return; }
         error.set(None);
-        busy.set(true);
+        pending.set(Some("Connecting your mailbox…"));
         spawn_local(async move {
             match api::post::<_, CreateAccountResponse>("/api/accounts", &acc).await {
                 Ok(r) => {
@@ -292,7 +319,7 @@ pub fn Onboarding() -> impl IntoView {
                         } else {
                             if let Some(w) = web_sys::window() { let _ = w.location().set_href(&url); }
                         }
-                        busy.set(false);
+                        pending.set(None);
                         return;
                     }
                     new_account.set(Some(r.account.id.clone()));
@@ -310,12 +337,13 @@ pub fn Onboarding() -> impl IntoView {
                     _ => e.message(),
                 })),
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
     let create = move |creds: AccountCredentials| create_with(build(creds));
 
     let finish = move || {
+        if busy.get_untracked() { return; }
         let target = match new_account.get_untracked() {
             Some(id) => Route::Mail { mailbox: Mailbox::Account(id), open: None },
             None => Route::default(),
@@ -345,20 +373,23 @@ pub fn Onboarding() -> impl IntoView {
             <div class="onboard-inner">
                 <div class="onboard-top">
                     <Show when=show_back>
-                        <button class="btn ghost" on:click=move |_| back()>{icon("chevron-left")}"Back"</button>
+                        <button class="btn ghost" disabled=move || busy.get() on:click=move |_| back()>{icon("chevron-left")}"Back"</button>
                     </Show>
-                    {first_run.then(|| view! { <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button> })}
+                    {first_run.then(|| view! { <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" disabled=move || busy.get() on:click=move |_| app.drawer.set(true)>{icon("menu")}</button> })}
+                </div>
+                <div class="onboard-progress" role="status">
+                    {move || pending.get().map(|label| view! { <super::ai_reply::FlowLoading label /> })}
                 </div>
                 {move || match step.get() {
                     Step::Email => view! {
                         <section class="ob-card">
                             {logo("ob-logo")}
-                            <h1>{if first_run { "Let's bring in your mail" } else { "Add an account" }}</h1>
+                            <h1 tabindex="-1">{if first_run { "Let's bring in your mail" } else { "Add an account" }}</h1>
                             <p class="ob-lead">"Gmail, Outlook, iCloud, Fastmail, or any IMAP or POP3 mailbox. We'll find the settings for you."</p>
                             <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); lookup(); } novalidate>
                                 <label class="field">
                                     <span>"Email address"</span>
-                                    <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus
+                                    <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus readonly=move || busy.get()
                                         prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) />
                                 </label>
                                 <label class="field">
@@ -372,7 +403,7 @@ pub fn Onboarding() -> impl IntoView {
                             </form>
                             <div class="divider"><span>"or connect with your provider"</span></div>
                             <div class="choice-list compact">
-                                <button class="choice" on:click=move |_| step.set(Step::GoogleGuide)>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| step.set(Step::GoogleGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Gmail or Google Workspace"</strong>
@@ -380,7 +411,7 @@ pub fn Onboarding() -> impl IntoView {
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
-                                <button class="choice" on:click=move |_| step.set(Step::MicrosoftGuide)>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| step.set(Step::MicrosoftGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Outlook or Microsoft 365"</strong>
@@ -395,10 +426,10 @@ pub fn Onboarding() -> impl IntoView {
 
                     Step::GmailChoice => view! {
                         <section class="ob-card">
-                            <h1>"Connect Gmail"</h1>
+                            <h1 tabindex="-1">"Connect Gmail"</h1>
                             <p class="ob-lead">{move || email.get()}</p>
                             <div class="choice-list">
-                                <button class="choice" on:click=move |_| step.set(Step::GoogleGuide)>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| step.set(Step::GoogleGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Google sign-in "<span class="badge">"Recommended"</span></strong>
@@ -410,7 +441,7 @@ pub fn Onboarding() -> impl IntoView {
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
-                                <button class="choice" on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
                                     <span class="choice-ic">{icon("lock")}</span>
                                     <span class="choice-text">
                                         <strong>"App password"</strong>
@@ -424,10 +455,10 @@ pub fn Onboarding() -> impl IntoView {
 
                     Step::OutlookChoice => view! {
                         <section class="ob-card">
-                            <h1>"Connect Outlook"</h1>
+                            <h1 tabindex="-1">"Connect Outlook"</h1>
                             <p class="ob-lead">{move || email.get()}</p>
                             <div class="choice-list">
-                                <button class="choice" on:click=move |_| step.set(Step::MicrosoftGuide)>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| step.set(Step::MicrosoftGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Microsoft sign-in "<span class="badge">"Recommended"</span></strong>
@@ -439,7 +470,7 @@ pub fn Onboarding() -> impl IntoView {
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
-                                <button class="choice" on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| { advanced.set(false); step.set(Step::Manual); }>
                                     <span class="choice-ic">{icon("lock")}</span>
                                     <span class="choice-text">
                                         <strong>"Password"</strong>
@@ -459,7 +490,7 @@ pub fn Onboarding() -> impl IntoView {
                             return view! {
                                 <section class="ob-card">
                                     {logo("ob-logo")}
-                                    <h1>"Connect with Google"</h1>
+                                    <h1 tabindex="-1">"Connect with Google"</h1>
                                     <p class="ob-lead">"Your Google OAuth client is already saved. Enter any Gmail or Google Workspace address to connect it."</p>
                                     <div class="saved-oauth-pill">
                                         <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg>
@@ -467,7 +498,7 @@ pub fn Onboarding() -> impl IntoView {
                                             <span>"Saved OAuth client"</span>
                                             <code>{saved_id}</code>
                                         </div>
-                                        <button type="button" class="btn ghost sm" on:click=move |_| use_saved_google.set(false)>"Change"</button>
+                                        <button type="button" class="btn ghost sm" disabled=move || busy.get() on:click=move |_| use_saved_google.set(false)>"Change"</button>
                                     </div>
                                     <form class="ob-form" on:submit=move |ev| {
                                         ev.prevent_default();
@@ -496,11 +527,11 @@ pub fn Onboarding() -> impl IntoView {
                         view! {
                         <section class="ob-card wide">
                             {has_saved.then(|| view! {
-                                <button type="button" class="btn ghost sm saved-back" on:click=move |_| use_saved_google.set(true)>
+                                <button type="button" class="btn ghost sm saved-back" disabled=move || busy.get() on:click=move |_| use_saved_google.set(true)>
                                     {icon("chevron-left")}"Use my saved Google OAuth client instead"
                                 </button>
                             })}
-                            <h1>"Create your Google OAuth client"</h1>
+                            <h1 tabindex="-1">"Create your Google OAuth client"</h1>
                             <p class="ob-lead">"Google lets you connect Gmail through your own private OAuth app. Follow these steps in the Google Cloud console, then come back to this tab. Once saved, you can reuse it for all your Google accounts."</p>
                             <ol class="guide">
                                 <li>
@@ -571,7 +602,7 @@ pub fn Onboarding() -> impl IntoView {
                             return view! {
                                 <section class="ob-card">
                                     {logo("ob-logo")}
-                                    <h1>"Connect with Microsoft"</h1>
+                                    <h1 tabindex="-1">"Connect with Microsoft"</h1>
                                     <p class="ob-lead">"Your Microsoft app registration is already saved. Enter any Outlook or Microsoft 365 address to connect it."</p>
                                     <div class="saved-oauth-pill">
                                         <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg>
@@ -579,7 +610,7 @@ pub fn Onboarding() -> impl IntoView {
                                             <span>"Saved Microsoft app"</span>
                                             <code>{saved_id}</code>
                                         </div>
-                                        <button type="button" class="btn ghost sm" on:click=move |_| use_saved_microsoft.set(false)>"Change"</button>
+                                        <button type="button" class="btn ghost sm" disabled=move || busy.get() on:click=move |_| use_saved_microsoft.set(false)>"Change"</button>
                                     </div>
                                     <form class="ob-form" on:submit=move |ev| {
                                         ev.prevent_default();
@@ -608,11 +639,11 @@ pub fn Onboarding() -> impl IntoView {
                         view! {
                         <section class="ob-card wide">
                             {has_saved.then(|| view! {
-                                <button type="button" class="btn ghost sm saved-back" on:click=move |_| use_saved_microsoft.set(true)>
+                                <button type="button" class="btn ghost sm saved-back" disabled=move || busy.get() on:click=move |_| use_saved_microsoft.set(true)>
                                     {icon("chevron-left")}"Use my saved Microsoft app instead"
                                 </button>
                             })}
-                            <h1>"Register your Microsoft app"</h1>
+                            <h1 tabindex="-1">"Register your Microsoft app"</h1>
                             <p class="ob-lead">"Outlook.com, Hotmail and Microsoft 365 connect through your own free app registration. Follow these steps in the Microsoft Entra admin center, then come back to this tab."</p>
                             <ol class="guide">
                                 <li>
@@ -668,10 +699,11 @@ pub fn Onboarding() -> impl IntoView {
 
                     Step::Manual => view! {
                         <section class="ob-card">
-                            <h1>{move || auto.get().map(|a| format!("Connect {}", provider_label(a.provider))).unwrap_or_else(|| "Connect your mailbox".into())}</h1>
+                            <h1 tabindex="-1">{move || auto.get().map(|a| format!("Connect {}", provider_label(a.provider))).unwrap_or_else(|| "Connect your mailbox".into())}</h1>
                             <p class="ob-lead">{move || email.get()}</p>
                             {move || auto.get().and_then(|a| a.note).map(|n| view! { <div class="callout">{icon("key")}<div>{n}</div></div> })}
                             <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); run_test(); } novalidate>
+                                <fieldset class="ob-connection-fields" disabled=move || busy.get()>
                                 <label class="field"><span>"Password or app password"</span>
                                     <input type="password" autocomplete="current-password" prop:value=move || password.get()
                                         on:input=move |ev| { password.set(event_target_value(&ev)); test.set(None); } /></label>
@@ -680,9 +712,9 @@ pub fn Onboarding() -> impl IntoView {
                                 </button>
                                 <Show when=move || advanced.get()>
                                     <div class="adv">
-                                        <div class="seg" role="radiogroup" aria-label="Incoming protocol">
-                                            <button type="button" role="radio" aria-checked=move || (protocol.get() == Protocol::Imap).to_string() class:on=move || protocol.get() == Protocol::Imap on:click=move |_| apply_protocol(Protocol::Imap)>"IMAP"</button>
-                                            <button type="button" role="radio" aria-checked=move || (protocol.get() == Protocol::Pop3).to_string() class:on=move || protocol.get() == Protocol::Pop3 on:click=move |_| apply_protocol(Protocol::Pop3)>"POP3"</button>
+                                        <div class="seg" role="group" aria-label="Incoming protocol">
+                                            <button type="button" aria-pressed=move || (protocol.get() == Protocol::Imap).to_string() class:on=move || protocol.get() == Protocol::Imap on:click=move |_| apply_protocol(Protocol::Imap)>"IMAP"</button>
+                                            <button type="button" aria-pressed=move || (protocol.get() == Protocol::Pop3).to_string() class:on=move || protocol.get() == Protocol::Pop3 on:click=move |_| apply_protocol(Protocol::Pop3)>"POP3"</button>
                                         </div>
                                         <ServerFields title="Incoming" form=incoming />
                                         <ServerFields title="Outgoing (SMTP)" form=outgoing />
@@ -690,6 +722,7 @@ pub fn Onboarding() -> impl IntoView {
                                             <input type="text" autocomplete="username" autocapitalize="off" spellcheck="false" prop:value=move || username.get() on:input=move |ev| username.set(event_target_value(&ev)) /></label>
                                     </div>
                                 </Show>
+                                </fieldset>
                                 {move || test.get().map(|t| {
                                     let row = |ok: bool, label: &'static str, err: Option<String>| view! {
                                         <li class:ok=ok class:bad=!ok>
@@ -715,7 +748,7 @@ pub fn Onboarding() -> impl IntoView {
                                     }
                                 }}
                                 <Show when=move || test.get().is_some_and(|t| !(t.incoming_ok && t.outgoing_ok))>
-                                    <button type="button" class="link sm" on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>"Add anyway"</button>
+                                    <button type="button" class="link sm" disabled=move || busy.get() on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>"Add anyway"</button>
                                 </Show>
                             </form>
                         </section>
@@ -726,7 +759,7 @@ pub fn Onboarding() -> impl IntoView {
                         view! {
                         <section class="ob-card">
                             <div class="ob-success">{icon("check")}</div>
-                            <h1>"You're connected"</h1>
+                            <h1 tabindex="-1">"You're connected"</h1>
                             <p class="ob-lead">"We're pulling in your recent mail now. Want a heads-up when new mail arrives?"</p>
                             {if ios_hint {
                                 view! {
@@ -744,25 +777,25 @@ pub fn Onboarding() -> impl IntoView {
                                         view! { <p class="muted">"Notifications are blocked in your browser settings. You can turn them on there later."</p> }.into_any()
                                     } else {
                                         view! { <button class="btn primary lg block" disabled=move || busy.get() on:click=move |_| {
-                                            busy.set(true);
+                                            pending.set(Some("Waiting for notification permission…"));
                                             spawn_local(async move {
                                                 match enable_push(app).await {
                                                     Ok(true) => { notify_state.set("granted".into()); app.toast_ok("Notifications enabled"); }
                                                     Ok(false) => notify_state.set(js::notif_permission()),
                                                     Err(e) => app.toast_err(e),
                                                 }
-                                                busy.set(false);
+                                                pending.set(None);
                                             });
                                         }>{icon("bell")}"Turn on notifications"</button> }.into_any()
                                     }}
-                                    <button class="btn lg block" on:click=move |_| finish()>{move || if notify_state.get() == "granted" { "Go to inbox" } else { "Not now" }}</button>
+                                    <button class="btn lg block" disabled=move || busy.get() on:click=move |_| finish()>{move || if notify_state.get() == "granted" { "Go to inbox" } else { "Not now" }}</button>
                                 }.into_any()
                             }}
                         </section>
                     }.into_any()},
                 }}
                 <Show when=move || error.get().is_some()>
-                    <p class="form-error" role="alert">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
+                    <p id="onboard-error" class="form-error" role="alert" tabindex="-1">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
                 </Show>
             </div>
         </main>

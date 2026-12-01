@@ -56,7 +56,14 @@ pub fn Root() -> impl IntoView {
     let phase = Memo::new(move |_| app.phase.get());
     view! {
         {move || match phase.get() {
-            Phase::Booting => view! { <div class="splash" aria-busy="true" aria-label="Loading WireShock">{logo("splash-logo")}</div> }.into_any(),
+            Phase::Booting => view! {
+                <div class="splash">
+                    <div class="boot-content">
+                        <span aria-hidden="true">{logo("splash-logo")}</span>
+                        <p role="status">"Opening WireShock…"</p>
+                    </div>
+                </div>
+            }.into_any(),
             Phase::SignedOut => view! { <super::auth::AuthScreen /> }.into_any(),
             Phase::Ready => view! { <Shell /> }.into_any(),
         }}
@@ -109,7 +116,15 @@ fn Shell() -> impl IntoView {
              class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
              class:resizing=move || app.resizing.get()
              style=move || app.list_width.get().map(|w| format!("--list-w:{w}px;")).unwrap_or_default()>
-            <a class="skip-link" href="#main">"Skip to content"</a>
+            <a class="skip-link" href="#main" on:click=move |ev| {
+                ev.prevent_default();
+                let target = if screen.get_untracked() == Screen::Mail && !has_open.get_untracked() { "mail-list" } else { "main" };
+                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(target))
+                    .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    el.set_tab_index(-1);
+                    let _ = el.focus();
+                }
+            }>"Skip to content"</a>
             <Sidebar />
             <div class="scrim" aria-hidden="true" on:click=move |_| app.drawer.set(false)></div>
             {move || match screen.get() {

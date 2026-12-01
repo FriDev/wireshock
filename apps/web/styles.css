@@ -290,6 +290,32 @@ code {
   height: 56px;
   animation: pulse 1.6s var(--ease) infinite;
 }
+.boot-content {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  max-inline-size: 32ch;
+  margin: 24px;
+  text-align: center;
+}
+.boot-content p {
+  margin: 0;
+}
+.boot-content button[hidden] {
+  display: none;
+}
+.boot-content button {
+  min-block-size: 44px;
+}
+.boot-delayed .boot-logo {
+  animation: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .boot-logo,
+  .splash-logo {
+    animation: none;
+  }
+}
 @keyframes pulse {
   0%,
   100% {

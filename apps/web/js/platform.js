@@ -815,3 +815,22 @@ export function initSidebarTooltips() {
   window.addEventListener("resize", hide);
   window.addEventListener("hashchange", hide);
 }
+
+// Keep the mobile composer in the visible viewport while the keyboard is open.
+export function initComposeViewport() {
+  const viewport = window.visualViewport;
+  if (!viewport || initComposeViewport.bound) return;
+  initComposeViewport.bound = true;
+  let frame = 0;
+  const update = () => {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const root = document.documentElement;
+      root.style.setProperty("--compose-viewport-height", `${viewport.height}px`);
+      root.style.setProperty("--compose-viewport-top", `${viewport.offsetTop}px`);
+    });
+  };
+  viewport.addEventListener("resize", update);
+  viewport.addEventListener("scroll", update);
+  update();
+}

@@ -64,6 +64,8 @@ extern "C" {
 extern "C" {
     #[wasm_bindgen(js_name = initSidebarTooltips)]
     pub fn init_sidebar_tooltips();
+    #[wasm_bindgen(js_name = initComposeViewport)]
+    pub fn init_compose_viewport();
     #[wasm_bindgen(js_name = passkeySupported)]
     pub fn passkey_supported() -> bool;
     #[wasm_bindgen(catch, js_name = passkeyCreate)]

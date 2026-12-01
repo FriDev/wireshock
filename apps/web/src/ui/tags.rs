@@ -60,7 +60,7 @@ pub(super) fn TagsSettings() -> impl IntoView {
     };
     view! {
         <section class="set-section">
-            <h2>"Tags"</h2>
+            <h2 tabindex="-1">"Tags"</h2>
             <Show when=move || !app.demo.get() fallback=|| view! {
                 <div class="set-card empty-card"><p>"Sign in to create tags."</p></div>
             }>
@@ -190,8 +190,11 @@ fn TagEditor(
 
 #[component]
 fn DecisionSettings(draft: RwSignal<TagSettings>, busy: RwSignal<bool>) -> impl IntoView {
-    let providers =
-        LocalResource::new(move || async { api::get::<Vec<ReplyProvider>>(PROVIDERS).await });
+    let reload_providers = RwSignal::new(0);
+    let providers = LocalResource::new(move || {
+        reload_providers.track();
+        api::get::<Vec<ReplyProvider>>(PROVIDERS)
+    });
     let selected =
         Memo::new(move |_| draft.with(|d| d.automatic.as_ref().map(|a| a.provider_id.clone())));
     let refresh = RwSignal::new(0);
@@ -232,8 +235,11 @@ fn DecisionSettings(draft: RwSignal<TagSettings>, busy: RwSignal<bool>) -> impl 
             <h3>"Automatic tagging"</h3>
             <p>"A decision model checks new inbox mail against your tag criteria. When enabled, WireShock sends the sender address, subject and a short preview to your chosen provider."</p>
             {move || match providers.get() {
-                None => view! { <p role="status">"Loading decision providers…"</p> }.into_any(),
-                Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading decision providers…" /></p> }.into_any(),
+                Some(Err(err)) => view! {
+                    <p role="alert">{err.message()}</p>
+                    <div><button type="button" class="btn sm" on:click=move |_| reload_providers.update(|n| *n += 1)>"Try again"</button></div>
+                }.into_any(),
                 Some(Ok(providers)) => {
                     let options: Vec<_> = providers.into_iter().filter_map(|provider| {
                         let kind = ManagedAiProvider::from_endpoint(&provider.endpoint)?;

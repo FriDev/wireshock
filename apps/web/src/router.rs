@@ -202,16 +202,21 @@ pub fn navigate(r: &Route) {
 
 /// Replace the current history entry (no back-stack growth).
 pub fn replace(r: &Route) {
-    let h = to_hash(r);
-    if let Some(w) = web_sys::window() {
-        if let Ok(hist) = w.history() {
-            let _ = hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&h));
-            // replaceState doesn't fire hashchange; notify manually.
-            if let Ok(ev) = web_sys::Event::new("hashchange") {
-                let _ = w.dispatch_event(&ev);
-            }
+    if replace_entry(r) {
+        // replaceState doesn't fire hashchange; notify other callers manually.
+        if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new("hashchange")) {
+            let _ = window.dispatch_event(&event);
         }
     }
+}
+
+/// Normalize the current history entry from inside the hashchange handler.
+pub(crate) fn replace_entry(r: &Route) -> bool {
+    web_sys::window()
+        .and_then(|window| window.history().ok())
+        .is_some_and(|history| {
+            history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&to_hash(r))).is_ok()
+        })
 }
 
 pub fn back() {

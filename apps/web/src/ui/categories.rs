@@ -31,7 +31,9 @@ pub(super) fn CategoriesSettings() -> impl IntoView {
         next
     });
 
+    let reload_providers = RwSignal::new(0);
     let providers = LocalResource::new(move || {
+        reload_providers.track();
         let demo = app.demo.get();
         async move {
             if demo {
@@ -122,7 +124,7 @@ pub(super) fn CategoriesSettings() -> impl IntoView {
     };
     view! {
         <section class="set-section">
-            <h2>"Inbox categories"</h2>
+            <h2 tabindex="-1">"Inbox categories"</h2>
             <Show when=move || !app.demo.get() fallback=|| view! {
                 <div class="set-card empty-card"><p>"Inbox categories are available in a signed-in mailbox."</p></div>
             }>
@@ -157,8 +159,11 @@ pub(super) fn CategoriesSettings() -> impl IntoView {
                         <h3 id="auto-categories-title">"Automatic categorization"</h3>
                         <p>"When enabled, WireShock sends the sender address, subject and a short preview of new inbox mail to your provider. Sender rules take priority."</p>
                         {move || match providers.get() {
-                            None => view! { <p role="status">"Loading AI providers…"</p> }.into_any(),
-                            Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                            None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading AI providers…" /></p> }.into_any(),
+                            Some(Err(err)) => view! {
+                    <p role="alert">{err.message()}</p>
+                    <div><button type="button" class="btn sm" on:click=move |_| reload_providers.update(|n| *n += 1)>"Try again"</button></div>
+                }.into_any(),
                             Some(Ok(providers)) => {
                                 let options = providers.into_iter().filter_map(|provider| {
                                     let kind = ManagedAiProvider::from_endpoint(&provider.endpoint)?;

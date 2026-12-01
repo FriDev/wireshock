@@ -22,6 +22,8 @@
     (function(){try{var t=localStorage.getItem("wsTheme")||"system";var d=t==="dark"||(t==="system"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.dataset.theme=d?"dark":"light";document.documentElement.dataset.density=localStorage.getItem("wsDensity")||"comfortable";}catch(e){}})();
   </script>
   <link data-trunk rel="css" href="styles.css">
+  <link data-trunk rel="css" href="flows-polish.css">
+  <link data-trunk rel="css" href="workspace-polish.css">
   <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue" data-bin="wireshock-web" data-type="main">
   <link data-trunk rel="copy-file" href="public/sw.js">
   <link data-trunk rel="copy-file" href="public/manifest.webmanifest">
@@ -136,7 +138,29 @@
 </symbol>
     </defs>
   </svg>
-  <div id="boot" class="boot" aria-hidden="true"><svg class="boot-logo"><use href="#logo"/></svg></div>
-  <noscript>WireShock needs JavaScript and WebAssembly to run.</noscript>
+  <div id="boot" class="boot">
+    <div class="boot-content">
+      <svg class="boot-logo" aria-hidden="true"><use href="#logo"/></svg>
+      <p id="boot-status" role="status">Opening WireShock…</p>
+      <button id="boot-retry" class="btn primary" type="button" hidden>Reload WireShock</button>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var boot = document.getElementById("boot");
+      var retry = document.getElementById("boot-retry");
+      retry.addEventListener("click", function () { window.location.reload(); });
+      window.setTimeout(function () {
+        if (!boot.isConnected) return;
+        boot.classList.add("boot-delayed");
+        document.getElementById("boot-status").textContent = "WireShock is taking longer than expected.";
+        retry.hidden = false;
+      }, 12000);
+    })();
+  </script>
+  <noscript>
+    <style>#boot { display: none; }</style>
+    <main class="boot"><p class="boot-content">Enable JavaScript to open WireShock.</p></main>
+  </noscript>
 </body>
 </html>

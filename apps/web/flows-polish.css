@@ -1,0 +1,404 @@
+/* Account setup, mailbox settings, and assistant surfaces. */
+.auth-card,
+.auth-card > *,
+.onboard-inner,
+.ob-form > *,
+.settings-body,
+.settings .set-card,
+.assistant-body,
+.compose-ai-controls > * {
+  min-inline-size: 0;
+}
+
+.auth-title,
+.auth-sent h1,
+.ob-card h1,
+.settings .set-section h2 {
+  line-height: 1.16;
+  text-wrap: balance;
+}
+
+.auth-sub,
+.auth-sent p,
+.ob-lead,
+.settings .set-intro {
+  overflow-wrap: anywhere;
+}
+
+.auth:not(.instance-setup) {
+  justify-content: safe center;
+  padding-inline: max(16px, var(--sal)) max(16px, var(--sar));
+}
+
+.auth-card {
+  flex: 0 0 auto;
+  border-radius: 16px;
+}
+
+.auth-logo,
+.auth-word,
+.auth-foot .i {
+  flex-shrink: 0;
+}
+
+.auth-instance {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-progress,
+.onboard-progress {
+  color: var(--text-2);
+}
+
+.auth-progress:not(:empty) {
+  margin-block-start: 14px;
+}
+
+.onboard-progress:not(:empty) {
+  max-inline-size: 520px;
+  margin: 0 auto 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--glass-strong);
+}
+
+.auth .code-input {
+  height: 52px;
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.auth .code-input::placeholder {
+  color: var(--muted);
+}
+
+.onboard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.onboard-top > .icon-btn:last-child {
+  margin-inline-start: auto;
+}
+
+.ob-card {
+  border-radius: 16px;
+}
+
+.ob-card .btn,
+.auth .btn,
+.settings .set-card .btn {
+  white-space: normal;
+  line-height: 1.25;
+}
+
+.ob-card .callout > *,
+.ob-card .choice-text,
+.settings .set-row > *,
+.assistant-panel .assistant-row > * {
+  min-inline-size: 0;
+}
+
+.ob-card .callout,
+.ob-card .choice-text,
+.settings .set-text,
+.settings .set-row > [role="alert"],
+.assistant-panel [role="alert"] {
+  overflow-wrap: anywhere;
+}
+
+.ob-card .copy-field code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.settings-body {
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
+}
+
+.settings .set-section h2 {
+  font-size: clamp(1.375rem, 2.4vw, 1.625rem);
+  margin-block-end: 16px;
+}
+
+.settings .set-section > h3,
+.settings .set-head-row > h3 {
+  font-size: 15px;
+  margin-block-start: 26px;
+}
+
+.settings .set-head-row {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.settings .set-row select {
+  max-inline-size: 100%;
+}
+
+.settings .set-row:has(> .setting-switch) {
+  flex-wrap: nowrap;
+}
+
+.setting-switch {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  min-block-size: 36px;
+}
+
+.setting-switch > label {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+}
+
+.setting-switch:focus-within .switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.settings .invite-form {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.settings .invite-form > .btn {
+  justify-self: start;
+}
+
+.settings .inbox-group-settings > .set-card {
+  margin-block-start: 0;
+}
+
+.inbox-group-settings .ai-provider-list:empty {
+  display: none;
+}
+
+.inbox-group-settings .assistant-error,
+.settings .ai-settings-card [role="alert"],
+.assistant-panel [role="alert"] {
+  color: var(--danger);
+  line-height: 1.45;
+}
+
+.assistant-head {
+  flex: none;
+}
+
+.assistant-body {
+  flex: 1;
+}
+
+.assistant-head > .i {
+  color: var(--accent-text);
+  flex: none;
+}
+
+.assistant-review {
+  background: var(--glass-subtle);
+}
+
+.assistant-section h3,
+.settings .ai-settings-card h3,
+.compose-ai-preview h4 {
+  line-height: 1.3;
+  text-wrap: pretty;
+}
+
+.compose-ai-preview,
+.compose-ai-model-panel {
+  gap: 10px;
+}
+
+.compose-ai-models > summary {
+  overflow-wrap: anywhere;
+}
+
+.compose-ai-model-results > .btn {
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.compose-ai-model-results > .btn + .btn {
+  border-block-start: 1px solid var(--border);
+}
+
+@media (max-width: 850px), (pointer: coarse) {
+  :is(.auth, .onboard, .settings, .assistant-panel, .compose-ai)
+    :is(button, a.btn, select, summary, .setting-switch) {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+    touch-action: manipulation;
+  }
+
+  :is(.auth, .onboard, .settings, .assistant-panel, .compose-ai)
+    :is(input:not([type="checkbox"]), select, textarea, [contenteditable="true"]) {
+    font-size: 16px;
+    min-inline-size: 0;
+  }
+
+  :is(.auth, .onboard, .settings, .assistant-panel, .compose-ai)
+    :is(input:not([type="checkbox"], [type="hidden"]), textarea) {
+    min-block-size: 44px;
+    touch-action: manipulation;
+  }
+
+  .auth input.code-input {
+    font-size: 22px;
+  }
+
+  .auth .auth-switch .link,
+  .auth .auth-foot .link {
+    padding-inline: 6px;
+  }
+
+  .settings .set-row > .seg {
+    display: flex;
+    max-inline-size: 100%;
+  }
+
+  .settings .set-row > .seg button {
+    flex: 1 1 auto;
+  }
+}
+
+@media (max-width: 767px) {
+  .auth-card {
+    padding: 24px 18px 20px;
+  }
+
+  .auth-brand {
+    margin-block-end: 22px;
+  }
+
+  .auth-sent-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .setup-brand {
+    padding-inline: max(20px, var(--sal)) max(20px, var(--sar));
+  }
+
+  .instance-setup .setup-content {
+    padding-inline: max(20px, var(--sal)) max(20px, var(--sar));
+  }
+
+  .ob-card {
+    padding: 22px 16px;
+  }
+
+  .ob-card h1 {
+    font-size: 25px;
+  }
+
+  .ob-card .guide li {
+    padding-inline-start: 36px;
+  }
+
+  .ob-card .copy-field {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .ob-card .copy-field code {
+    flex: 1 1 100%;
+  }
+
+  .settings-section-header {
+    position: sticky;
+    z-index: 2;
+    inset-block-start: calc(-10px - var(--sat));
+    margin: calc(-10px - var(--sat)) -16px 14px;
+    padding: calc(4px + var(--sat)) 16px 4px;
+    background: var(--surface);
+    border-block-end: 1px solid var(--border);
+  }
+
+  .settings .settings-section-header .settings-back {
+    margin: 0 0 0 -8px;
+  }
+
+  .settings .set-section h2 {
+    margin-block-end: 14px;
+  }
+
+  .settings .set-row {
+    gap: 8px 12px;
+    padding: 12px 14px;
+  }
+
+  .settings .set-row:has(> select):not(.user-row) > :is(select, .set-text) {
+    width: 100%;
+  }
+
+  .settings .set-row:has(> .seg) > :is(.seg, .set-text) {
+    width: 100%;
+  }
+
+  .settings .invite-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings .invite-form > .btn,
+  .settings .inbox-group-actions > .btn {
+    width: 100%;
+  }
+
+  .settings .acc-card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .settings .acc-id {
+    flex-basis: calc(100% - 28px);
+  }
+
+  .settings .acc-id strong,
+  .settings .acc-id span {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .settings .acc-edit {
+    padding-inline-start: 0;
+  }
+
+  .assistant-panel .assistant-body {
+    padding-inline: 16px;
+  }
+
+  .compose-ai {
+    padding-inline: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .assistant-panel {
+    inset: 0;
+    width: auto;
+    padding: var(--sat) var(--sar) var(--sab) var(--sal);
+    background: var(--surface);
+  }
+
+  .assistant-panel .assistant-head {
+    min-height: 54px;
+    padding-inline: 16px 8px;
+  }
+}
+
+.ob-connection-fields {
+  display: grid;
+  gap: 14px;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}

@@ -68,7 +68,8 @@ pub fn AuthScreen() -> impl IntoView {
     let email = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let code = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
+    let pending = RwSignal::new(None::<&'static str>);
+    let busy = Signal::derive(move || pending.get().is_some());
     let error = RwSignal::new(None::<String>);
     let dev = RwSignal::new(None::<(Option<String>, Option<String>)>);
     let invite = RwSignal::new(String::new());
@@ -96,8 +97,9 @@ pub fn AuthScreen() -> impl IntoView {
     let invite_code = move || Some(invite.get_untracked().trim().to_string()).filter(|c| !c.is_empty());
 
     let passkey_login = move |_| {
+        if busy.get_untracked() { return; }
         error.set(None);
-        busy.set(true);
+        pending.set(Some("Waiting for your passkey…"));
         spawn_local(async move {
             let res: Result<(), String> = async {
                 let opts: PasskeyOptions = api::post("/api/auth/passkey/login/options", &serde_json::json!({})).await.map_err(api_error)?;
@@ -118,7 +120,7 @@ pub fn AuthScreen() -> impl IntoView {
             if let Err(e) = res {
                 error.set(Some(e));
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
@@ -142,7 +144,7 @@ pub fn AuthScreen() -> impl IntoView {
         if !check_signup(&em) {
             return;
         }
-        busy.set(true);
+        pending.set(Some("Creating your passkey…"));
         spawn_local(async move {
             let res: Result<(), String> = async {
                 let nm = name.get_untracked().trim().to_string();
@@ -165,14 +167,19 @@ pub fn AuthScreen() -> impl IntoView {
             if let Err(e) = res {
                 error.set(Some(e));
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
     let send_email = move || {
+        if busy.get_untracked() { return; }
         error.set(None);
         let em = email.get_untracked().trim().to_string();
-        let signup = mode.get_untracked() == Mode::SignUp;
+        let requested_from = match mode.get_untracked() {
+            Mode::CodeSent => from.get_untracked(),
+            current => current,
+        };
+        let signup = requested_from == Mode::SignUp;
         if signup && !check_signup(&em) {
             return;
         }
@@ -181,7 +188,7 @@ pub fn AuthScreen() -> impl IntoView {
             js::focus_el("#auth-email");
             return;
         }
-        busy.set(true);
+        pending.set(Some("Sending a code…"));
         spawn_local(async move {
             match api::post::<_, serde_json::Value>("/api/auth/magic-link", &MagicLinkRequest { email: em, invite_code: invite_code() }).await {
                 Ok(v) => {
@@ -189,13 +196,13 @@ pub fn AuthScreen() -> impl IntoView {
                     let (l, c) = (s("dev_link"), s("dev_code"));
                     dev.set(if l.is_some() || c.is_some() { Some((l, c)) } else { None });
                     code.set(String::new());
-                    from.set(mode.get_untracked());
+                    from.set(requested_from);
                     mode.set(Mode::CodeSent);
                     js::focus_el("#auth-code");
                 }
                 Err(e) => error.set(Some(api_error(e))),
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
@@ -209,7 +216,7 @@ pub fn AuthScreen() -> impl IntoView {
             return;
         }
         error.set(None);
-        busy.set(true);
+        pending.set(Some("Signing in…"));
         let em = email.get_untracked().trim().to_string();
         spawn_local(async move {
             match api::post::<_, SessionInfo>("/api/auth/email-code/verify", &EmailCodeVerify { email: em, code: c }).await {
@@ -223,7 +230,7 @@ pub fn AuthScreen() -> impl IntoView {
                     js::focus_el("#auth-code");
                 }
             }
-            busy.set(false);
+            pending.set(None);
         });
     };
 
@@ -237,6 +244,7 @@ pub fn AuthScreen() -> impl IntoView {
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if busy.get_untracked() { return; }
         match mode.get_untracked() {
             Mode::SignUp if !methods.get_untracked().magic_link && methods.get_untracked().passkey && js::passkey_supported() => passkey_signup(),
             Mode::CodeSent => verify_code(),
@@ -245,6 +253,7 @@ pub fn AuthScreen() -> impl IntoView {
     };
 
     let switch = move |to: Mode| {
+        if busy.get_untracked() { return; }
         error.set(None);
         mode.set(to);
     };
@@ -254,8 +263,8 @@ pub fn AuthScreen() -> impl IntoView {
         .and_then(|window| window.location().origin().ok())
         .is_some_and(|origin| origin == setup_address());
 
-    let google_href = move || match invite_code() {
-        Some(c) if mode.get() == Mode::SignUp => format!("/api/auth/google/start?invite={}", api::enc(&c)),
+    let google_href = move || match invite.get().trim() {
+        c if !c.is_empty() && mode.get() == Mode::SignUp => format!("/api/auth/google/start?invite={}", api::enc(c)),
         _ => "/api/auth/google/start".to_string(),
     };
 
@@ -301,10 +310,10 @@ pub fn AuthScreen() -> impl IntoView {
                                     <span class="sr-only">"Sign-in code"</span>
                                     <input id="auth-code" class="code-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="one-time-code"
                                         maxlength="6" placeholder="000000" aria-label="6-digit sign-in code"
-                                        prop:value=move || code.get() on:input=on_code_input />
+                                        readonly=move || busy.get() prop:value=move || code.get() on:input=on_code_input />
                                 </label>
                                 <button class="btn primary lg block" type="submit" disabled=move || busy.get() || code.get().len() != 6>
-                                    {move || if busy.get() { "Signing in…" } else { "Sign in" }}
+                                    {move || if pending.get() == Some("Signing in…") { "Signing in…" } else { "Sign in" }}
                                 </button>
                             </form>
                             <Show when=move || error.get().is_some()>
@@ -318,8 +327,8 @@ pub fn AuthScreen() -> impl IntoView {
                                 </div>
                             })}
                             <div class="auth-sent-actions">
-                                <button class="link" disabled=move || busy.get() on:click=move |_| { mode.set(from.get_untracked()); send_email(); }>"Send a new code"</button>
-                                <button class="btn ghost" on:click=move |_| switch(from.get_untracked())>{icon("chevron-left")}"Use a different method"</button>
+                                <button class="link" disabled=move || busy.get() on:click=move |_| send_email()>{move || if pending.get() == Some("Sending a code…") { "Sending…" } else { "Send a new code" }}</button>
+                                <button class="btn ghost" disabled=move || busy.get() on:click=move |_| switch(from.get_untracked())>{icon("chevron-left")}"Use a different method"</button>
                             </div>
                         </div>
                     }.into_any(),
@@ -342,9 +351,9 @@ pub fn AuthScreen() -> impl IntoView {
                                 <form class="auth-form setup-form" on:submit=on_submit>
                                     {setup_code_required().then(|| view! {
                                         <label class="field">
-                                            <span>"Setup code"</span>
+                                            <span id="setup-code-label">"Setup code"</span>
                                             <input id="setup-code" type="password" autocomplete="off" spellcheck="false"
-                                                aria-describedby="setup-code-help" required
+                                                aria-labelledby="setup-code-label" aria-describedby="setup-code-help" required
                                                 prop:value=move || invite.get() on:input=move |ev| invite.set(event_target_value(&ev)) />
                                             <small id="setup-code-help">"Use the code printed in the terminal on your server."</small>
                                         </label>
@@ -366,7 +375,7 @@ pub fn AuthScreen() -> impl IntoView {
                                     </Show>
                                     <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
                                         {icon(if email_available { "mail" } else { "key" })}
-                                        {move || if busy.get() { "Continue in your browser…" } else if email_available {
+                                        {move || if busy.get() { if email_available { "Sending verification code…" } else { "Continue in your browser…" } } else if email_available {
                                             "Email me a verification code"
                                         } else { "Create administrator passkey" }}
                                     </button>
@@ -390,7 +399,7 @@ pub fn AuthScreen() -> impl IntoView {
                             {(signup && !invite.get_untracked().is_empty()).then(|| view! {
                                 <div class="callout">{icon("sparkles")}<div>"You've been invited. Finish creating your account below."</div></div>
                             })}
-                            {(!signup && methods.get().passkey).then(|| view! {
+                            {(!signup && (pk || demo.get())).then(|| view! {
                                 <button class="btn primary lg block" disabled=move || busy.get() on:click=passkey_login>{icon("key")}"Sign in with a passkey"</button>
                             })}
                             {methods.get().google.then(|| view! {
@@ -398,7 +407,7 @@ pub fn AuthScreen() -> impl IntoView {
                                     <svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg>"Continue with Google"
                                 </a>
                             })}
-                            {((!signup && methods.get().passkey) || methods.get().google).then(|| view! { <div class="divider"><span>"or"</span></div> })}
+                            {((!signup && (pk || demo.get())) || methods.get().google).then(|| view! { <div class="divider"><span>"or"</span></div> })}
                             <form class="auth-form" on:submit=on_submit novalidate>
                                 {signup.then(|| view! {
                                     <label class="field">
@@ -423,7 +432,7 @@ pub fn AuthScreen() -> impl IntoView {
                                 } else if signup && methods.get().magic_link {
                                     view! { <button class="btn primary lg block" type="submit" disabled=move || busy.get()>{icon("mail")}"Email me a code"</button> }.into_any()
                                 } else if methods.get().magic_link {
-                                    view! { <button class="btn lg block" type="submit" disabled=move || busy.get()>{icon("mail")}"Email me a sign-in code"</button> }.into_any()
+                                    view! { <button class="btn lg block" class:primary=move || !pk && !methods.get().google type="submit" disabled=move || busy.get()>{icon("mail")}{move || if pending.get() == Some("Sending a code…") { "Sending…" } else { "Email me a sign-in code" }}</button> }.into_any()
                                 } else {
                                     ().into_any()
                                 }}
@@ -437,7 +446,7 @@ pub fn AuthScreen() -> impl IntoView {
                                 view! {
                                     <p class="auth-switch">
                                         {if signup { "Already have an account? " } else if invite_only() { "Have an invite? " } else { "New here? " }}
-                                        <button class="link" on:click=move |_| switch(if signup { Mode::SignIn } else { Mode::SignUp })>
+                                        <button class="link" disabled=move || busy.get() on:click=move |_| switch(if signup { Mode::SignIn } else { Mode::SignUp })>
                                             {if signup { "Sign in" } else { "Create an account" }}
                                         </button>
                                     </p>
@@ -446,6 +455,9 @@ pub fn AuthScreen() -> impl IntoView {
                         }.into_any()
                     }
                 }}
+                <div class="auth-progress" role="status">
+                    {move || pending.get().map(|label| view! { <super::ai_reply::FlowLoading label /> })}
+                </div>
             </div>
             <Show when=move || !setup()><footer class="auth-foot">
                 <p>{icon("lock")}"Free, fast, and private. We never sell or read your mail."</p>

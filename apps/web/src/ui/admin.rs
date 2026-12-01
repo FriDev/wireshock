@@ -156,9 +156,9 @@ pub fn PlanSection() -> impl IntoView {
     });
     view! {
         <section class="set-section">
-            <h2>"Plan & usage"</h2>
+            <h2 tabindex="-1">"Plan & usage"</h2>
             {move || match app.usage.get() {
-                None if !loaded.get() => view! { <div class="set-card"><div class="set-row"><p class="muted">"Loading…"</p></div></div> }.into_any(),
+                None if !loaded.get() => view! { <div class="set-card"><div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading usage…" /></p></div></div> }.into_any(),
                 None => view! { <div class="set-card"><div class="set-row"><p class="muted">"This server doesn't report plan usage."</p></div></div> }.into_any(),
                 Some(u) => {
                     let l = u.limits;
@@ -197,11 +197,13 @@ pub fn AdminSection() -> impl IntoView {
     let invites = RwSignal::new(None::<Result<Vec<Invite>, String>>);
     let fresh = RwSignal::new(None::<String>);
     let load = move || {
+        users.set(None);
+        invites.set(None);
         spawn_local(async move {
-            users.set(Some(api::get::<Vec<AdminUser>>("/api/admin/users").await.map_err(|e| e.message())));
+            users.try_set(Some(api::get::<Vec<AdminUser>>("/api/admin/users").await.map_err(|e| e.message())));
         });
         spawn_local(async move {
-            invites.set(Some(api::get::<Vec<Invite>>("/api/admin/invites").await.map_err(|e| e.message())));
+            invites.try_set(Some(api::get::<Vec<Invite>>("/api/admin/invites").await.map_err(|e| e.message())));
         });
     };
     load();
@@ -212,6 +214,7 @@ pub fn AdminSection() -> impl IntoView {
     let busy = RwSignal::new(false);
     let create = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if busy.get_untracked() { return; }
         let n = note.get_untracked().trim().to_string();
         let e = email.get_untracked().trim().to_string();
         if !e.is_empty() && !e.contains('@') {
@@ -226,11 +229,18 @@ pub fn AdminSection() -> impl IntoView {
                     fresh.set(Some(inv.code.clone()));
                     note.set(String::new());
                     email.set(String::new());
-                    let _ = js::copy_text(&inv.url).await;
-                    app.toast_ok("Invite created — link copied");
+                    let message = match js::copy_text(&inv.url).await {
+                        Ok(_) => "Invite created. Link copied.",
+                        Err(_) => "Invite created. Use Copy link to share it.",
+                    };
+                    app.toast_ok(message);
                     invites.update(|l| {
                         if let Some(Ok(l)) = l {
-                            l.insert(0, inv);
+                            if !l.iter().any(|item| item.code == inv.code) {
+                                l.insert(0, inv);
+                            }
+                        } else {
+                            *l = Some(Ok(vec![inv]));
                         }
                     });
                 }
@@ -248,7 +258,7 @@ pub fn AdminSection() -> impl IntoView {
 
     view! {
         <section class="set-section">
-            <h2>"Administration"</h2>
+            <h2 tabindex="-1">"Administration"</h2>
             <p class="set-intro">{policy}" The policy is set by the server's configuration ("<code>"signups"</code>")."</p>
 
             <h3>"Invite someone"</h3>
@@ -265,15 +275,15 @@ pub fn AdminSection() -> impl IntoView {
                             <option value="30">"In 30 days"</option>
                             <option value="0">"Never"</option>
                         </select></label>
-                    <button class="btn primary" type="submit" disabled=move || busy.get()>{icon("user-plus")}"Create invite link"</button>
+                    <button class="btn primary" type="submit" disabled=move || busy.get()>{icon("user-plus")}{move || if busy.get() { "Creating invite…" } else { "Create invite link" }}</button>
                 </form>
             </div>
 
             <h3>"Invites"</h3>
             <div class="set-card">
                 {move || match invites.get() {
-                    None => view! { <div class="set-row"><p class="muted">"Loading…"</p></div> }.into_any(),
-                    Some(Err(e)) => view! { <div class="set-row"><p class="muted">{e}</p></div> }.into_any(),
+                    None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading invites…" /></p></div> }.into_any(),
+                    Some(Err(e)) => view! { <div class="set-row"><p role="alert">{e}</p><button type="button" class="btn sm" on:click=move |_| load()>"Try again"</button></div> }.into_any(),
                     Some(Ok(list)) if list.is_empty() => view! { <div class="set-row"><p class="muted">"No invites yet. Create one above and send the link to the person you're inviting."</p></div> }.into_any(),
                     Some(Ok(list)) => list.into_iter().map(|inv| view! { <InviteRow inv fresh invites /> }).collect_view().into_any(),
                 }}
@@ -282,8 +292,9 @@ pub fn AdminSection() -> impl IntoView {
             <h3>"Users"</h3>
             <div class="set-card">
                 {move || match users.get() {
-                    None => view! { <div class="set-row"><p class="muted">"Loading…"</p></div> }.into_any(),
-                    Some(Err(e)) => view! { <div class="set-row"><p class="muted">{e}</p></div> }.into_any(),
+                    None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading users…" /></p></div> }.into_any(),
+                    Some(Err(e)) => view! { <div class="set-row"><p role="alert">{e}</p><button type="button" class="btn sm" on:click=move |_| load()>"Try again"</button></div> }.into_any(),
+                    Some(Ok(list)) if list.is_empty() => view! { <div class="set-row"><p class="muted">"No users found."</p></div> }.into_any(),
                     Some(Ok(list)) => list.into_iter().map(|u| {
                         let meta = format!(
                             "Joined {}{} · {} passkey{}",
@@ -345,9 +356,13 @@ fn InviteRow(inv: Invite, fresh: RwSignal<Option<String>>, invites: RwSignal<Opt
                     <button class="btn sm" on:click=move |_| {
                         let u = url.clone();
                         spawn_local(async move {
-                            let _ = js::copy_text(&u).await;
-                            copied.set(true);
-                            set_timeout(move || copied.set(false), std::time::Duration::from_millis(1600));
+                            match js::copy_text(&u).await {
+                                Ok(_) => {
+                                    copied.try_set(true);
+                                    set_timeout(move || { copied.try_set(false); }, std::time::Duration::from_millis(1600));
+                                }
+                                Err(_) => app.toast_err("Could not copy the invite link."),
+                            }
                         });
                     }>{move || if copied.get() { view! { {icon("check")}"Copied" }.into_any() } else { view! { {icon("link")}"Copy link" }.into_any() }}</button>
                 }
@@ -378,9 +393,15 @@ fn InviteRow(inv: Invite, fresh: RwSignal<Option<String>>, invites: RwSignal<Opt
 fn PlanSelect(id: String, plan: Plan, users: RwSignal<Option<Result<Vec<AdminUser>, String>>>) -> impl IntoView {
     let app = app();
     let key = |p: Plan| if p == Plan::Pro { "pro" } else { "free" };
+    let selected = RwSignal::new(plan);
+    let saving = RwSignal::new(false);
     view! {
-        <select class="plan-select" aria-label="Plan" prop:value=key(plan) on:change=move |ev| {
+        <select class="plan-select" aria-label="Plan" aria-busy=move || saving.get().to_string()
+            prop:value=move || key(selected.get()) disabled=move || saving.get() on:change=move |ev| {
+            if saving.get_untracked() { return; }
             let p = if event_target_value(&ev) == "pro" { Plan::Pro } else { Plan::Free };
+            saving.set(true);
+            selected.set(p);
             let id = id.clone();
             spawn_local(async move {
                 match api::send::<_, AdminUser>("PATCH", &format!("/api/admin/users/{}", enc(&id)), &UpdateUser { plan: Some(p) }).await {
@@ -391,8 +412,12 @@ fn PlanSelect(id: String, plan: Plan, users: RwSignal<Option<Result<Vec<AdminUse
                             spawn_local(sync::refresh_usage(app));
                         }
                     }
-                    Err(e) => app.toast_err(e.message()),
+                    Err(e) => {
+                        selected.try_set(plan);
+                        app.toast_err(e.message());
+                    }
                 }
+                saving.try_set(false);
             });
         }>
             <option value="free">"Free"</option>

@@ -296,6 +296,7 @@ fn apply_signature_to_editor(el: &web_sys::HtmlDivElement, sig_raw: Option<&str>
 
 #[component]
 pub fn Compose(init: ComposeInit) -> impl IntoView {
+    js::init_compose_viewport();
     let app = app();
     let accounts = app.accounts.get_untracked();
     let default_acc = init
@@ -336,6 +337,15 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let ai_open = RwSignal::new(false);
     let ai_mounted = RwSignal::new(false);
     let fullscreen = RwSignal::new(false);
+    let panel = NodeRef::<html::Div>::new();
+    let phone_layout = || web_sys::window()
+        .and_then(|w| w.match_media("(max-width: 767px)").ok().flatten())
+        .is_some_and(|query| query.matches());
+    let phone = RwSignal::new(phone_layout());
+    let resize = window_event_listener(leptos::ev::resize, move |_| phone.set(phone_layout()));
+    on_cleanup(move || resize.remove());
+    let modal = Memo::new(move |_| fullscreen.get() || phone.get());
+    super::overlays::restore_focus_on_cleanup();
     let ai_toggle = NodeRef::<html::Button>::new();
     let reply_to_id = init.reply_to_id;
     let forward_of_id = init.forward_of_id;
@@ -423,8 +433,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         spawn_local(async move {
             sync::draft_put(&d).await;
             sync::refresh_local_drafts_count(app).await;
-            if status.get_untracked() != DraftStatus::Synced {
-                status.set(DraftStatus::SavedLocal);
+            if status.try_get_untracked().is_some_and(|current| current != DraftStatus::Synced) {
+                status.try_set(DraftStatus::SavedLocal);
             }
         });
     };
@@ -459,20 +469,20 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         let local_id = draft_id.get_value();
         spawn_local(async move {
             let res = sync::save_server_draft(app, req).await;
-            syncing_draft.set_value(false);
+            syncing_draft.try_set_value(false);
             match res {
                 Ok(msg) => {
-                    server_draft_id.set(Some(msg.id));
+                    server_draft_id.try_set(Some(msg.id));
                     // Remove redundant local-only draft once synced to server Drafts.
                     sync::draft_delete(&local_id).await;
                     sync::refresh_local_drafts_count(app).await;
-                    status.set(DraftStatus::Synced);
+                    status.try_set(DraftStatus::Synced);
                     if toast_on_done {
                         app.toast("Draft saved to Drafts folder");
                     }
                 }
                 Err(_) => {
-                    status.set(DraftStatus::SavedLocal);
+                    status.try_set(DraftStatus::SavedLocal);
                     if toast_on_done {
                         app.toast("Draft saved on this device");
                     }
@@ -704,6 +714,11 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let fmt = move |cmd: &'static str| {
         move |ev: leptos::ev::MouseEvent| {
             ev.prevent_default();
+            if cmd != "createLink" {
+                if let Some(el) = editor.get_untracked() {
+                    let _ = el.focus();
+                }
+            }
             if cmd == "createLink" {
                 link_url.set(String::new());
                 link_open.update(|o| *o = !*o);
@@ -742,6 +757,9 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     };
 
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.is_composing() {
+            return;
+        }
         if (ev.meta_key() || ev.ctrl_key()) && ev.key() == "Enter" {
             ev.prevent_default();
             if !ai_open.get_untracked() {
@@ -764,6 +782,10 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                 fullscreen.set(false);
             } else {
                 close(true);
+            }
+        } else if modal.get_untracked() && !app.compose_minimized.get_untracked() {
+            if let Some(panel) = panel.get_untracked() {
+                super::overlays::trap_tab(&ev, &panel);
             }
         }
     };
@@ -797,8 +819,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <button class="icon-btn sm" aria-label="Close and save draft" title="Close" on:click=move |_| close(true)>{icon("x")}</button>
                 </div>
             </Show>
-            <div class="compose" class:fullscreen=move || fullscreen.get() class:hidden=move || minimized.get() class:dragging=move || dragging.get()
-                 role="dialog" aria-modal="true" aria-label=title
+            <div class="compose" node_ref=panel class:fullscreen=move || fullscreen.get() class:hidden=move || minimized.get() class:dragging=move || dragging.get()
+                 role="dialog" aria-modal=move || modal.get().to_string() aria-label=title
                  on:dragover=on_dragover on:dragleave=on_dragleave on:drop=on_drop>
                 <Show when=move || dragging.get()>
                     <div class="compose-dropzone" aria-hidden="true">
@@ -806,16 +828,18 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     </div>
                 </Show>
                 <header class="compose-head">
-                    <button class="btn ghost only-mobile" on:click=move |_| close(true)>"Cancel"</button>
-                    <h2>{title}</h2>
-                    <span class="saved" aria-live="polite">
+                    <button type="button" class="btn ghost only-mobile" aria-label="Close and keep draft" on:click=move |_| close(true)>"Close"</button>
+                    <div class="compose-heading">
+                        <h2>{title}</h2>
+                        <span class="saved" role="status">
                         {move || match status.get() {
                             DraftStatus::Idle => "",
                             DraftStatus::Saving => "Saving…",
                             DraftStatus::SavedLocal => "Saved on device",
                             DraftStatus::Synced => "Draft synced",
                         }}
-                    </span>
+                        </span>
+                    </div>
                     <button type="button" class="icon-btn sm hide-mobile compose-fullscreen-toggle"
                         aria-label="Fullscreen composer" title="Fullscreen composer"
                         aria-pressed=move || fullscreen.get().to_string()
@@ -824,7 +848,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     </button>
                     <button class="icon-btn sm hide-mobile" aria-label="Minimize draft" title="Minimize" on:click=move |_| minimized.set(true)>{icon("minimize")}</button>
                     <button class="icon-btn sm hide-mobile" aria-label="Close and keep draft" title="Close & save draft (Esc)" on:click=move |_| close(true)>{icon("x")}</button>
-                    <button class="btn primary sm only-mobile" on:click=move |_| do_send(None)>{icon("send")}"Send"</button>
+                    <button type="button" class="btn primary sm only-mobile" disabled={move || attaching.get() > 0} on:click=move |_| do_send(None)>{icon("send")}"Send"</button>
                 </header>
                 <div class="compose-fields">
                     {multi.then(|| view! {
@@ -915,13 +939,13 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                 </Show>
                 <footer class="compose-foot">
                     <div class="fmt" role="toolbar" aria-label="Formatting">
-                        <button type="button" class="icon-btn sm" aria-label="Bold" title="Bold (Ctrl+B)" on:mousedown=fmt("bold")>{icon("bold")}</button>
-                        <button type="button" class="icon-btn sm" aria-label="Italic" title="Italic (Ctrl+I)" on:mousedown=fmt("italic")>{icon("italic")}</button>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Underline" title="Underline (Ctrl+U)" on:mousedown=fmt("underline")>{icon("underline")}</button>
-                        <button type="button" class="icon-btn sm" aria-label="Bulleted list" title="Bulleted list" on:mousedown=fmt("insertUnorderedList")>{icon("list")}</button>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Quote" title="Quote" on:mousedown=fmt("blockquote")>{icon("quote")}</button>
+                        <button type="button" class="icon-btn sm" aria-label="Bold" title="Bold (Ctrl+B)" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("bold")>{icon("bold")}</button>
+                        <button type="button" class="icon-btn sm" aria-label="Italic" title="Italic (Ctrl+I)" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("italic")>{icon("italic")}</button>
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Underline" title="Underline (Ctrl+U)" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("underline")>{icon("underline")}</button>
+                        <button type="button" class="icon-btn sm" aria-label="Bulleted list" title="Bulleted list" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("insertUnorderedList")>{icon("list")}</button>
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Quote" title="Quote" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("blockquote")>{icon("quote")}</button>
                         <div class="pop-anchor">
-                            <button type="button" class="icon-btn sm" class:active=move || link_open.get() aria-label="Insert link" title="Insert link" on:mousedown=fmt("createLink")>{icon("link")}</button>
+                            <button type="button" class="icon-btn sm" class:active=move || link_open.get() aria-label="Insert link" title="Insert link" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("createLink")>{icon("link")}</button>
                             <Show when=move || link_open.get()>
                                 <form class="menu link-pop" on:submit=insert_link>
                                     <input type="text" placeholder="https://example.com" aria-label="Link URL" autofocus
@@ -931,10 +955,10 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                                 </form>
                             </Show>
                         </div>
-                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Clear formatting" title="Clear formatting" on:mousedown=fmt("removeFormat")>{icon("eraser")}</button>
+                        <button type="button" class="icon-btn sm hide-mobile" aria-label="Clear formatting" title="Clear formatting" on:mousedown=move |ev| ev.prevent_default() on:click=fmt("removeFormat")>{icon("eraser")}</button>
                         <label class="icon-btn sm" aria-label="Attach files" title="Attach files (or drag & drop)">
                             {icon("paperclip")}
-                            <input type="file" multiple class="sr-only" on:change=on_files />
+                            <input type="file" multiple class="sr-only" aria-label="Attach files" on:change=on_files />
                         </label>
                         <div class="pop-anchor">
                             <button type="button" class="icon-btn sm" class:active=move || active_sig_acc.get().is_some()
@@ -993,8 +1017,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <div class="send-group">
                         <button type="button" class="icon-btn sm" aria-label="Discard draft" title="Discard draft" on:click=move |_| close(false)>{icon("trash")}</button>
                         <div class="split">
-                            <button class="btn primary send-btn hide-mobile" on:click=move |_| do_send(None) title="Send (Ctrl+Enter)">{icon("send")}"Send"</button>
-                            <button class="btn primary split-more" aria-label="Schedule send" aria-haspopup="menu" aria-expanded=move || schedule_open.get().to_string()
+                            <button class="btn primary send-btn hide-mobile" disabled={move || attaching.get() > 0} on:click=move |_| do_send(None) title="Send (Ctrl+Enter)">{icon("send")}"Send"</button>
+                            <button class="btn primary split-more" disabled={move || attaching.get() > 0} aria-label="Schedule send" aria-haspopup="menu" aria-expanded=move || schedule_open.get().to_string()
                                 on:click=move |_| schedule_open.update(|s| *s = !*s)>{icon("schedule")}</button>
                             <Show when=move || schedule_open.get()>
                                 <div class="menu schedule-menu" role="menu">

@@ -32,26 +32,60 @@ fn close(app: App) {
     app.overlay.set(Overlay::None);
 }
 
+/// Restore focus after an overlay closes if its opener still exists.
+pub(super) fn restore_focus_on_cleanup() {
+    let previous = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+    let previous = StoredValue::new_local(previous);
+    on_cleanup(move || {
+        if let Some(Some(element)) = previous.try_get_value() {
+            if element.is_connected() {
+                let _ = element.focus();
+            }
+        }
+    });
+}
+
+/// Cycle only through currently visible controls within a modal.
+pub(super) fn trap_tab(ev: &web_sys::KeyboardEvent, panel: &web_sys::HtmlElement) {
+    if ev.key() != "Tab" {
+        return;
+    }
+    let Ok(nodes) = panel.query_selector_all(
+        "a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [contenteditable=true], [tabindex]:not([tabindex='-1'])",
+    ) else { return };
+    let controls = (0..nodes.length())
+        .filter_map(|i| nodes.item(i)?.dyn_into::<web_sys::HtmlElement>().ok())
+        .filter(|el| el.offset_width() > 0 && el.offset_height() > 0)
+        .collect::<Vec<_>>();
+    let (Some(first), Some(last)) = (controls.first(), controls.last()) else {
+        ev.prevent_default();
+        return;
+    };
+    let current = panel.owner_document().and_then(|d| d.active_element());
+    let outside = current.as_ref().is_none_or(|el| !panel.contains(Some(el)));
+    if ev.shift_key() {
+        if outside || current.as_ref().is_some_and(|el| first.is_same_node(Some(el))) {
+            ev.prevent_default();
+            let _ = last.focus();
+        }
+    } else if outside || current.as_ref().is_some_and(|el| last.is_same_node(Some(el))) {
+        ev.prevent_default();
+        let _ = first.focus();
+    }
+}
+
 #[component]
 fn Dialog(title: &'static str, children: Children) -> impl IntoView {
     let app = app();
     let panel = NodeRef::<html::Div>::new();
-    // Focus the first focusable element; restore focus on close.
-    let prev = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
-    let prev = StoredValue::new_local(prev);
+    restore_focus_on_cleanup();
     Effect::new(move |_| {
         if let Some(p) = panel.get() {
-            if let Ok(Some(el)) = p.query_selector("input, select, textarea, button:not(.dialog-x), [href]") {
-                if let Ok(h) = el.dyn_into::<web_sys::HtmlElement>() {
-                    let _ = h.focus();
-                }
-            }
-        }
-    });
-    on_cleanup(move || {
-        if let Some(Some(el)) = prev.try_get_value() {
-            if let Ok(h) = el.dyn_into::<web_sys::HtmlElement>() {
-                let _ = h.focus();
+            let initial = p.query_selector("input:not([type=hidden]), select, textarea, .dialog-body button, .dialog-body [href]").ok().flatten()
+                .or_else(|| p.query_selector(".dialog-x").ok().flatten());
+            if let Some(el) = initial.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = el.focus();
             }
         }
     });
@@ -59,6 +93,8 @@ fn Dialog(title: &'static str, children: Children) -> impl IntoView {
         if ev.key() == "Escape" {
             ev.stop_propagation();
             close(app);
+        } else if let Some(panel) = panel.get_untracked() {
+            trap_tab(&ev, &panel);
         }
     };
     view! {
@@ -290,6 +326,7 @@ fn Palette() -> impl IntoView {
     let q = RwSignal::new(String::new());
     let sel = RwSignal::new(0usize);
     let input = NodeRef::<html::Input>::new();
+    restore_focus_on_cleanup();
     Effect::new(move |_| {
         if let Some(i) = input.get() {
             let _ = i.focus();
@@ -394,6 +431,9 @@ fn Palette() -> impl IntoView {
         }
     };
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        if ev.is_composing() {
+            return;
+        }
         let n = filtered.with_untracked(|f| f.len()).max(1);
         match ev.key().as_str() {
             "ArrowDown" => {
@@ -408,7 +448,11 @@ fn Palette() -> impl IntoView {
                 ev.prevent_default();
                 run(sel.get_untracked());
             }
-            "Escape" => close(app),
+            "Escape" => {
+                ev.stop_propagation();
+                close(app);
+            }
+            "Tab" => ev.prevent_default(),
             _ => {}
         }
     };
@@ -419,16 +463,18 @@ fn Palette() -> impl IntoView {
                     {icon("command")}
                     <input node_ref=input type="text" placeholder="Type a command, or search mail…" aria-label="Command"
                         role="combobox" aria-expanded="true" aria-controls="palette-list"
+                        aria-activedescendant=move || if filtered.with(|f| f.is_empty()) { "palette-search-mail".into() } else { format!("palette-option-{}", sel.get()) }
                         on:input=move |ev| { q.set(event_target_value(&ev)); sel.set(0); } on:keydown=on_key />
                 </div>
                 <ul class="palette-list" id="palette-list" role="listbox">
                     {move || {
                         let f = filtered.get();
                         if f.is_empty() {
-                            return view! { <li class="palette-empty">{icon("search")}{format!("Search mail for “{}”", q.get())}</li> }.into_any();
+                            return view! { <li class="palette-empty" id="palette-search-mail" role="option" aria-selected="true"
+                                on:click=move |_| run(0)>{icon("search")}{format!("Search mail for “{}”", q.get())}</li> }.into_any();
                         }
                         f.into_iter().enumerate().map(|(i, c)| view! {
-                            <li role="option" aria-selected=move || (sel.get() == i).to_string() class:sel=move || sel.get() == i
+                            <li id=format!("palette-option-{i}") role="option" aria-selected=move || (sel.get() == i).to_string() class:sel=move || sel.get() == i
                                 on:mousemove=move |_| sel.set(i) on:click=move |_| run(i)>
                                 {match c.color.clone() { Some(col) => dot(col).into_any(), None => icon(c.icon).into_any() }}
                                 <span>{c.label.clone()}</span>

@@ -44,7 +44,7 @@ enum DraftAction {
 }
 
 #[component]
-fn DraftLoading(label: &'static str) -> impl IntoView {
+pub(super) fn FlowLoading(label: &'static str) -> impl IntoView {
     view! {
         <span class="ai-draft-loading">
             <span class="ai-draft-spinner" aria-hidden="true"></span>
@@ -196,12 +196,12 @@ pub(super) fn DraftAssistant(
                         DraftAction::Regenerate => "Regenerating draft…",
                         DraftAction::Revise => "Revising draft…",
                     };
-                    view! { <DraftLoading label /> }
+                    view! { <FlowLoading label /> }
                 })}
             </div>
             <Show when=move || editing_setup.get()>
                 {move || match providers.get() {
-                    None => view! { <p role="status"><DraftLoading label="Loading AI providers…" /></p> }.into_any(),
+                    None => view! { <p role="status"><FlowLoading label="Loading AI providers…" /></p> }.into_any(),
                     Some(Err(err)) => view! { <p role="alert">{err.message()}</p>
                         <button type="button" class="btn sm" on:click=move |_| provider_attempt.update(|n| *n += 1)>"Retry"</button>
                     }.into_any(),
@@ -355,7 +355,7 @@ pub(super) fn AiSettings() -> impl IntoView {
     });
     view! {
         <section class="set-section">
-            <h2>"AI"</h2>
+            <h2 tabindex="-1">"AI"</h2>
             <Show when=move || !app.demo.get() fallback=|| view! { <div class="set-card empty-card"><p>"AI settings are available in a signed-in mailbox."</p></div> }>
                 <section class="set-card ai-settings-card" aria-labelledby="ai-providers-title">
                     <div class="assistant-row ai-settings-heading">
@@ -364,7 +364,7 @@ pub(super) fn AiSettings() -> impl IntoView {
                             on:click=move |_| editing.set(Some(ProviderEditor::Add))>"Add provider"</button>
                     </div>
                     {move || match providers.get() {
-                        None => view! { <p role="status">"Loading providers…"</p> }.into_any(),
+                        None => view! { <p role="status"><FlowLoading label="Loading providers…" /></p> }.into_any(),
                         Some(Err(err)) => view! {
                             <p role="alert">{err.message()}</p>
                             <button type="button" class="btn sm" on:click=move |_| refresh.update(|n| *n += 1)>"Retry"</button>
@@ -427,7 +427,7 @@ fn ReplyPromptSettings() -> impl IntoView {
         <section class="set-card ai-settings-card" aria-labelledby="reply-prompt-label">
             <h3 id="reply-prompt-label">"Reply instructions"</h3>
             {move || match resource.get() {
-                None => view! { <p role="status">"Loading reply instructions…"</p> }.into_any(),
+                None => view! { <p role="status"><FlowLoading label="Loading reply instructions…" /></p> }.into_any(),
                 Some(Err(err)) => view! {
                     <p role="alert">{err.message()}</p>
                     <button type="button" class="btn sm" on:click=move |_| refresh.update(|n| *n += 1)>"Retry"</button>
@@ -535,7 +535,7 @@ pub(super) fn ModelPicker(
                             view! {
                                 <p role="status">
                                     {if loading {
-                                        view! { <DraftLoading label="Loading models…" /> }.into_any()
+                                        view! { <FlowLoading label="Loading models…" /> }.into_any()
                                     } else { text.into_any() }}
                                 </p>
                                 <input id="ai-reply-model" type="text" maxlength="200" autocomplete="off" spellcheck="false"
@@ -790,7 +790,7 @@ fn ProviderForm(
             </Show>
             </Show>
             <div class="assistant-row">
-                <button type="submit" class="btn primary sm" disabled=move || busy.get()>{if is_edit { "Save provider" } else { "Connect provider" }}</button>
+                <button type="submit" class="btn primary sm" disabled=move || busy.get()>{move || if busy.get() { "Working…" } else if is_edit { "Save provider" } else { "Connect provider" }}</button>
                 <button type="button" class="btn ghost sm" disabled=move || busy.get()
                     on:click=move |_| on_cancel.run(())>"Cancel"</button>
                 {is_edit.then(|| view! {

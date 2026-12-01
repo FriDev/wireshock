@@ -238,7 +238,7 @@ pub fn Reader() -> impl IntoView {
         _ => None,
     });
     view! {
-        <section class="pane reader-pane" aria-label="Reader" id="main">
+        <section class="pane reader-pane" aria-label="Reader" id="main" tabindex="-1">
             {move || match open.get() {
                 Some(id) => view! { <Conversation id /> }.into_any(),
                 None => view! { <ReaderEmpty /> }.into_any(),
@@ -266,20 +266,33 @@ fn ReaderEmpty() -> impl IntoView {
 #[component]
 fn Conversation(id: MessageId) -> impl IntoView {
     let app = app();
-    let fetched_missing = RwSignal::new(false);
-    // Make sure the open message exists locally (e.g. opened from a push link).
-    if app.messages.with_untracked(|m| !m.contains_key(&id)) {
+    let fetch_error = RwSignal::new(None::<crate::api::ApiErr>);
+    let alive = StoredValue::new(true);
+    on_cleanup(move || alive.set_value(false));
+    // A notification or deep link can open a conversation outside the local cache.
+    let fetch_head = move || {
+        fetch_error.set(None);
         let req_epoch = sync::action_epoch();
         spawn_local(async move {
-            if let Ok(d) = sync::load_body(app, id).await {
-                if !sync::is_stale_for_page(app, d.summary.id, req_epoch) {
-                    app.messages.update(|m| {
-                        m.insert(d.summary.id, d.summary.clone());
+            let result = sync::load_body(app, id).await;
+            if alive.try_get_value() != Some(true) {
+                return;
+            }
+            match result {
+                Ok(detail) if !sync::is_stale_for_page(app, id, req_epoch) => {
+                    app.messages.update(|messages| {
+                        messages.insert(id, detail.summary);
                     });
                 }
+                Ok(_) => fetch_error.set(Some(crate::api::ApiErr::Http {
+                    status: 404, code: String::new(), message: String::new(),
+                })),
+                Err(error) => fetch_error.set(Some(error)),
             }
-            fetched_missing.set(true);
         });
+    };
+    if app.messages.with_untracked(|m| !m.contains_key(&id)) {
+        fetch_head();
     }
     let head = Memo::new(move |_| app.messages.with(|m| m.get(&id).cloned()));
     let thread = Memo::new(move |_| {
@@ -336,9 +349,6 @@ fn Conversation(id: MessageId) -> impl IntoView {
     });
     // Track component liveness so rapid `e` / `j` / `k` navigation skips
     // redundant thread fetches and avoids touching disposed signals.
-    let alive = StoredValue::new(true);
-    on_cleanup(move || alive.set_value(false));
-
     // Load the whole thread + mark read once per open.
     Effect::new(move |done: Option<bool>| {
         if done == Some(true) {
@@ -475,8 +485,35 @@ fn Conversation(id: MessageId) -> impl IntoView {
 
     view! {
         <Show when=move || head.get().is_some() fallback=move || view! {
-            <div class="reader-loading">
-                {move || if fetched_missing.get() { view!{ <p>"This message isn't available. It may have been moved or deleted."</p> }.into_any() } else { view!{ <div class="skeleton-lines"><span></span><span></span><span></span></div> }.into_any() }}
+            <div class="reader">
+                <div class="reader-bar">
+                    <button type="button" class="btn ghost" on:click=back>{icon("chevron-left")}"Back to list"</button>
+                </div>
+                <div class="reader-loading">
+                    {move || match fetch_error.get() {
+                        None => view! {
+                            <div class="skeleton-lines" role="status">
+                                <span class="sr-only">"Loading conversation…"</span>
+                                <span aria-hidden="true"></span><span aria-hidden="true"></span><span class="short" aria-hidden="true"></span>
+                            </div>
+                        }.into_any(),
+                        Some(crate::api::ApiErr::Http { status: 404 | 410, .. }) => view! {
+                            <div class="reader-load-error" role="status">
+                                {icon("mail")}
+                                <h2>"Message unavailable"</h2>
+                                <p>"It may have moved or been deleted."</p>
+                            </div>
+                        }.into_any(),
+                        Some(error) => view! {
+                            <div class="reader-load-error" role="status">
+                                {icon("cloud-off")}
+                                <h2>"Couldn't open this conversation"</h2>
+                                <p>{if error.is_offline() { "Check your connection and try again.".into() } else { error.message() }}</p>
+                                <button type="button" class="btn" on:click=move |_| fetch_head()>"Try again"</button>
+                            </div>
+                        }.into_any(),
+                    }}
+                </div>
             </div>
         }>
             <div class="reader">
@@ -655,11 +692,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     </div>
                 </div>
                 <nav class="mobile-actions only-mobile" aria-label="Quick actions">
-                    <button aria-label="Trash" on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}<span>"Trash"</span></button>
+                    <button aria-label=move || if in_trash.get() { "Delete forever" } else { "Trash" } on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}<span>{move || if in_trash.get() { "Delete" } else { "Trash" }}</span></button>
                     <button aria-label="Reply" class="primary" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}<span>"Reply"</span></button>
                     <button aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}<span>"All"</span></button>
                     <button aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}<span>"Forward"</span></button>
-                    <button aria-label="Archive" on:click=move |_| act_on_open(app, if in_archived.get_untracked() { MessageAction::NotSpam } else { MessageAction::Archive })>{icon(if in_archived.get_untracked() { "inbox" } else { "archive" })}<span>{if in_archived.get_untracked() { "Inbox" } else { "Archive" }}</span></button>
+                    <button aria-label=move || if in_archived.get() { "Move to Inbox" } else { "Archive" } on:click=move |_| act_on_open(app, if in_archived.get_untracked() { MessageAction::NotSpam } else { MessageAction::Archive })>{move || icon(if in_archived.get() { "inbox" } else { "archive" })}<span>{move || if in_archived.get() { "Inbox" } else { "Archive" }}</span></button>
                 </nav>
             </div>
         </Show>
@@ -819,14 +856,14 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
             {move || {
                 if let Some(e) = error.get() {
                     return view! {
-                        <div class="body-error">
+                        <div class="body-error" role="status">
                             {icon("cloud-off")}<span>{e}</span>
                             <button class="btn sm" on:click=move |_| load()>"Try again"</button>
                         </div>
                     }.into_any();
                 }
                 let Some(d) = detail.get() else {
-                    return view! { <div class="skeleton-lines"><span></span><span></span><span></span><span class="short"></span></div> }.into_any();
+                    return view! { <div class="skeleton-lines" role="status"><span class="sr-only">"Loading message…"</span><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><span class="short" aria-hidden="true"></span></div> }.into_any();
                 };
                 let atts: Vec<Attachment> = d.attachments.iter().filter(|a| !a.inline || a.content_id.is_none()).cloned().collect();
                 let has_ics = d.invite.is_some()

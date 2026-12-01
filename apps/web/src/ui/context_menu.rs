@@ -9,6 +9,7 @@ use crate::sync;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
 use wireshock_types::*;
 
 fn clamp_pos(x: f64, y: f64, menu_w: f64, menu_h: f64) -> (f64, f64) {
@@ -46,6 +47,7 @@ pub fn ContextMenuHost() -> impl IntoView {
 fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
     let app = app();
     let menu_ref = NodeRef::<html::Div>::new();
+    super::overlays::restore_focus_on_cleanup();
     let (raw_x, raw_y) = match &menu {
         ContextMenu::Message { x, y, .. } | ContextMenu::Sidebar { x, y, .. } => (*x, *y),
     };
@@ -58,14 +60,54 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
     let pos = RwSignal::new(clamp_pos(raw_x, raw_y, 248.0, est_h));
     Effect::new(move |_| {
         if let Some(el) = menu_ref.get() {
-            let rect = el.get_bounding_client_rect();
-            if rect.width() > 0.0 && rect.height() > 0.0 {
-                pos.set(clamp_pos(raw_x, raw_y, rect.width(), rect.height()));
+            let width = f64::from(el.offset_width());
+            let height = f64::from(el.offset_height());
+            if width > 0.0 && height > 0.0 {
+                pos.set(clamp_pos(raw_x, raw_y, width, height));
+            }
+            if let Some(item) = el.query_selector("button:not(:disabled)").ok().flatten()
+                .and_then(|item| item.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = item.focus();
             }
         }
     });
 
     let close = move || app.context_menu.set(None);
+
+    let on_key = move |ev: leptos::ev::KeyboardEvent| {
+        let key = ev.key();
+        if key == "Escape" {
+            ev.prevent_default();
+            ev.stop_propagation();
+            close();
+            return;
+        }
+        let Some(el) = menu_ref.get_untracked() else { return };
+        if key == "Tab" {
+            super::overlays::trap_tab(&ev, &el);
+            return;
+        }
+        if !matches!(key.as_str(), "ArrowDown" | "ArrowUp" | "Home" | "End") {
+            return;
+        }
+        let Ok(nodes) = el.query_selector_all("button:not(:disabled), input:not(:disabled)") else { return };
+        let count = nodes.length();
+        if count == 0 {
+            return;
+        }
+        let active = el.owner_document().and_then(|d| d.active_element());
+        let index = (0..count).find(|&i| nodes.item(i).is_some_and(|n| n.is_same_node(active.as_deref())));
+        let next = match key.as_str() {
+            "End" => count - 1,
+            "ArrowDown" => index.map_or(0, |i| (i + 1) % count),
+            "ArrowUp" => index.map_or(count - 1, |i| (i + count - 1) % count),
+            _ => 0,
+        };
+        ev.prevent_default();
+        if let Some(item) = nodes.item(next).and_then(|item| item.dyn_into::<web_sys::HtmlElement>().ok()) {
+            let _ = item.focus();
+        }
+    };
 
     view! {
         <div class="ctx-backdrop"
@@ -83,6 +125,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                  style:left=move || format!("{}px", pos.get().0)
                  style:top=move || format!("{}px", pos.get().1)
                  on:click=move |ev| ev.stop_propagation()
+                 on:keydown=on_key
                  on:contextmenu=move |ev| ev.prevent_default()>
                 {match menu {
                     ContextMenu::Message {

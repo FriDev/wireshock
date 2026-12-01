@@ -54,6 +54,12 @@ const headers = `/*
 /styles-*
   Cache-Control: public, max-age=31536000, immutable
 
+/flows-polish-*
+  Cache-Control: public, max-age=31536000, immutable
+
+/workspace-polish-*
+  Cache-Control: public, max-age=31536000, immutable
+
 /snippets/*
   Cache-Control: no-cache
 `;

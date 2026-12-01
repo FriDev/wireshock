@@ -24,6 +24,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
 import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -262,6 +263,7 @@ public final class MainActivity extends Activity {
         content.addView(logo, new LinearLayout.LayoutParams(dp(60), dp(60)));
         TextView title = text(change ? "Connect to a server" : "Welcome to WireShock", 32, ink);
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
         add(content, title, 24);
         add(content, text("Use your WireShock account or connect to your own server.", 16, muted), 10);
 
@@ -276,18 +278,31 @@ public final class MainActivity extends Activity {
         address.setContentDescription("Self-hosted server URL");
         address.setSingleLine();
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setImeOptions(EditorInfo.IME_ACTION_GO);
+        address.setMinHeight(dp(48));
         if (change && !WireShock.HOSTED.equals(origin)) address.setText(origin);
         add(content, address, 6);
         TextView message = text("", 14, muted);
         message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         Button custom = button("Connect to server", false);
+        address.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_GO) return false;
+            if (custom.isEnabled()) custom.performClick();
+            return true;
+        });
         custom.setOnClickListener(view -> {
             String raw = address.getText().toString().trim();
             String candidate = WireShock.origin(raw);
             if (candidate.isEmpty() || !raw.matches("(?i)https://[^/?#]+/?")) {
-                message.setText("Enter the HTTPS address of your WireShock server.");
+                address.requestFocus();
+                address.setError("Enter the HTTPS address of your WireShock server.");
                 return;
             }
+            address.setError(null);
+            ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                .hideSoftInputFromWindow(address.getWindowToken(), 0);
+            address.setEnabled(false);
+            hosted.setEnabled(false);
             custom.setEnabled(false);
             message.setText("Checking server…");
             verifier.execute(() -> {
@@ -302,6 +317,8 @@ public final class MainActivity extends Activity {
                 boolean reachable = valid;
                 runOnUiThread(() -> {
                     if (isDestroyed() || screen != currentScreen) return;
+                    address.setEnabled(true);
+                    hosted.setEnabled(true);
                     custom.setEnabled(true);
                     if (reachable) connect(candidate);
                     else message.setText("Couldn’t reach WireShock at this address. Check the URL and try again.");

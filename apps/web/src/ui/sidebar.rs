@@ -2,7 +2,9 @@
 use super::{dot, icon, logo};
 use crate::router::{self, Mailbox, Route};
 use crate::state::*;
+use leptos::html;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 use std::collections::HashSet;
 use wireshock_types::*;
 
@@ -21,6 +23,42 @@ fn NavCount(count: Signal<u32>, #[prop(optional)] muted: bool) -> impl IntoView 
 #[component]
 pub fn Sidebar() -> impl IntoView {
     let app = app();
+    let panel = NodeRef::<html::Nav>::new();
+    let previous = StoredValue::new_local(None::<web_sys::HtmlElement>);
+    Effect::new(move |_| {
+        let open = app.drawer.get();
+        let Some(nav) = panel.get() else { return };
+        if open {
+            previous.set_value(nav.owner_document().and_then(|d| d.active_element())
+                .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()));
+            request_animation_frame(move || {
+                if !app.drawer.get_untracked() {
+                    return;
+                }
+                if let Some(close) = panel.get_untracked()
+                    .and_then(|nav| nav.query_selector(".drawer-close").ok().flatten())
+                    .and_then(|close| close.dyn_into::<web_sys::HtmlElement>().ok()) {
+                    let _ = close.focus();
+                }
+            });
+        } else if let Some(opener) = previous.try_update_value(Option::take).flatten() {
+            if opener.is_connected() {
+                let _ = opener.focus();
+            }
+        }
+    });
+    let drawer_keys = move |ev: leptos::ev::KeyboardEvent| {
+        if !app.drawer.get_untracked() {
+            return;
+        }
+        if ev.key() == "Escape" {
+            ev.prevent_default();
+            ev.stop_propagation();
+            app.drawer.set(false);
+        } else if let Some(nav) = panel.get_untracked() {
+            super::overlays::trap_tab(&ev, &nav);
+        }
+    };
     let expanded = RwSignal::new(HashSet::<AccountId>::new());
     let current = Memo::new(move |_| match app.route.get() {
         Route::Mail { mailbox, .. } => Some(mailbox),
@@ -74,7 +112,7 @@ pub fn Sidebar() -> impl IntoView {
     };
 
     view! {
-        <nav class="sidebar" aria-label="Mailboxes">
+        <nav class="sidebar" id="mailbox-navigation" node_ref=panel aria-label="Mailboxes" on:keydown=drawer_keys>
             <div class="side-top">
                 <a class="brand" href="#/all" aria-label="WireShock — All inboxes" data-rail-label="WireShock — All inboxes">{logo("brand-logo")}<span>"WireShock"</span></a>
                 <button type="button" class="icon-btn sm side-toggle only-desktop"
@@ -84,7 +122,7 @@ pub fn Sidebar() -> impl IntoView {
                     on:click=move |_| app.toggle_sidebar()>
                     {move || icon(if app.sidebar_collapsed.get() { "panel-left-open" } else { "panel-left-close" })}
                 </button>
-                <button class="icon-btn only-mobile-tablet" aria-label="Close navigation" on:click=move |_| app.drawer.set(false)>{icon("x")}</button>
+                <button type="button" class="icon-btn only-mobile-tablet drawer-close" aria-label="Close navigation" on:click=move |_| app.drawer.set(false)>{icon("x")}</button>
             </div>
             <button class="btn primary compose-btn hide-mobile" data-rail-label="Compose (C)" aria-label="Compose" on:click=move |_| { app.open_compose(ComposeInit::blank()); app.drawer.set(false); }>
                 {icon("pencil")}<span>"Compose"</span><kbd>"C"</kbd>
