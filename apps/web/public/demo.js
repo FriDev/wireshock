@@ -83,7 +83,7 @@ const COLORS = ["#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899"
 
 const ACC_F = ["id", "email", "display_name", "color", "provider", "protocol", "auth_kind", "incoming", "outgoing", "username", "status", "notify", "signature", "signature_sync", "signature_source", "sort_order", "last_sync_at", "created_at"];
 const FOL_F = ["id", "account_id", "path", "name", "delimiter", "role", "unread", "total", "selectable"];
-const SUM_F = ["id", "account_id", "folder_id", "thread_id", "from", "to", "cc", "subject", "snippet", "date", "flags", "has_attachments", "category", "size"];
+const SUM_F = ["id", "account_id", "folder_id", "thread_id", "from", "to", "cc", "subject", "snippet", "date", "flags", "has_attachments", "category", "size", "snoozed_until", "resurfaced_at"];
 const pickF = (o, f) => { const r = {}; for (const k of f) r[k] = clone(o[k] === undefined ? null : o[k]); return r; };
 const accOut = (a) => pickF(a, ACC_F);
 const folOut = (f) => pickF(f, FOL_F);
@@ -931,6 +931,30 @@ function emit(evt) { for (const cb of [...listeners]) { try { cb(clone(evt)); } 
 let changedTimer = null;
 function changed() { clearTimeout(changedTimer); changedTimer = setTimeout(() => emit({ type: "changed", cursor: cursor() }), 60); }
 
+const inboxDate = (m) => m.resurfaced_at ?? m.date;
+let snoozeTimer;
+function scheduleSnooze() {
+  clearTimeout(snoozeTimer);
+  const next = [...msgs.values()].reduce((at, m) => Math.min(at, m.snoozed_until ?? Infinity), Infinity);
+  if (!Number.isFinite(next)) return;
+  snoozeTimer = setTimeout(() => {
+    const now = Date.now();
+    const returned = [];
+    for (const m of msgs.values()) {
+      if (m.snoozed_until == null || m.snoozed_until > now) continue;
+      m.snoozed_until = null;
+      m.$seq = ++seq;
+      if (folders.get(m.folder_id)?.role === "inbox") {
+        m.resurfaced_at = now;
+        returned.push(sum(m));
+      }
+    }
+    changed();
+    if (returned.length) emit({ type: "snooze_ended", messages: returned });
+    scheduleSnooze();
+  }, Math.min(2147483647, Math.max(0, next - Date.now())));
+}
+
 const LIVE = [
   { acct: "personal", from: "theo", thread: "Saturday hike — Ridgeback Trail?", subject: "Re: Saturday hike — Ridgeback Trail?", text: `Just bought new waterproof boots for the creek crossing, so I'm officially ready. Also — okay if I bring my sister's dog? He's very well behaved. Mostly.` },
   { acct: "work", from: "maya", subject: "Quick sync after lunch?", text: `Hey Alex, do you have 15 minutes after lunch to look at the offsite agenda together? I'd love your take on the critique marathon format before I send it to the team.` },
@@ -1105,6 +1129,27 @@ function route(method, path, rawBody) {
       return ok(changesSince(since, limit, bootstrap));
     }
     case "GET /api/messages": return ok(messagePage(q));
+    case "POST /api/messages/snooze": {
+      const { ids, until } = parseBody(rawBody);
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500) fail(400, "bad_request", "Select between 1 and 500 messages.");
+      if (until != null && (!Number.isSafeInteger(until) || until <= Date.now() || until > 8640000000000000)) {
+        fail(400, "bad_request", "Choose a valid future time.");
+      }
+      const targets = [...new Set(ids)].map((id) => {
+        const m = msgs.get(id);
+        if (!m) fail(404, "not_found", "Message not found");
+        if (until != null && folders.get(m.folder_id)?.role !== "inbox") fail(400, "bad_request", "Only inbox messages can be snoozed.");
+        return m;
+      });
+      for (const m of targets) {
+        if (until == null && m.snoozed_until != null && folders.get(m.folder_id)?.role === "inbox") m.resurfaced_at = Date.now();
+        m.snoozed_until = until;
+        m.$seq = ++seq;
+      }
+      scheduleSnooze();
+      changed();
+      return OK();
+    }
     case "POST /api/messages/actions": { const r = applyAction(parseBody(rawBody)); if (r) changed(); return OK(); }
     case "POST /api/messages/actions/batch": {
       const b = parseBody(rawBody);
@@ -1361,8 +1406,13 @@ function demoInboxCounts() {
   };
   const inboxThreads = new Map();
   const pinnedThreads = new Map();
-  const sorted = [...msgs.values()].sort((a, b) => b.date - a.date);
+  const snoozedUnread = {};
+  const sorted = [...msgs.values()].sort((a, b) => inboxDate(b) - inboxDate(a));
   for (const m of sorted) {
+    if (m.snoozed_until != null && inboxes.has(m.folder_id)) {
+      if (!m.flags.seen) snoozedUnread[m.folder_id] = (snoozedUnread[m.folder_id] || 0) + 1;
+      continue;
+    }
     const k = `${m.account_id}\0${m.thread_id}`;
     const u = !m.flags.seen;
     if (m.flags.flagged && !hidden.has(m.folder_id)) {
@@ -1388,7 +1438,7 @@ function demoInboxCounts() {
     e.pinned.total++;
     if (p.unread) e.pinned.unread++;
   }
-  return { accounts: [...byAcc.values()] };
+  return { accounts: [...byAcc.values()], snoozed_unread: snoozedUnread };
 }
 
 function changesSince(since, limit, bootstrap = false) {
@@ -1399,11 +1449,11 @@ function changesSince(since, limit, bootstrap = false) {
     const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
     const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
     const bundleCap = Math.max(6, Math.min(12, Math.floor(limit / 2)));
-    const byCat = (cat, cap) => [...msgs.values()].filter((m) => inboxes.has(m.folder_id) && m.category === cat).sort((a, b) => b.date - a.date).slice(0, cap);
+    const byCat = (cat, cap) => [...msgs.values()].filter((m) => inboxes.has(m.folder_id) && m.snoozed_until == null && m.category === cat).sort((a, b) => inboxDate(b) - inboxDate(a)).slice(0, cap);
     const peopleMsgs = byCat("people", limit);
     const notifMsgs = byCat("notification", bundleCap);
     const newsMsgs = byCat("newsletter", bundleCap);
-    const pinnedMsgs = [...msgs.values()].filter((m) => m.flags.flagged && !hidden.has(m.folder_id)).sort((a, b) => b.date - a.date).slice(0, 20);
+    const pinnedMsgs = [...msgs.values()].filter((m) => m.flags.flagged && m.snoozed_until == null && !hidden.has(m.folder_id)).sort((a, b) => inboxDate(b) - inboxDate(a)).slice(0, 20);
     const seen = new Set();
     const out = [];
     for (const m of [...peopleMsgs, ...notifMsgs, ...newsMsgs, ...pinnedMsgs]) if (!seen.has(m.id)) { seen.add(m.id); out.push(sum(m)); }
@@ -1448,18 +1498,22 @@ function messagePage(q) {
   } else if (q.get("view") === "unified_inbox") {
     const inboxes = new Set([...folders.values()].filter((f) => f.role === "inbox").map((f) => f.id));
     pred = (m) => inboxes.has(m.folder_id);
+  } else if (q.get("view") === "snoozed") {
+    pred = (m) => folders.get(m.folder_id)?.role === "inbox";
   } else if (q.get("view") === "pinned") {
     const hidden = new Set([...folders.values()].filter((f) => f.role === "trash" || f.role === "spam").map((f) => f.id));
     pred = (m) => m.flags.flagged && !hidden.has(m.folder_id);
-  } else fail(400, "bad_request", "Pass folder_id, role or view=unified_inbox|pinned");
+  } else fail(400, "bad_request", "Pass folder_id, role or view=unified_inbox|pinned|snoozed");
   const accountId = q.get("account_id");
   const catRaw = q.get("category");
   const cat = catRaw === "notifications" ? "notification" : catRaw === "newsletters" ? "newsletter" : catRaw;
   const list = [...msgs.values()]
-    .filter((m) => pred(m) && (!accountId || m.account_id === accountId) && (!cat || m.category === cat) && m.date < before)
-    .sort((a, b) => b.date - a.date);
+    .filter((m) => pred(m) && (!accountId || m.account_id === accountId) && (!cat || cat === "main" || m.category === cat)
+      && (q.get("view") === "snoozed" ? m.snoozed_until != null : m.snoozed_until == null)
+      && inboxDate(m) < before)
+    .sort((a, b) => inboxDate(b) - inboxDate(a));
   const page = list.slice(0, limit);
-  return { messages: page.map(sum), next_before: list.length > limit ? page[page.length - 1].date : null };
+  return { messages: page.map(sum), next_before: list.length > limit ? inboxDate(page[page.length - 1]) : null };
 }
 
 const demoRsvps = new Map();

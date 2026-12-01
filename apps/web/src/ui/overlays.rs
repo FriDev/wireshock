@@ -21,6 +21,7 @@ pub fn Overlays() -> impl IntoView {
             Overlay::Help => view! { <Dialog title="Keyboard shortcuts"><HelpBody /></Dialog> }.into_any(),
             Overlay::Palette => view! { <Palette /> }.into_any(),
             Overlay::Move(ids) => view! { <Dialog title="Move to folder"><MoveBody ids /></Dialog> }.into_any(),
+            Overlay::Snooze(ids) => view! { <Dialog title="Snooze until"><SnoozeBody ids /></Dialog> }.into_any(),
             Overlay::Backup => view! { <Dialog title="Back up accounts"><BackupBody /></Dialog> }.into_any(),
             Overlay::Restore => view! { <Dialog title="Restore accounts"><RestoreBody /></Dialog> }.into_any(),
         }}
@@ -299,6 +300,7 @@ fn Palette() -> impl IntoView {
         let mut v = vec![
             Cmd { label: "Compose new message".into(), hint: "C".into(), icon: "pencil", color: None, run: std::sync::Arc::new(|a: App| a.open_compose(ComposeInit::blank())) },
             Cmd { label: "All inboxes".into(), hint: String::new(), icon: "layers", color: None, run: go(Route::Mail { mailbox: Mailbox::All, open: None }) },
+            Cmd { label: "Snoozed".into(), hint: String::new(), icon: "clock", color: None, run: go(Route::Mail { mailbox: Mailbox::Snoozed, open: None }) },
             Cmd { label: "Pinned".into(), hint: String::new(), icon: "pin", color: None, run: go(Route::Mail { mailbox: Mailbox::Pinned, open: None }) },
             Cmd { label: "Sent".into(), hint: String::new(), icon: "send", color: None, run: go(Route::Mail { mailbox: Mailbox::Role(FolderRole::Sent), open: None }) },
             Cmd { label: "Drafts".into(), hint: String::new(), icon: "pencil", color: None, run: go(Route::Mail { mailbox: Mailbox::Role(FolderRole::Drafts), open: None }) },
@@ -437,5 +439,107 @@ fn Palette() -> impl IntoView {
                 </ul>
             </div>
         </div>
+    }
+}
+
+fn inbox_target(app: App, message: &MessageSummary) -> bool {
+    !message.search_only && app.folder_role(message.folder_id) == FolderRole::Inbox
+}
+
+pub(super) fn has_snoozable(app: App, ids: &[MessageId]) -> bool {
+    app.messages.with(|messages| ids.iter().any(|id| messages.get(id).is_some_and(|m| inbox_target(app, m))))
+}
+
+pub(super) fn open_snooze(app: App, mut ids: Vec<MessageId>) {
+    app.messages.with_untracked(|messages| ids.retain(|id| messages.get(id).is_some_and(|m| inbox_target(app, m))));
+    if !ids.is_empty() {
+        app.overlay.set(Overlay::Snooze(ids));
+    }
+}
+
+#[component]
+fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
+    let app = app();
+    let current = app.messages.with_untracked(|messages| {
+        ids.iter().filter_map(|id| messages.get(id)?.snoozed_until).min()
+    });
+    let already_snoozed = current.is_some();
+    let current = current.filter(|_| ids.len() == 1);
+    let ids = StoredValue::new(ids);
+    let custom = RwSignal::new(String::new());
+    let pending = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let submit = move |until: Option<i64>| {
+        if pending.get_untracked() {
+            return;
+        }
+        if until.is_some_and(|at| at <= js::now() as i64) {
+            error.set(Some("Choose a date and time in the future.".into()));
+            return;
+        }
+        error.set(None);
+        pending.set(true);
+        let request = SnoozeRequest { ids: ids.get_value(), until };
+        let route = app.route.get_untracked();
+        spawn_local(async move {
+            match api::post::<_, OkResponse>("/api/messages/snooze", &request).await {
+                Ok(_) => {
+                    if app.overlay.get_untracked() == Overlay::Snooze(request.ids.clone()) {
+                        close(app);
+                    }
+                    if let Route::Mail { mailbox, open: Some(id) } = route.clone() {
+                        if app.route.get_untracked() == route && request.ids.contains(&id)
+                            && (until.is_none() || mailbox != Mailbox::Snoozed)
+                        {
+                            crate::router::replace(&Route::Mail { mailbox, open: None });
+                        }
+                    }
+                    app.clear_selection();
+                    app.toast_ok(match until {
+                        Some(at) => format!("Snoozed until {}", js::fmt_full(at as f64)),
+                        None => "Returned to inbox".into(),
+                    });
+                    sync::pull(app).await;
+                }
+                Err(err) => {
+                    let message = if err.is_offline() {
+                        "Connect to the internet and try again.".into()
+                    } else {
+                        err.message()
+                    };
+                    if error.try_set(Some(message.clone())).is_some() {
+                        app.toast_err(message);
+                    }
+                    let _ = pending.try_set(false);
+                }
+            }
+        });
+    };
+    view! {
+        {current.map(|until| view! {
+            <p class="snooze-current muted">{format!("Returns {}", js::fmt_full(until as f64))}</p>
+        })}
+        <ul class="pick-list snooze-presets">
+            <li><button type="button" disabled=move || pending.get()
+                on:click=move |_| submit(Some(js::now() as i64 + 3_600_000))>{icon("clock")}"In one hour"</button></li>
+            <li><button type="button" disabled=move || pending.get()
+                on:click=move |_| submit(Some(js::local_at(1, 8, 0) as i64))>{icon("sun")}"Tomorrow at 8:00 AM"</button></li>
+            <li><button type="button" disabled=move || pending.get()
+                on:click=move |_| submit(Some(js::local_at(7, 8, 0) as i64))>{icon("schedule")}"In one week at 8:00 AM"</button></li>
+        </ul>
+        <form class="snooze-custom" on:submit=move |ev| {
+            ev.prevent_default();
+            submit(Some(js::parse_local_input(&custom.get_untracked()) as i64));
+        }>
+            <label for="snooze-time">"Custom date and time"</label>
+            <input id="snooze-time" type="datetime-local" required disabled=move || pending.get()
+                on:input=move |ev| custom.set(event_target_value(&ev)) />
+            <button class="btn primary" type="submit" disabled=move || pending.get()>"Snooze"</button>
+        </form>
+        {already_snoozed.then(|| view! {
+            <button class="btn ghost block" type="button" disabled=move || pending.get()
+                on:click=move |_| submit(None)>{icon("inbox")}"Return to inbox now"</button>
+        })}
+        <p class="snooze-status" role="status">{move || if pending.get() { Some("Saving…".into()) } else { error.get() }}</p>
     }
 }

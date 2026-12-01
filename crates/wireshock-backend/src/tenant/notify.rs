@@ -167,3 +167,33 @@ pub async fn send_android(ctx: &TenantCtx, messages: &[serde_json::Value], insta
     }
     delivered
 }
+
+/// Snooze reminders are explicitly requested, including for already-read mail.
+pub async fn snooze_ended(ctx: &TenantCtx, messages: &[MessageSummary]) {
+    let Some(first) = messages.first() else { return };
+    let unread_total = ctx.store.unread_inbox_total().unwrap_or(0);
+    let single = messages.len() == 1;
+    let subject = |m: &MessageSummary| {
+        if m.subject.trim().is_empty() { "(no subject)".to_string() } else { m.subject.clone() }
+    };
+    let push = PushPayload {
+        title: if single { "Snoozed email is back".into() } else { format!("{} snoozed emails are back", messages.len()) },
+        body: if single { subject(first) } else { "Open your inbox to see them.".into() },
+        tag: format!("snooze-{}", first.id),
+        url: if single { format!("/#/message/{}", first.id) } else { "/#/all".into() },
+        account_id: first.account_id.clone(),
+        message_id: single.then_some(first.id),
+        unread_total,
+    };
+    let android = messages.iter().map(|m| serde_json::json!({
+        "title": "Snoozed email is back",
+        "body": subject(m).chars().take(180).collect::<String>(),
+        "subject": subject(m).chars().take(100).collect::<String>(),
+        "message_id": m.id,
+        "account": m.account_id,
+        "folder": m.folder_id,
+        "category": m.category,
+        "unread": unread_total,
+    })).collect::<Vec<_>>();
+    futures_util::join!(send(ctx, &push, "high", None), send_android(ctx, &android, None));
+}

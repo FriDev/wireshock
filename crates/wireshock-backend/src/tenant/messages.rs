@@ -11,7 +11,7 @@ use wireshock_mail::mime;
 use wireshock_types::*;
 
 use super::search;
-use super::store::{FolderRow, MsgRow, SqlResult};
+use super::store::{FolderRow, MsgRow, SqlResult, NO_SNOOZED_COPY};
 use super::TenantCtx;
 use crate::error::{ApiErr, ApiResult};
 use crate::http::{Response, EVENT_STREAM};
@@ -240,6 +240,9 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
         let fid: i64 = fid.parse().map_err(|_| ApiErr::bad_request("folder_id must be an integer"))?;
         let folder = ctx.store.folder(fid)?.ok_or_else(|| ApiErr::not_found("Folder"))?;
         let mut cond = "folder_id = ?".to_string();
+        if folder.role() == FolderRole::Inbox {
+            cond.push_str(" AND snoozed_until IS NULL");
+        }
         let mut params = crate::p![fid];
         append_category(&mut cond, &mut params);
         rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
@@ -290,6 +293,9 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             _ => return Err(ApiErr::bad_request("Unknown folder role")),
         };
         let mut cond = cond.to_string();
+        if role == "inbox" {
+            cond.push_str(" AND snoozed_until IS NULL");
+        }
         let mut params: Vec<V> = vec![];
         if let Some(acc) = q.get("account_id") {
             cond.push_str(" AND account_id = ?");
@@ -307,6 +313,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             "unified_inbox" if include_archived =>
                 "folder_id IN (SELECT id FROM folders WHERE role IN ('inbox', 'archive', 'all'))".to_string(),
             "unified_inbox" => "folder_id IN (SELECT id FROM folders WHERE role = 'inbox')".to_string(),
+            "snoozed" => "snoozed_until IS NOT NULL AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')".to_string(),
             "pinned" => "flagged = 1 AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))".to_string(),
             "unread" => "seen = 0 AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')".to_string(),
             _ => return Err(ApiErr::bad_request("Unknown view")),
@@ -315,6 +322,13 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
         if let Some(acc) = q.get("account_id") {
             cond.push_str(" AND account_id = ?");
             params.push(V::Text(acc.clone()));
+        }
+        if view != "snoozed" {
+            cond.push_str(" AND snoozed_until IS NULL");
+        }
+        if view == "pinned" || (include_archived && view == "unified_inbox") {
+            cond.push_str(" AND ");
+            cond.push_str(NO_SNOOZED_COPY);
         }
         append_category(&mut cond, &mut params);
         rows = ctx.store.page(&cond, params.clone(), before, limit + 1)?;
@@ -365,7 +379,7 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
     }
     let more = rows.len() > limit;
     rows.truncate(limit);
-    let next_before = if more { rows.last().map(|r| r.date) } else { None };
+    let next_before = if more { rows.last().map(MsgRow::inbox_date) } else { None };
     Ok(MessagePage {
         messages: rows.iter().map(MsgRow::summary).collect(),
         next_before,

@@ -148,7 +148,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
     });
     if expected_owner.as_deref().is_some_and(|owner| owner != user_id)
         || (expected_owner.is_none()
-            && ((method == Method::POST && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..] | ["push", "android", ..]))
+            && ((method == Method::POST && matches!(segs.as_slice(), ["send"] | ["messages", "snooze"] | ["messages", "actions", ..] | ["push", "android", ..]))
                 || (is_mutating(&method) && matches!(segs.as_slice(), ["assistant", ..]))))
     {
         return Err(ApiErr::unauthorized());

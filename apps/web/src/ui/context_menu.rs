@@ -163,12 +163,18 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                     })}
                                     <button class="ctx-item" role="menuitem" on:click=move |_| run_act(if flagged { MessageAction::Unpin } else { MessageAction::Pin })>
                                         {icon(if flagged { "pin-off" } else { "pin" })}
-                                        <span>{if flagged { "Unpin" } else { "Pin to top" }}</span><kbd>"S"</kbd>
+                                        <span>{if flagged { "Unpin" } else { "Pin to top" }}</span><kbd>"P"</kbd>
                                     </button>
                                     <button class="ctx-item" role="menuitem" on:click=move |_| run_act(if unread { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
                                         {icon(if unread { "mail-open" } else { "mail" })}
                                         <span>{if unread { "Mark as read" } else { "Mark as unread" }}</span><kbd>"U"</kbd>
                                     </button>
+                                    {super::overlays::has_snoozable(app, &ids_sv.get_value()).then(|| view! {
+                                        <button class="ctx-item" role="menuitem" on:click=move |_| {
+                                            close();
+                                            super::overlays::open_snooze(app, ids_sv.get_value());
+                                        }>{icon("clock")}<span>{if matches!(app.route.get_untracked(), Route::Mail { mailbox: Mailbox::Snoozed, .. }) { "Manage snooze" } else { "Snooze" }}</span><kbd>"S"</kbd></button>
+                                    })}
                                     {if in_archived {
                                         view! {
                                             <button class="ctx-item" role="menuitem" on:click=move |_| run_act(MessageAction::NotSpam)>
@@ -289,7 +295,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                             Mailbox::Role(role) => r == *role,
                                             Mailbox::Account(aid) => r == FolderRole::Inbox && &x.account_id == aid,
                                             Mailbox::Folder(fid) => x.folder_id == *fid,
-                                            Mailbox::Search(_) => false,
+                                            Mailbox::Snoozed | Mailbox::Search(_) => false,
                                         }
                                     })
                                     .map(|x| x.id)

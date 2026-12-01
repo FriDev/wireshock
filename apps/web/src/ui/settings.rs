@@ -1047,7 +1047,7 @@ fn SecuritySection() -> impl IntoView {
     }
 }
 
-pub const SHORTCUTS: [(&str, &str); 20] = [
+pub const SHORTCUTS: [(&str, &str); 21] = [
     ("j / ↓", "Next conversation or category"),
     ("k / ↑", "Previous conversation or category"),
     ("Enter", "Open conversation or category"),
@@ -1061,7 +1061,8 @@ pub const SHORTCUTS: [(&str, &str); 20] = [
     ("c", "Compose"),
     ("/", "Search"),
     ("u", "Toggle read / unread"),
-    ("s / p", "Pin / unpin"),
+    ("s", "Snooze"),
+    ("p", "Pin / unpin"),
     ("x", "Select conversation"),
     ("v", "Move to folder"),
     ("[", "Collapse / expand sidebar"),

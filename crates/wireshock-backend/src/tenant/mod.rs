@@ -14,6 +14,7 @@ pub mod categorization;
 pub mod messages;
 mod mcp;
 pub mod notify;
+mod snooze;
 pub mod reply;
 pub mod schema;
 pub mod search;
@@ -294,6 +295,9 @@ impl TenantCtx {
         if let Ok(Some(t)) = self.store.next_scheduled_at() {
             consider(t.max(now + 1_000));
         }
+        if let Ok(Some(t)) = self.store.next_snooze_at() {
+            consider(t.max(now + 1_000));
+        }
         next
     }
 
@@ -385,6 +389,9 @@ impl Tenant {
         }
         ctx.refresh_plan().await;
         let deadline = now_ms() + ctx.env.cfg.sync.pass_budget_ms;
+        if let Err(error) = snooze::wake_due(&ctx).await {
+            log::warn!("Could not release snoozed messages: {error}");
+        }
         send::run_scheduled(&ctx, deadline).await;
         crate::sync::run_pass(ctx.clone(), crate::sync::SyncRequest::alarm(&ctx, deadline)).await;
         if ctx.store.meta_i64("last_prune_at").unwrap_or(0) < now_ms() - 24 * 3600 * 1000 {

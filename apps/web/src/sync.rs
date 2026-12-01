@@ -490,7 +490,7 @@ fn wire_live(app: App) {
 
     // Badge = total unread in inboxes.
     Effect::new(move |_| {
-        let n: u32 = app.folders.with(|f| f.values().filter(|f| f.role == FolderRole::Inbox).map(|f| f.unread).sum());
+        let n: u32 = app.folders.with(|f| f.values().filter(|f| f.role == FolderRole::Inbox).map(|f| app.visible_unread(f)).sum());
         js::set_badge(n);
     });
 
@@ -562,6 +562,24 @@ fn on_event(app: App, ev: ServerEvent) {
                     };
                     app.toast_action(text, "Open", 6000, move || {
                         app.navigate(Route::Mail { mailbox: router::Mailbox::All, open: Some(id) });
+                    });
+                }
+            }
+            spawn_local(pull(app));
+        }
+        ServerEvent::SnoozeEnded { messages } => {
+            if is_visible() {
+                if let Some(first) = messages.first() {
+                    let single = messages.len() == 1;
+                    let id = single.then_some(first.id);
+                    let text = if single {
+                        let subject = if first.subject.trim().is_empty() { "(no subject)" } else { &first.subject };
+                        format!("Snoozed email is back: {subject}")
+                    } else {
+                        format!("{} snoozed emails are back", messages.len())
+                    };
+                    app.toast_action(text, "Open", 6000, move || {
+                        app.navigate(Route::Mail { mailbox: router::Mailbox::All, open: id });
                     });
                 }
             }
@@ -1702,14 +1720,18 @@ fn snapshot_thread_buckets(
                 continue;
             }
             let role = roles.get(&x.folder_id).copied().unwrap_or(FolderRole::Other);
+            if role == FolderRole::Inbox && x.snoozed_until.is_some() {
+                continue;
+            }
             let unread = !x.flags.seen;
             let entry = acc.entry(k).or_insert((None, i64::MIN, None, false, false));
             if x.flags.flagged && !matches!(role, FolderRole::Trash | FolderRole::Spam) {
                 entry.0 = Some(entry.0.unwrap_or(false) || unread);
             }
             if role == FolderRole::Inbox {
-                if x.date >= entry.1 {
-                    entry.1 = x.date;
+                let date = x.resurfaced_at.unwrap_or(x.date);
+                if date >= entry.1 {
+                    entry.1 = date;
                     entry.2 = Some(x.category);
                 }
                 entry.3 |= unread;

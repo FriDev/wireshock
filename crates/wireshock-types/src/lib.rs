@@ -632,6 +632,10 @@ impl Default for InboxGrouping {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MessageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resurfaced_at: Option<i64>,
     /// A sparse IMAP search hit outside the paginated cache.
     #[serde(default)]
     pub search_only: bool,
@@ -802,6 +806,8 @@ impl AccountInboxCounts {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboxCounts {
     pub accounts: Vec<AccountInboxCounts>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub snoozed_unread: std::collections::BTreeMap<FolderId, u32>,
 }
 
 /// `GET /api/changes?since=<cursor>&limit=<n>`
@@ -1165,6 +1171,13 @@ pub struct PushKeys {
     pub auth: String,
 }
 
+/// Set a reminder for inbox messages, or clear it with a null timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnoozeRequest {
+    pub ids: Vec<MessageId>,
+    pub until: Option<i64>,
+}
+
 /// JSON payload inside an encrypted Web Push message (service worker shows
 /// it with `showNotification`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1192,6 +1205,7 @@ pub enum ServerEvent {
         account_id: AccountId,
         messages: Vec<MessageSummary>,
     },
+    SnoozeEnded { messages: Vec<MessageSummary> },
     AccountStatus {
         account_id: AccountId,
         status: AccountStatus,

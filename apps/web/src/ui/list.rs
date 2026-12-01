@@ -48,6 +48,7 @@ pub struct Row {
     pub subject: String,
     pub snippet: String,
     pub date: i64,
+    pub snoozed_until: Option<i64>,
     pub pending: bool,
 }
 
@@ -367,6 +368,12 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
     };
     let role_of = |fid: FolderId| roles.get(&fid).copied().unwrap_or(FolderRole::Other);
 
+    let msgs = app.messages.read();
+    // A provider can expose an inbox message again through an archive or label.
+    let fingerprint = |m: &MessageSummary| (m.date, m.from.email.trim().to_ascii_lowercase(), m.size, m.subject.trim().to_string());
+    let snoozed_copies: HashSet<_> = msgs.values()
+        .filter(|m| m.snoozed_until.is_some() && role_of(m.folder_id) == FolderRole::Inbox)
+        .map(|m| (m.account_id.as_str(), fingerprint(m))).collect();
     let include = |m: &MessageSummary| -> bool {
         let role = role_of(m.folder_id);
         if searching {
@@ -384,6 +391,15 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
             };
         }
         if m.search_only {
+            return false;
+        }
+        let snoozed = m.snoozed_until.is_some() && role == FolderRole::Inbox;
+        if matches!(mailbox, Mailbox::Snoozed) {
+            return snoozed;
+        }
+        if snoozed || (role != FolderRole::Inbox && !snoozed_copies.is_empty()
+            && matches!(mailbox, Mailbox::All | Mailbox::Account(_) | Mailbox::Pinned | Mailbox::Category { .. })
+            && snoozed_copies.contains(&(m.account_id.as_str(), fingerprint(m)))) {
             return false;
         }
         let inbox_match = role == FolderRole::Inbox
@@ -407,15 +423,14 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
             }
             Mailbox::Account(a) => inbox_match && &m.account_id == a,
             Mailbox::Folder(f) => m.folder_id == *f,
-            Mailbox::Search(_) => false,
+            Mailbox::Snoozed | Mailbox::Search(_) => false,
         }
     };
 
     // Group into conversations (per account + thread), newest first, borrowing
     // keys directly from the store to avoid per-message String clones.
-    let group = !matches!(mailbox, Mailbox::Role(FolderRole::Drafts));
+    let group = !matches!(mailbox, Mailbox::Role(FolderRole::Drafts) | Mailbox::Snoozed);
     let is_sent_or_drafts = matches!(mailbox, Mailbox::Role(FolderRole::Sent | FolderRole::Drafts));
-    let msgs = app.messages.read();
     let mut threads: HashMap<(&str, &str), Vec<&MessageSummary>> = HashMap::new();
     let mut singles: Vec<Vec<&MessageSummary>> = Vec::new();
     for m in msgs.values() {
@@ -491,7 +506,8 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 role: latest_role,
                 subject: if latest.subject.trim().is_empty() { "(no subject)".into() } else { latest.subject.clone() },
                 snippet: latest.snippet.clone(),
-                date: latest.date,
+                date: v.iter().map(|m| m.resurfaced_at.unwrap_or(m.date)).max().unwrap_or(latest.date),
+                snoozed_until: latest.snoozed_until,
             };
             (sec, row)
         })
@@ -614,6 +630,7 @@ fn mailbox_page_query(app: App, mb: &Mailbox) -> Option<String> {
             "view=unified_inbox".to_string()
         }),
         Mailbox::Pinned => Some("view=pinned".to_string()),
+        Mailbox::Snoozed => Some("view=snoozed".to_string()),
         Mailbox::Category { account, category } => {
             if let Some(category) = category.mail_category() {
                 if let Some(account) = account {
@@ -661,6 +678,7 @@ pub fn mailbox_title(app: App, m: &Mailbox) -> String {
     match m {
         Mailbox::All => "All inboxes".into(),
         Mailbox::Pinned => "Pinned".into(),
+        Mailbox::Snoozed => "Snoozed".into(),
         Mailbox::Category { category, .. } => category_title(app, *category),
         Mailbox::Role(r) => role_label(*r).into(),
         Mailbox::Account(a) => app
@@ -728,20 +746,20 @@ pub fn MailList() -> impl IntoView {
             Mailbox::All => app.folders.with(|f| {
                 f.values()
                     .filter(|x| x.role == FolderRole::Inbox)
-                    .map(|x| x.unread as usize)
+                    .map(|x| app.visible_unread(x) as usize)
                     .sum()
             }),
             Mailbox::Account(ref aid) => app.folders.with(|f| {
                 f.values()
                     .filter(|x| x.role == FolderRole::Inbox && &x.account_id == aid)
-                    .map(|x| x.unread as usize)
+                    .map(|x| app.visible_unread(x) as usize)
                     .sum()
             }),
-            Mailbox::Folder(fid) => app.folders.with(|f| f.get(&fid).map(|x| x.unread as usize).unwrap_or(0)),
+            Mailbox::Folder(fid) => app.folders.with(|f| f.get(&fid).map(|x| app.visible_unread(x) as usize).unwrap_or(0)),
             Mailbox::Role(role) => app.folders.with(|f| {
                 f.values()
                     .filter(|x| x.role == role || (role == FolderRole::Archive && x.role == FolderRole::All))
-                    .map(|x| x.unread as usize)
+                    .map(|x| app.visible_unread(x) as usize)
                     .sum()
             }),
             Mailbox::Pinned => app
@@ -752,7 +770,7 @@ pub fn MailList() -> impl IntoView {
                 .category_count(account.as_deref(), category)
                 .map(|c| c.unread as usize)
                 .unwrap_or_else(|| loaded_unread.get()),
-            Mailbox::Search(_) => loaded_unread.get(),
+            Mailbox::Snoozed | Mailbox::Search(_) => loaded_unread.get(),
         }
     });
     let search_open = RwSignal::new(false);
@@ -1121,6 +1139,13 @@ fn BulkActionBar() -> impl IntoView {
                     on:click=move |_| run(if any_unread.get_untracked() { MessageAction::MarkRead } else { MessageAction::MarkUnread })>
                     {move || if any_unread.get() { icon("mail-open") } else { icon("mail") }}
                 </button>
+                <Show when=move || selected_rows.with(|rows| rows.iter().any(|row| super::overlays::has_snoozable(app, &row.ids)))>
+                    <button type="button" class="icon-btn sm" title="Snooze (s)" aria-label="Snooze"
+                        on:click=move |_| {
+                            let ids = selected_rows.with_untracked(|rows| rows.iter().flat_map(|r| r.ids.iter().copied()).collect());
+                            super::overlays::open_snooze(app, ids);
+                        }>{icon("clock")}</button>
+                </Show>
                 <button type="button" class="icon-btn sm" title="Archive" aria-label="Archive"
                     on:click=move |_| run(MessageAction::Archive)>{icon("archive")}</button>
                 <button type="button" class="icon-btn sm" title="Move to folder…" aria-label="Move"
@@ -1660,6 +1685,12 @@ fn EmptyState() -> impl IntoView {
                         <p>"You're all caught up in this category."</p>
                         <a class="btn sm" href=back_href>{icon("chevron-left")}"Back to inbox"</a>
                     }.into_any()
+                } else if ctx.mailbox.get() == Mailbox::Snoozed {
+                    view! {
+                        <div class="empty-mark muted">{icon("clock")}</div>
+                        <h2>"No snoozed emails"</h2>
+                        <p>"Snoozed emails will return to your inbox at the time you choose."</p>
+                    }.into_any()
                 } else {
                     let all_caught_up = matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_));
                     if all_caught_up {
@@ -2018,7 +2049,10 @@ fn MessageRow(
     };
 
     let date_memo = Memo::new(move |_| {
-        row_sig.with(|r| r.as_ref().map(|x| short_time(x.date)).unwrap_or_default())
+        row_sig.with(|r| r.as_ref().map(|x| match x.snoozed_until {
+            Some(until) if ctx.mailbox.get() == Mailbox::Snoozed => short_time(until),
+            _ => short_time(x.date),
+        }).unwrap_or_default())
     });
     let account_id = StoredValue::new(init.account_id.clone());
     let account_title = move || {
@@ -2094,7 +2128,10 @@ fn MessageRow(
                             <Show when=move || multi_account.get()>
                                 <span title=account_title>{move || dot(row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default()))}</span>
                             </Show>
-                            <time>{move || date_memo.get()}</time>
+                            <time title=move || row_sig.with(|r| r.as_ref().and_then(|x| x.snoozed_until)
+                                .map(|until| format!("Returns {}", crate::js::fmt_full(until as f64))))>
+                                {move || date_memo.get()}
+                            </time>
                         </span>
                     </span>
                     <span class="row-subject">{move || row_sig.with(|r| r.as_ref().map(|x| x.subject.clone()).unwrap_or_default())}</span>
@@ -2103,7 +2140,7 @@ fn MessageRow(
                 <div class="row-hover-actions" role="group" aria-label="Quick actions">
                     <Show when=move || !is_draft()>
                         <button type="button" class="icon-btn sm" class:pin-on=is_flagged
-                            title=move || if is_flagged() { "Unpin (s)" } else { "Pin (s)" }
+                            title=move || if is_flagged() { "Unpin (p)" } else { "Pin (p)" }
                             aria-label=move || if is_flagged() { "Unpin" } else { "Pin" }
                             on:click=move |ev| quick_act(ev, if is_flagged() { MessageAction::Unpin } else { MessageAction::Pin })>
                             {icon("pin")}

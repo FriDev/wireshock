@@ -118,6 +118,7 @@ pub enum Overlay {
     Help,
     Palette,
     Move(Vec<MessageId>),
+    Snooze(Vec<MessageId>),
     Backup,
     Restore,
 }
@@ -297,6 +298,12 @@ impl App {
 
     pub fn account(&self, id: &str) -> Option<Account> {
         self.accounts.with_untracked(|a| a.iter().find(|x| x.id == id).cloned())
+    }
+
+    pub fn visible_unread(&self, folder: &Folder) -> u32 {
+        self.inbox_counts.with(|counts| {
+            folder.unread.saturating_sub(counts.snoozed_unread.get(&folder.id).copied().unwrap_or(0))
+        })
     }
 
     pub fn folder_role(&self, folder_id: FolderId) -> FolderRole {

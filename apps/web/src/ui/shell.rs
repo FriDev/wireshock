@@ -273,9 +273,17 @@ fn shortcuts(app: App, ctx: ListCtx) {
             "e" if in_mail && has_target => act_selected_or_open(MessageAction::Archive),
             "#" | "Delete" if in_mail && has_target => act_selected_or_open(MessageAction::Trash),
             "!" if in_mail && has_target => act_selected_or_open(MessageAction::Spam),
-            "s" | "p" if in_mail && has_target => {
+            "s" if in_mail && has_target => {
+                let ids = selected_ids();
+                super::overlays::open_snooze(app, if ids.is_empty() {
+                    open.map(|id| ctx.ids_for(id)).unwrap_or_default()
+                } else {
+                    ids
+                });
+            }
+            "p" if in_mail && has_target => {
                 let sel_ids = selected_ids();
-                let ids = if !sel_ids.is_empty() { sel_ids } else { ctx.ids_for(open.unwrap()) };
+                let ids = if !sel_ids.is_empty() { sel_ids } else { open.map(|id| ctx.ids_for(id)).unwrap_or_default() };
                 let flagged = app.messages.with_untracked(|m| ids.iter().any(|i| m.get(i).is_some_and(|x| x.flags.flagged)));
                 act_selected_or_open(if flagged { MessageAction::Unpin } else { MessageAction::Pin });
             }

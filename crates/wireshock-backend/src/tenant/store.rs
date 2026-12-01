@@ -26,6 +26,14 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 
+/// Hide folder copies of the same mail when its inbox copy has a reminder.
+pub const NO_SNOOZED_COPY: &str = "NOT EXISTS (
+    SELECT 1 FROM messages AS hidden
+    WHERE hidden.snoozed_until IS NOT NULL AND hidden.account_id = messages.account_id
+      AND hidden.message_id_hdr = messages.message_id_hdr
+      AND hidden.folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+)";
+
 pub fn inbox_stream_filter(grouping: &InboxGrouping) -> (String, Vec<V>) {
     let keys = grouping.bundles().map(|group| V::Text(group.category.key())).collect::<Vec<_>>();
     if keys.is_empty() {
@@ -170,6 +178,10 @@ pub struct MsgRow {
     pub created_at: i64,
     pub seq: i64,
     pub decision_due: i64,
+    #[serde(default)]
+    pub snoozed_until: Option<i64>,
+    #[serde(default)]
+    pub resurfaced_at: Option<i64>,
 }
 
 impl MsgRow {
@@ -201,8 +213,14 @@ impl MsgRow {
         Category::parse(&self.category).unwrap_or_default()
     }
 
+    pub fn inbox_date(&self) -> i64 {
+        self.resurfaced_at.unwrap_or(self.date)
+    }
+
     pub fn summary(&self) -> MessageSummary {
         MessageSummary {
+            snoozed_until: self.snoozed_until,
+            resurfaced_at: self.resurfaced_at,
             search_only: self.on_demand == 2,
             id: self.id,
             account_id: self.account_id.clone(),
@@ -979,8 +997,8 @@ impl Store {
             self.exec(
                 "INSERT OR IGNORE INTO messages (id, account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr,
                    from_json, to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft,
-                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due, snoozed_until, resurfaced_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 p![
                     m.id,
                     &m.account_id,
@@ -1006,7 +1024,9 @@ impl Store {
                     m.on_demand,
                     m.created_at,
                     seq,
-                    m.decision_due
+                    m.decision_due,
+                    m.snoozed_until,
+                    m.resurfaced_at
                 ],
             )?;
             self.fts_reindex(m, "")?;
@@ -1071,13 +1091,13 @@ impl Store {
     pub fn enforce_cap(&self, folder: &FolderRow) -> SqlResult<usize> {
         let cap = folder.cache_cap() as i64;
         let n = self.delete_messages_where(
-            "id IN (SELECT id FROM messages WHERE folder_id = ? AND on_demand = 0 AND uid > 0
-                    ORDER BY date DESC, id DESC LIMIT -1 OFFSET ?)",
+            "id IN (SELECT id FROM messages WHERE folder_id = ? AND on_demand = 0 AND uid > 0 AND snoozed_until IS NULL
+                    ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC LIMIT -1 OFFSET ?)",
             p![folder.id, cap],
         )?;
         let stale = self.delete_messages_where(
-            "folder_id = ? AND on_demand > 0 AND created_at < ?",
-            p![folder.id, now_ms() - 24 * 3600 * 1000],
+            "folder_id = ? AND on_demand > 0 AND created_at < ? AND snoozed_until IS NULL AND (resurfaced_at IS NULL OR resurfaced_at < ?)",
+            p![folder.id, now_ms() - 24 * 3600 * 1000, now_ms() - 24 * 3600 * 1000],
         )?;
         Ok(n + stale)
     }
@@ -1085,10 +1105,10 @@ impl Store {
     pub fn page(&self, cond: &str, mut params: Vec<V>, before: Option<i64>, limit: usize) -> SqlResult<Vec<MsgRow>> {
         let mut q = format!("SELECT * FROM messages WHERE ({cond}) AND on_demand < 2");
         if let Some(b) = before {
-            q.push_str(" AND date < ?");
+            q.push_str(" AND COALESCE(resurfaced_at, date) < ?");
             params.push(V::Integer(b));
         }
-        q.push_str(" ORDER BY date DESC, id DESC LIMIT ?");
+        q.push_str(" ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC LIMIT ?");
         params.push(V::Integer(limit as i64));
         self.rows(&q, params)
     }
@@ -1168,9 +1188,9 @@ impl Store {
         let inbox_rows = self.rows::<InboxRow>(
             "SELECT account_id, thread_id, category, seen, flagged
              FROM messages
-             WHERE on_demand < 2
+             WHERE on_demand < 2 AND snoozed_until IS NULL
                AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
-             ORDER BY date DESC, id DESC",
+             ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC",
             p![],
         )?;
         // (account_id, thread_id) -> (latest_category, any_unread, any_flagged)
@@ -1206,11 +1226,12 @@ impl Store {
         }
 
         let pinned_rows = self.rows::<PinnedRow>(
-            "SELECT account_id, thread_id, seen
+            &format!("SELECT account_id, thread_id, seen
              FROM messages
-             WHERE on_demand < 2
+             WHERE on_demand < 2 AND snoozed_until IS NULL
                AND flagged = 1
-               AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))",
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))
+               AND {NO_SNOOZED_COPY}"),
             p![],
         )?;
         let mut pinned_threads: std::collections::HashMap<(String, String), bool> =
@@ -1235,8 +1256,21 @@ impl Store {
             }
         }
 
+        #[derive(Deserialize)]
+        struct SnoozedUnread {
+            folder_id: i64,
+            n: u32,
+        }
+        let snoozed_unread = self.rows::<SnoozedUnread>(
+            "SELECT folder_id, COUNT(*) AS n FROM messages
+             WHERE snoozed_until IS NOT NULL AND seen = 0
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             GROUP BY folder_id",
+            p![],
+        )?.into_iter().map(|row| (row.folder_id, row.n)).collect();
         Ok(InboxCounts {
             accounts: by_acc.into_values().collect(),
+            snoozed_unread,
         })
     }
 
@@ -1256,7 +1290,7 @@ impl Store {
         let settings = self.settings()?;
         let bundle_cap = (limit / 2).clamp(6, 12);
         let (filter, params) = inbox_stream_filter(&settings.inbox_grouping);
-        let inbox = "folder_id IN (SELECT id FROM folders WHERE role = 'inbox')";
+        let inbox = "snoozed_until IS NULL AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')";
         let mut rows = self.page(&format!("{inbox} AND {filter}"), params, None, limit)?;
         for group in settings.inbox_grouping.bundles() {
             rows.extend(self.page(
@@ -1265,10 +1299,11 @@ impl Store {
             )?);
         }
         let pinned_msgs = self.rows::<MsgRow>(
-            "SELECT * FROM messages
-             WHERE on_demand < 2 AND flagged = 1
+            &format!("SELECT * FROM messages
+             WHERE on_demand < 2 AND flagged = 1 AND snoozed_until IS NULL
                AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))
-             ORDER BY date DESC, id DESC LIMIT 20",
+               AND {NO_SNOOZED_COPY}
+             ORDER BY COALESCE(resurfaced_at, date) DESC, id DESC LIMIT 20"),
             p![],
         )?;
         let cap = rows.len() + pinned_msgs.len();
@@ -1501,9 +1536,61 @@ impl Store {
         )
     }
 
+    pub fn set_snooze(&self, ids: &[i64], until: Option<i64>, now: i64) -> SqlResult<()> {
+        let seq = self.alloc_seqs(ids.len() as i64)?;
+        let ids = serde_json::to_string(ids).expect("message ids serialize");
+        self.exec(
+            "UPDATE messages SET snoozed_until = ?1, seq = ?2 + requested.key,
+                 resurfaced_at = CASE WHEN ?1 IS NULL AND snoozed_until IS NOT NULL
+                                     AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+                                     THEN MAX(date, ?3 - requested.key) ELSE resurfaced_at END
+             FROM json_each(?4) AS requested
+             WHERE messages.id = requested.value",
+            p![until, seq, now, ids],
+        )
+    }
+
+    pub fn next_snooze_at(&self) -> SqlResult<Option<i64>> {
+        #[derive(Deserialize)]
+        struct Due {
+            snoozed_until: i64,
+        }
+        Ok(self.row::<Due>(
+            "SELECT snoozed_until FROM messages WHERE snoozed_until IS NOT NULL ORDER BY snoozed_until LIMIT 1",
+            p![],
+        )?.map(|row| row.snoozed_until))
+    }
+
+    pub fn release_snoozes(&self, now: i64) -> SqlResult<Vec<MsgRow>> {
+        // Each returned message needs a distinct change sequence for cursor pagination.
+        let due = self.rows::<IdRow>(
+            "SELECT id FROM messages WHERE snoozed_until <= ? ORDER BY snoozed_until, id LIMIT 20",
+            p![now],
+        )?;
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        let seq = self.alloc_seqs(due.len() as i64)?;
+        let ids = due.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        let ids = serde_json::to_string(&ids).expect("message ids serialize");
+        self.rows(
+            "UPDATE messages
+             SET snoozed_until = NULL, seq = ? + requested.key,
+                 resurfaced_at = CASE WHEN folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+                                     THEN MAX(date, ? - requested.key) ELSE resurfaced_at END
+             FROM json_each(?) AS requested
+             WHERE messages.id = requested.value AND snoozed_until <= ?
+             RETURNING *",
+            p![seq, now, ids, now],
+        )
+    }
+
     pub fn unread_inbox_total(&self) -> SqlResult<u32> {
         Ok(self
-            .count("SELECT COALESCE(SUM(unread), 0) AS n FROM folders WHERE role = 'inbox'", p![])?
+            .count("SELECT COALESCE(SUM(MAX(0, unread - (
+                SELECT COUNT(*) FROM messages WHERE folder_id = folders.id
+                AND snoozed_until IS NOT NULL AND seen = 0
+            ))), 0) AS n FROM folders WHERE role = 'inbox'", p![])?
             .max(0) as u32)
     }
 

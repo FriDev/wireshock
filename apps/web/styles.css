@@ -5921,3 +5921,26 @@ textarea {
     touch-action: manipulation;
   }
 }
+
+.snooze-current {
+  margin: 0 0 8px;
+}
+.snooze-presets button {
+  min-height: 44px;
+}
+.snooze-custom {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+}
+.snooze-custom label {
+  font-weight: 600;
+}
+.snooze-custom input {
+  min-width: 0;
+  min-height: 44px;
+  font-size: 16px;
+}
+.snooze-status:empty {
+  display: none;
+}

@@ -380,6 +380,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
 
     let flagged = Memo::new(move |_| thread.with(|t| t.iter().any(|m| m.flags.flagged)));
     let account = Memo::new(move |_| head.get().and_then(|h| app.accounts.with(|a| a.iter().find(|x| x.id == h.account_id).cloned())));
+    let snoozed_until = Memo::new(move |_| head.get().and_then(|m| m.snoozed_until));
     let head_role = Memo::new(move |_| head.get().map(|h| app.folder_role(h.folder_id)).unwrap_or(FolderRole::Other));
     let in_trash = Memo::new(move |_| matches!(head_role.get(), FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts));
     let in_spam = Memo::new(move |_| head_role.get() == FolderRole::Spam);
@@ -483,6 +484,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                 <button class="icon-btn" title="Archive (e)" aria-label="Archive" on:click=move |_| act_on_open(app, MessageAction::Archive)>{icon("archive")}</button>
                             }.into_any()
                         }}
+                        <Show when=move || head_role.get() == FolderRole::Inbox && head.get().is_some_and(|m| !m.search_only)>
+                            <button class="icon-btn" title=move || if snoozed_until.get().is_some() { "Manage snooze (s)" } else { "Snooze (s)" }
+                                aria-label=move || if snoozed_until.get().is_some() { "Manage snooze" } else { "Snooze" }
+                                on:click=move |_| super::overlays::open_snooze(app, super::list::ctx().ids_for(id))>{icon("clock")}</button>
+                        </Show>
                         <button class="icon-btn" title=move || if in_trash.get() { "Delete forever (#)" } else { "Trash (#)" } aria-label="Trash"
                             on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}</button>
                         <button class="icon-btn" title="Move to… (v)" aria-label="Move" on:click=move |_| {
@@ -501,7 +507,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     </div>
                     <div class="bar-group">
                         <button class="icon-btn" class:pin-on=move || flagged.get()
-                            title=move || if flagged.get() { "Unpin (s)" } else { "Pin (s)" }
+                            title=move || if flagged.get() { "Unpin (p)" } else { "Pin (p)" }
                             aria-label="Pin" aria-pressed=move || flagged.get().to_string()
                             on:click=move |_| act_on_open(app, if flagged.get_untracked() { MessageAction::Unpin } else { MessageAction::Pin })>{icon("pin")}</button>
                         <button class="icon-btn" title="Mark unread (u)" aria-label="Mark unread" on:click=move |_| {

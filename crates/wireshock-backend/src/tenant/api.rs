@@ -127,6 +127,11 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         }
         // -- messages ------------------------------------------------------------------
         (Method::GET, ["messages"]) => json(&messages::page(&ctx, q).await?),
+        (Method::POST, ["messages", "snooze"]) => {
+            let request: SnoozeRequest = req.json()?;
+            super::snooze::set(&ctx, request).await?;
+            remember(&ctx, op_id, &OkResponse { ok: true })
+        }
         (Method::POST, ["messages", "actions"]) => {
             let a: ActionRequest = req.json()?;
             json(&actions::handle(&ctx, a).await?)

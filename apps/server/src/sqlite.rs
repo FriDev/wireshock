@@ -211,6 +211,62 @@ mod tests {
     }
 
     #[test]
+    fn inbox_snoozes_survive_migration_and_release_into_paginated_changes() {
+        use std::rc::Rc;
+        use wireshock_backend::tenant::{schema, store::Store};
+        use wireshock_types::FolderRole;
+
+        let store = Store::new(Rc::new(TenantDb(Connection::open_in_memory().unwrap())));
+        schema::migrate(&store).unwrap();
+        let fid = store.upsert_folder("acc", "INBOX", "INBOX", "Inbox", None, FolderRole::Inbox, true).unwrap();
+        store.exec("DROP INDEX messages_snoozed_until", vec![]).unwrap();
+        store.exec("ALTER TABLE messages DROP COLUMN snoozed_until", vec![]).unwrap();
+        store.exec("ALTER TABLE messages DROP COLUMN resurfaced_at", vec![]).unwrap();
+        store.meta_set("schema_version", "4").unwrap();
+        for id in 1..=2 {
+            store.exec(
+                "INSERT INTO messages (id, account_id, folder_id, uid, thread_id, from_json, to_json, cc_json,
+                 subject, snippet, date, seen, flagged, answered, draft, has_attachments, category, size, created_at, seq)
+                 VALUES (?1, 'acc', ?2, ?1, CAST(?1 AS TEXT), '{}', '[]', '[]',
+                 '', '', ?1 * 1000, 0, 0, 0, 0, 0, 'people', 0, 0, 0)",
+                vec![SqlValue::Integer(id), SqlValue::Integer(fid)],
+            ).unwrap();
+        }
+        schema::migrate(&store).unwrap();
+        store.set_folder_counts(fid, 2, 2).unwrap();
+        let before_snooze = store.current_seq().unwrap();
+        store.set_snooze(&[1, 2], Some(10_000), 3_000).unwrap();
+
+        schema::migrate(&store).unwrap();
+        assert_eq!(store.next_snooze_at().unwrap(), Some(10_000));
+        assert_eq!(store.unread_inbox_total().unwrap(), 0);
+        assert!(store.bootstrap_changes(10).unwrap().messages.is_empty());
+        let first = store.changes(before_snooze, 1).unwrap();
+        assert!(first.more);
+        assert_eq!(first.messages[0].snoozed_until, Some(10_000));
+        let second = store.changes(first.cursor, 1).unwrap();
+        assert_eq!(second.messages[0].snoozed_until, Some(10_000));
+        assert_ne!(first.messages[0].id, second.messages[0].id);
+        assert!(store.release_snoozes(9_999).unwrap().is_empty());
+
+        let returned = store.release_snoozes(10_000).unwrap();
+        assert_eq!(returned.len(), 2);
+        assert!(returned.iter().all(|row| row.snoozed_until.is_none() && row.inbox_date() >= 9_999));
+        assert!(store.release_snoozes(10_001).unwrap().is_empty());
+        assert_eq!(store.next_snooze_at().unwrap(), None);
+        assert_eq!(store.unread_inbox_total().unwrap(), 2);
+        let inbox = store.bootstrap_changes(10).unwrap().messages;
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].date, 1000);
+        assert_eq!(inbox[0].resurfaced_at, Some(10_000));
+
+        store.set_snooze(&[1], Some(20_000), 12_000).unwrap();
+        store.set_snooze(&[1], None, 13_000).unwrap();
+        assert_eq!(store.message(1).unwrap().unwrap().inbox_date(), 13_000);
+        assert!(store.release_snoozes(20_000).unwrap().is_empty());
+    }
+
+    #[test]
     fn store_sender_category_recategorize_and_settings_sync() {
         use std::rc::Rc;
         use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};

@@ -14,8 +14,8 @@ pub fn Sidebar() -> impl IntoView {
         Route::Mail { mailbox, .. } => Some(mailbox),
         _ => None,
     });
-    let total_unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Inbox).map(|x| x.unread).sum::<u32>()));
-    let role_unread = move |r: FolderRole| app.folders.with(|f| f.values().filter(|x| x.role == r).map(|x| x.unread).sum::<u32>());
+    let total_unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Inbox).map(|x| app.visible_unread(x)).sum::<u32>()));
+    let role_unread = move |r: FolderRole| app.folders.with(|f| f.values().filter(|x| x.role == r).map(|x| app.visible_unread(x)).sum::<u32>());
     let pinned_count = Memo::new(move |_| {
         if let Some(c) = app.category_count(None, router::InboxCategory::Pinned) {
             return c.total as usize;
@@ -23,7 +23,7 @@ pub fn Sidebar() -> impl IntoView {
         app.messages.with(|m| {
             let mut threads = HashSet::new();
             for x in m.values() {
-                if x.flags.flagged {
+                if x.flags.flagged && x.snoozed_until.is_none() {
                     threads.insert((x.account_id.as_str(), x.thread_id.as_str()));
                 }
             }
@@ -83,6 +83,7 @@ pub fn Sidebar() -> impl IntoView {
             <div class="side-scroll">
                 <div class="nav-group">
                     {item(Mailbox::All, "All inboxes", "layers", Signal::derive(move || total_unread.get()), false)}
+                    {item(Mailbox::Snoozed, "Snoozed", "clock", Signal::derive(|| 0), true)}
                     {item(Mailbox::Pinned, "Pinned", "pin", Signal::derive(move || pinned_count.get() as u32), true)}
                 </div>
                 <div class="nav-group">
@@ -135,7 +136,7 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
     let id_c = id.clone();
     let id_d = id.clone();
     let is_exp = Memo::new(move |_| expanded.with(|e| e.contains(&id_a)));
-    let unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.account_id == id_b && x.role == FolderRole::Inbox).map(|x| x.unread).sum::<u32>()));
+    let unread = Memo::new(move |_| app.folders.with(|f| f.values().filter(|x| x.account_id == id_b && x.role == FolderRole::Inbox).map(|x| app.visible_unread(x)).sum::<u32>()));
     let folders = Memo::new(move |_| {
         let mut v: Vec<Folder> = app.folders.with(|f| f.values().filter(|x| x.account_id == id_c && x.selectable && x.role != FolderRole::Inbox).cloned().collect());
         let rank = |r: FolderRole| match r {
@@ -209,7 +210,7 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
                                    class:active=is_active style=format!("--depth:{}", depth.min(4)) on:click=move |_| app.drawer.set(false)>
                                     {icon(role_icon(f.role))}
                                     <span class="nav-label">{f.name.clone()}</span>
-                                    <span class="nav-count muted">{if f.unread > 0 { f.unread.to_string() } else { String::new() }}</span>
+                                    <span class="nav-count muted">{move || { let n = app.visible_unread(&f); if n > 0 { n.to_string() } else { String::new() } }}</span>
                                 </a>
                             }
                         }
