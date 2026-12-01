@@ -61,6 +61,8 @@ pub fn from_env(env: &Env) -> Config {
         ))(),
         dev_mode,
         signups,
+        self_hosted: false,
+        setup_code: None,
         instance_name: env_str(env, "INSTANCE_NAME"),
         google_login,
         master_key: env_str(env, "MASTER_KEY"),

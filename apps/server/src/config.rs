@@ -313,6 +313,8 @@ impl Config {
             ))(),
             dev_mode: self.dev_mode,
             signups: self.signups,
+            self_hosted: true,
+            setup_code: env("SETUP_CODE"),
             instance_name: self.instance_name.clone(),
             google_login: self
                 .google_login

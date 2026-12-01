@@ -24,18 +24,44 @@ browser ──HTTPS──▶ reverse proxy (Caddy, nginx…) ──HTTP──▶
 * About 50 MB RAM plus ~1–2 MB per connected account; disk for the mail
   cache (headers, snippets, up to 150 MB of message bodies per user).
 
+## One-line Linux installer
+
+On x86-64 or ARM64 Linux with Docker Engine and Docker Compose v2, run this
+from an account that can use Docker:
+
+```sh
+(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl --proto '=https' -fsSL https://raw.githubusercontent.com/FriDev/wireshock/main/install.sh -o "$tmp" && sh "$tmp")
+```
+
+1. **Choose where to open WireShock.** Enter a domain, with its DNS record
+   pointing to this server and inbound TCP ports 80 and 443 open, for automatic
+   HTTPS. Press Enter to use `http://localhost:8080`. On a remote host, forward
+   that local port with `ssh -N -L 8080:127.0.0.1:8080 user@server`.
+2. **Create your administrator account.** Open the printed address and enter the
+   setup code, your email, and optionally your name. Save a passkey when
+   prompted. You can then connect your first mailbox.
+
+The installer pulls a prebuilt image when available and builds from source
+otherwise. It keeps Compose files under
+`${XDG_DATA_HOME:-$HOME/.local/share}/wireshock` (override with
+`WIRESHOCK_INSTALL_DIR`) and saves mail data and HTTPS certificates in named
+Docker volumes. Rerun the same command to update WireShock. It reuses the
+saved settings and data.
+
 ## Quick start with Docker
 
 ```sh
 git clone https://github.com/FriDev/wireshock && cd wireshock
 export WIRESHOCK_DOMAIN=mail.example.com      # DNS A/AAAA record → this host
+export WIRESHOCK_SETUP_CODE=$(openssl rand -hex 24)
 docker compose --profile tls up -d --build    # WireShock + Caddy (automatic HTTPS)
 docker compose logs -f wireshock
 ```
 
 Open `https://mail.example.com` and create the first account — **the first
-user becomes the instance admin** (no invite needed). Everyone after that needs
-an invite (default policy `invite`):
+user becomes the instance admin**. Set `WIRESHOCK_SETUP_CODE` before starting
+to require a private code during setup. Keep the code available when you open
+WireShock. Everyone after that needs an invite (default policy `invite`):
 
 ```sh
 docker compose exec wireshock wireshock admin invite --note "for Alex"
@@ -102,7 +128,8 @@ from `--config` / `WIRESHOCK_CONFIG`, else `./wireshock.toml` if present) →
 | `port` | `WIRESHOCK_PORT` | `8080` | Listen port. |
 | `data_dir` | `WIRESHOCK_DATA_DIR` | `./data` (`/data` in Docker) | Databases and secrets. |
 | `web_dir` | `WIRESHOCK_WEB_DIR` | embedded | Serve the PWA from this directory. |
-| `signups` | `WIRESHOCK_SIGNUPS` | `invite` | `open` (anyone), `invite` (admin-issued codes), `closed` (no new users). The first user can always sign up and becomes admin. |
+| `signups` | `WIRESHOCK_SIGNUPS` | `invite` | `open` (anyone), `invite` (admin-issued codes), `closed` (no new users). The first user becomes admin. A configured setup code is required to claim a new instance. |
+| — | `WIRESHOCK_SETUP_CODE` | — | Secret required to claim a fresh instance. The Linux installer generates it automatically. To secure a manual install, set a random code such as the output of `openssl rand -hex 24` before exposing the server. |
 | `instance_name` | `WIRESHOCK_INSTANCE_NAME` | — | Shown in the app and as the passkey relying-party name. |
 | `rp_id` | `WIRESHOCK_RP_ID` | host of `public_url` | WebAuthn RP ID (set to a parent domain to share passkeys across subdomains). |
 | `log` | `WIRESHOCK_LOG` | `info` | Log filter, e.g. `info,wireshock_backend=debug`. |
@@ -190,7 +217,7 @@ server.
   (`<public_url>/#/signup?invite=CODE`). Codes are single-use and expire after
   7 days by default; `--email` restricts a code to one address.
 * `signups = "closed"`: nobody new can sign up.
-* The **first** user of an instance can always sign up and becomes admin.
+* The **first** user becomes admin and uses the setup code if one is configured.
 
 Admin API (session of an admin user; mutating calls need the
 `X-WireShock: 1` header like every other API call):

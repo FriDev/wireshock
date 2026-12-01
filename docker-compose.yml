@@ -14,6 +14,7 @@ services:
     init: true
     environment:
       WIRESHOCK_PUBLIC_URL: https://${WIRESHOCK_DOMAIN:-mail.example.com}
+      WIRESHOCK_SETUP_CODE: ${WIRESHOCK_SETUP_CODE:-}
       WIRESHOCK_SIGNUPS: invite            # open | invite | closed
       # If Caddy is the only proxy and clients cannot reach WireShock directly:
       # WIRESHOCK_TRUST_PROXY: private

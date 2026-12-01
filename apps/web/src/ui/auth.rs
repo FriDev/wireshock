@@ -31,6 +31,7 @@ fn passkey_error(e: &wasm_bindgen::JsValue) -> String {
 /// Friendly text for signup-policy errors (also used for `#/login?error=`).
 fn policy_message(code: &str, fallback: &str) -> String {
     match code {
+        "setup_code_required" => "Enter the setup code printed by the WireShock installer.".into(),
         "invalid_invite" => "That invite code isn't valid anymore. It may have expired or already been used. Ask for a new one.".into(),
         "invite_required" if fallback.contains("invalid") || fallback.contains("expired") || fallback.contains("used") => {
             "That invite code isn't valid anymore. It may have expired or already been used. Ask for a new one.".into()
@@ -51,13 +52,19 @@ fn api_error(e: ApiErr) -> String {
 async fn finish_sign_in(app: App, s: SessionInfo) {
     if let Some(u) = s.user {
         sync::use_session(app, u).await;
+        app.server_info.update(|info| if let Some(info) = info {
+            info.setup_required = false;
+            info.setup_code_required = false;
+        });
     }
 }
 
 #[component]
 pub fn AuthScreen() -> impl IntoView {
     let app = app();
-    let mode = RwSignal::new(Mode::SignIn);
+    let setup = move || app.server_info.with(|info| info.as_ref().is_some_and(|i| i.setup_required));
+    let setup_code_required = move || app.server_info.with(|info| info.as_ref().is_some_and(|i| i.setup_code_required));
+    let mode = RwSignal::new(if setup() { Mode::SignUp } else { Mode::SignIn });
     let email = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let code = RwSignal::new(String::new());
@@ -75,7 +82,7 @@ pub fn AuthScreen() -> impl IntoView {
         }
         Route::Login(e) => {
             error.set(e.map(|e| policy_message(&e, "Sign-in didn't complete. Please try again.")));
-            mode.set(Mode::SignIn);
+            mode.set(if setup() { Mode::SignUp } else { Mode::SignIn });
         }
         _ => {}
     });
@@ -121,8 +128,11 @@ pub fn AuthScreen() -> impl IntoView {
             js::focus_el("#auth-email");
             return false;
         }
-        // The server enforces the policy (the very first user needs no
-        // invite), so an empty invite field isn't blocked here.
+        if setup_code_required() && invite_code().is_none() {
+            error.set(Some("Enter the setup code printed by the installer.".into()));
+            js::focus_el("#setup-code");
+            return false;
+        }
         true
     };
 
@@ -239,19 +249,32 @@ pub fn AuthScreen() -> impl IntoView {
         mode.set(to);
     };
 
+    let setup_address = move || app.server_info.with(|info| info.as_ref().map(|i| i.public_url.clone()).unwrap_or_default());
+    let setup_origin_matches = move || web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .is_some_and(|origin| origin == setup_address());
+
     let google_href = move || match invite_code() {
         Some(c) if mode.get() == Mode::SignUp => format!("/api/auth/google/start?invite={}", api::enc(&c)),
         _ => "/api/auth/google/start".to_string(),
     };
 
     view! {
-        <main class="auth">
-            <div class="auth-card">
-                <div class="auth-brand">
+        <main class="auth" class:instance-setup=setup>
+            <Show when=setup>
+                <div class="setup-brand">
+                    <div class="setup-lockup">
+                        {logo("setup-logo")}
+                        <span>"WireShock"</span>
+                    </div>
+                </div>
+            </Show>
+            <div class="auth-card" class:setup-content=setup>
+                <Show when=move || !setup()><div class="auth-brand">
                     {logo("auth-logo")}
                     <span class="auth-word">"WireShock"</span>
                     {move || app.instance_name().map(|n| view! { <span class="auth-instance" title="This WireShock server">{n}</span> })}
-                </div>
+                </div></Show>
                 {move || match mode.get() {
                     Mode::CodeSent => view! {
                         <div class="auth-sent">
@@ -285,6 +308,60 @@ pub fn AuthScreen() -> impl IntoView {
                             </div>
                         </div>
                     }.into_any(),
+                    _ if setup() => {
+                        let origin_matches = setup_origin_matches();
+                        let methods = methods.get();
+                        let passkey = methods.passkey && js::passkey_supported();
+                        let email_available = methods.magic_link;
+                        let can_signup = origin_matches && (email_available || passkey);
+                        view! {
+                            <h1 id="setup-title" class="auth-title">"Set up WireShock"</h1>
+                            <p class="auth-sub">"Create the administrator account for this server. Once you’re signed in, you can connect your first mailbox."</p>
+                            {(!origin_matches).then(|| view! {
+                                <p class="form-error" role="alert">"Open WireShock at its configured address to finish setup: "<strong>{setup_address()}</strong></p>
+                            })}
+                            {(origin_matches && !can_signup).then(|| view! {
+                                <p class="form-error" role="alert">"Open this page in a browser that supports passkeys. If you’re connecting remotely, use HTTPS or a localhost tunnel."</p>
+                            })}
+                            {can_signup.then(|| view! {
+                                <form class="auth-form setup-form" on:submit=on_submit>
+                                    {setup_code_required().then(|| view! {
+                                        <label class="field">
+                                            <span>"Setup code"</span>
+                                            <input id="setup-code" type="password" autocomplete="off" spellcheck="false"
+                                                aria-describedby="setup-code-help" required
+                                                prop:value=move || invite.get() on:input=move |ev| invite.set(event_target_value(&ev)) />
+                                            <small id="setup-code-help">"Use the code printed in the terminal on your server."</small>
+                                        </label>
+                                    })}
+                                    {(!email_available).then(|| view! {
+                                        <label class="field">
+                                            <span>"Name "<small>"(optional)"</small></span>
+                                            <input type="text" autocomplete="name" maxlength="80"
+                                                prop:value=move || name.get() on:input=move |ev| name.set(event_target_value(&ev)) />
+                                        </label>
+                                    })}
+                                    <label class="field">
+                                        <span>"Administrator email"</span>
+                                        <input id="auth-email" type="email" inputmode="email" autocomplete="email" required
+                                            prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) />
+                                    </label>
+                                    <Show when=move || error.get().is_some()>
+                                        <p class="form-error" role="alert">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
+                                    </Show>
+                                    <button class="btn primary lg block" type="submit" disabled=move || busy.get()>
+                                        {icon(if email_available { "mail" } else { "key" })}
+                                        {move || if busy.get() { "Continue in your browser…" } else if email_available {
+                                            "Email me a verification code"
+                                        } else { "Create administrator passkey" }}
+                                    </button>
+                                    {(!email_available).then(|| view! {
+                                        <p class="setup-help">"Use your device or password manager to save the passkey you’ll sign in with."</p>
+                                    })}
+                                </form>
+                            })}
+                        }.into_any()
+                    }
                     m => {
                         let signup = m == Mode::SignUp;
                         let pk = methods.get().passkey && js::passkey_supported();
@@ -355,7 +432,7 @@ pub fn AuthScreen() -> impl IntoView {
                     }
                 }}
             </div>
-            <footer class="auth-foot">
+            <Show when=move || !setup()><footer class="auth-foot">
                 <p>{icon("lock")}"Free, fast, and private. We never sell or read your mail."</p>
                 {js::is_android_wrapper().then(|| view! {
                     <button class="link" type="button" on:click=move |_| js::open_android_connection()>"Connection settings"</button>
@@ -363,7 +440,7 @@ pub fn AuthScreen() -> impl IntoView {
                 <Show when=move || !demo.get()>
                     <a class="link" href="/?demo">"Try the demo"</a>
                 </Show>
-            </footer>
+            </footer></Show>
         </main>
     }
 }

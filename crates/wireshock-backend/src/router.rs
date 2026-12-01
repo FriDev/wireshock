@@ -61,15 +61,20 @@ fn check_origin(req: &Request, env: &Env) -> ApiResult<()> {
     Ok(())
 }
 
-pub fn server_info(env: &Env) -> ServerInfo {
-    ServerInfo {
+async fn server_info(env: &Env) -> ApiResult<Response> {
+    let setup_required = env.cfg.self_hosted && env.db.user_count().await? == 0;
+    let mut response = http::json(&ServerInfo {
         name: "WireShock".into(),
         version: env.cfg.version.clone(),
         signups: env.cfg.signups.as_str().into(),
         instance_name: env.cfg.instance_name.clone(),
         public_url: env.cfg.app_origin.clone(),
         push: env.cfg.vapid_private_key.is_some(),
-    }
+        setup_required,
+        setup_code_required: setup_required && env.cfg.setup_code.is_some(),
+    })?;
+    response.set_header("cache-control", "no-store");
+    Ok(response)
 }
 
 async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Response> {
@@ -102,7 +107,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         (&Method::GET, ["push", "android", "config"]) => {
             return http::json(&env.cfg.android_push.as_ref().map(|push| push.client()));
         }
-        (&Method::GET, ["info"]) => return http::json(&server_info(env)),
+        (&Method::GET, ["info"]) => return server_info(env).await,
         (&Method::GET, ["auth", "session"]) => {
             let authed = auth::authenticate(env, &req).await?;
             let resp = auth::get_session(env, authed.as_ref()).await?;

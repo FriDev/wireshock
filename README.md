@@ -39,11 +39,13 @@ Both editions run the same open-source code: one PWA and one backend core, with 
 
 ## Self-hosting
 
+On Linux with Docker and the Docker Compose v2 plugin, paste this into your terminal:
+
 ```sh
-docker compose up -d          # see docs/SELF_HOSTING.md for configuration
+(tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl --proto '=https' -fsSL https://raw.githubusercontent.com/FriDev/wireshock/main/install.sh -o "$tmp" && sh "$tmp")
 ```
 
-Passkeys and push notifications require HTTPS. Full guide: **[docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)**.
+Enter a domain for automatic HTTPS or press Enter for a localhost install. Open the address the installer prints, enter the setup code, and create your administrator passkey. See the [self-hosting guide](docs/SELF_HOSTING.md) for manual installs and configuration.
 
 ## Android
 

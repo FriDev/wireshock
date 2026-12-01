@@ -1,5 +1,5 @@
 //! Signup policy (`open` / `invite` / `closed`). The very first user of an
-//! instance can always sign up and becomes its admin.
+//! instance becomes its admin and needs the operator code when configured.
 
 use crate::db::UserRow;
 use crate::env::{Env, Signups};
@@ -11,10 +11,16 @@ pub fn clean_invite(code: Option<&str>) -> Option<String> {
 }
 
 /// May `email` create a new account? Returns the invite code that will be
-/// consumed on creation, if one is needed.
+/// consumed on creation, or the operator code for first-time setup.
 pub async fn check(env: &Env, email: &str, invite: Option<&str>) -> ApiResult<Option<String>> {
     if env.db.user_count().await? == 0 {
-        return Ok(None);
+        return match &env.cfg.setup_code {
+            Some(expected) => clean_invite(invite)
+                .filter(|code| crate::util::ct_eq(code.as_bytes(), expected.as_bytes()))
+                .map(Some)
+                .ok_or_else(|| ApiErr::new(403, "setup_code_required", "Enter the setup code from your WireShock installer")),
+            None => Ok(None),
+        };
     }
     match env.cfg.signups {
         Signups::Open => Ok(None),
@@ -47,13 +53,17 @@ pub async fn create_user(
     invite: Option<&str>,
 ) -> ApiResult<UserRow> {
     let code = check(env, email, invite).await?;
-    if let Some(code) = &code {
+    let claiming = code.as_deref().zip(env.cfg.setup_code.as_deref()).is_some_and(
+        |(code, expected)| crate::util::ct_eq(code.as_bytes(), expected.as_bytes()),
+    );
+    let invite = code.filter(|_| !claiming);
+    if let Some(code) = &invite {
         if !env.db.consume_invite(code, email, email).await? {
             return Err(ApiErr::invalid_invite("This invite code is invalid, expired or already used"));
         }
     }
-    let user = env.db.create_user(email, name, avatar_url, verified, webauthn_handle).await?;
-    if let Some(code) = &code {
+    let user = env.db.create_user(email, name, avatar_url, verified, webauthn_handle, claiming).await?;
+    if let Some(code) = &invite {
         env.db.set_invite_user(code, &user.id).await?;
     }
     if user.is_admin != 0 {

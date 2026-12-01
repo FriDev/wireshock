@@ -408,6 +408,11 @@ pub struct ServerInfo {
     /// Base URL the server believes it is served from (used for OAuth redirect hints).
     pub public_url: String,
     pub push: bool,
+    /// An empty self-hosted instance still needs its first administrator.
+    #[serde(default)]
+    pub setup_required: bool,
+    #[serde(default)]
+    pub setup_code_required: bool,
 }
 
 // ---------------------------------------------------------------------------

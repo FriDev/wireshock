@@ -106,6 +106,7 @@ impl Db {
         avatar_url: Option<&str>,
         verified: bool,
         webauthn_handle: Option<&str>,
+        first_only: bool,
     ) -> ApiResult<UserRow> {
         let id = new_id("usr");
         let handle = webauthn_handle
@@ -113,13 +114,20 @@ impl Db {
             .unwrap_or_else(|| b64url(&random_bytes::<16>()));
         self.run(
             "INSERT INTO users (id, email, name, avatar_url, email_verified, webauthn_handle, created_at, is_admin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COUNT(*) = 0 FROM users))",
-            p![id.as_str(), email, name, avatar_url, verified, handle, now_ms()],
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NOT EXISTS (SELECT 1 FROM users)
+             WHERE NOT ?8 OR NOT EXISTS (SELECT 1 FROM users)",
+            p![id.as_str(), email, name, avatar_url, verified, handle, now_ms(), first_only],
         )
         .await?;
         self.user_by_id(&id)
             .await?
-            .ok_or_else(|| ApiErr::internal("user insert failed"))
+            .ok_or_else(|| {
+                if first_only {
+                    ApiErr::conflict("Instance setup is complete. Reload the page to sign in.")
+                } else {
+                    ApiErr::internal("user insert failed")
+                }
+            })
     }
 
     /// The existing user owning a *verified* email address, if any.

@@ -6216,3 +6216,104 @@ textarea {
     right: auto;
   }
 }
+
+
+/* First administrator setup on a self-hosted instance. */
+.auth.instance-setup {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
+  gap: 0;
+  background: var(--surface);
+}
+
+.setup-brand {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  padding: 48px 24px;
+  background:
+    radial-gradient(ellipse at 88% 90%, #127eac 0%, transparent 58%),
+    radial-gradient(ellipse at 4% 6%, #225ac5 0%, transparent 63%),
+    #0f2557;
+  color: #fff;
+}
+
+.setup-lockup {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  font-size: clamp(28px, 4.5vw, 64px);
+  font-weight: 750;
+  letter-spacing: -0.035em;
+}
+
+.setup-logo {
+  display: block;
+  width: clamp(64px, 9vw, 128px);
+  height: auto;
+  aspect-ratio: 1;
+}
+
+.instance-setup .setup-content {
+  align-self: center;
+  justify-self: center;
+  width: min(100%, 540px);
+  padding: calc(40px + var(--sat)) clamp(24px, 5vw, 60px) calc(40px + var(--sab));
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.setup-content .auth-title {
+  font-size: clamp(30px, 3.6vw, 46px);
+}
+
+.setup-content .form-error {
+  overflow-wrap: anywhere;
+}
+
+.setup-content small,
+.setup-help {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.setup-content input,
+.setup-content .btn {
+  min-height: 44px;
+  font-size: 16px;
+}
+
+@media (max-width: 700px) {
+  .auth.instance-setup {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .setup-brand {
+    padding: calc(24px + var(--sat)) 24px 24px;
+  }
+
+  .setup-lockup {
+    flex-direction: row;
+    gap: 12px;
+    font-size: 25px;
+  }
+
+  .setup-logo {
+    width: 42px;
+  }
+
+  .instance-setup .setup-content {
+    align-self: start;
+    padding: 32px 24px calc(32px + var(--sab));
+  }
+}

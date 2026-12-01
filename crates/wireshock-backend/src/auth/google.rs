@@ -242,7 +242,7 @@ pub async fn callback(env: &Env, req: &Request) -> ApiResult<Response> {
     .await
     {
         Ok(u) => u,
-        Err(e) if e.code == "invite_required" || e.code == "invalid_invite" || e.code == "signups_closed" => return fail(e.code),
+        Err(e) if matches!(e.code, "invite_required" | "invalid_invite" | "signups_closed" | "setup_code_required") => return fail(e.code),
         Err(e) => return Err(e),
     };
     let response = match android {

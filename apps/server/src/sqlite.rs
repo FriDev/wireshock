@@ -130,7 +130,7 @@ mod tests {
 
         let db = Db::new(Rc::new(GlobalDb(Arc::new(Mutex::new(Connection::open_in_memory().unwrap())))));
         db.migrate().await.unwrap();
-        let user = db.create_user("user@example.com", None, None, false, None).await.unwrap();
+        let user = db.create_user("user@example.com", None, None, false, None, false).await.unwrap();
         db.insert_session("unverified", &user.id, None, user.auth_generation).await.unwrap();
         assert!(db.session_is_active("unverified", &user.id).await);
 
@@ -411,6 +411,8 @@ mod tests {
                 master_key: None,
                 dev_mode: true,
                 signups: Signups::Open,
+                self_hosted: true,
+                setup_code: None,
                 instance_name: None,
                 version: "test".into(),
                 ehlo_name: "localhost".into(),

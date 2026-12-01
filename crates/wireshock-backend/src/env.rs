@@ -166,6 +166,9 @@ pub struct Config {
     /// mailer is configured.
     pub dev_mode: bool,
     pub signups: Signups,
+    pub self_hosted: bool,
+    /// Optional operator secret to claim an empty instance.
+    pub setup_code: Option<String>,
     pub instance_name: Option<String>,
     /// WireShock's own Google sign-in client (id, secret).
     pub google_login: Option<(String, String)>,
