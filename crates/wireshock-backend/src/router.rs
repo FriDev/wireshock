@@ -204,6 +204,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         | (&Method::GET | &Method::POST, ["assistant", "reply-providers"])
         | (&Method::PUT | &Method::DELETE, ["assistant", "reply-providers", _])
         | (&Method::GET, ["assistant", "reply-providers", _, "models" | "decision-models"])
+        | (&Method::GET | &Method::PUT, ["assistant", "reply-prompt"])
         | (&Method::POST, ["assistant", "generate-reply"])
         | (&Method::GET, ["assistant", "reviews"])
         | (&Method::POST, ["assistant", "reviews", _, "approve"])
