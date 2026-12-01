@@ -58,9 +58,7 @@ pub enum Item {
         category: InboxCategory,
         count: usize,
         unread: usize,
-        subject: String,
-        senders: String,
-        latest_date: i64,
+        preview: Option<String>,
         ids: Vec<MessageId>,
     },
     Row(Row),
@@ -580,29 +578,16 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         if count == 0 {
             return None;
         }
-        let latest_date = list.first().map(|r| r.date).unwrap_or(0);
-        let mut names: Vec<String> = Vec::with_capacity(4);
-        for r in list.iter() {
-            let n = display_name(&r.from);
-            if !names.contains(&n) {
-                names.push(n);
-            }
-            if names.len() >= 4 {
-                break;
-            }
-        }
-        let subject = list.first().map(|r| r.subject.clone())
-            .unwrap_or_else(|| "Open to view messages".to_string());
-        let senders = names.join(", ");
+        let preview = list.first().map(|r| {
+            if r.subject.trim().is_empty() { r.snippet.clone() } else { r.subject.clone() }
+        }).filter(|text| !text.trim().is_empty());
         let ids: Vec<MessageId> = list.iter().flat_map(|r| r.ids.iter().copied()).collect();
         Some(Item::Bundle {
             sec,
             category,
             count,
             unread,
-            subject,
-            senders,
-            latest_date,
+            preview,
             ids,
         })
     };
@@ -1677,8 +1662,8 @@ fn CategoryBundle(
     let data = Memo::new(move |_| {
         idx.get().and_then(|i| {
             ctx.items.with(|it| match it.get(i) {
-                Some(Item::Bundle { category, count, unread, subject, senders, latest_date, ids, .. }) => {
-                    Some((*category, *count, *unread, subject.clone(), *latest_date, ids.clone(), senders.clone()))
+                Some(Item::Bundle { category, count, unread, preview, ids, .. }) => {
+                    Some((*category, *count, *unread, preview.clone(), ids.clone()))
                 }
                 _ => None,
             })
@@ -1697,13 +1682,10 @@ fn CategoryBundle(
             open: None,
         })
     });
-    let date_text = Memo::new(move |_| {
-        data.with(|d| d.as_ref().map(|x| if x.4 > 0 { short_time(x.4) } else { String::new() }).unwrap_or_default())
-    });
     let mark_all = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
         ev.stop_propagation();
-        let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.5.clone())) else { return };
+        let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) else { return };
         let unread_ids: Vec<MessageId> = app.messages.with_untracked(|m| {
             ids.iter().filter(|i| m.get(i).is_some_and(|x| !x.flags.seen)).copied().collect()
         });
@@ -1713,7 +1695,7 @@ fn CategoryBundle(
     let archive_all = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
         ev.stop_propagation();
-        if let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.5.clone())) {
+        if let Some(ids) = data.with_untracked(|d| d.as_ref().map(|x| x.4.clone())) {
             sync::act(app, ids, MessageAction::Archive);
         }
     };
@@ -1722,24 +1704,24 @@ fn CategoryBundle(
         <div class="row-wrap category-row"
              style:transform=move || format!("translate3d(0,{}px,0)", top.get())
              role="listitem">
-            <a class="row" class:unread=has_unread
-               class:open=move || ctx.active_bundle.get() == Some(sec)
+            <a class="category-link" class:has-unread=has_unread
+               aria-current=move || (ctx.active_bundle.get() == Some(sec)).then_some("page")
                href=move || href.get()>
-                <span class="row-unread" aria-hidden="true"></span>
-                <span class=format!("avatar sec-ic sec-{sec}") aria-hidden="true">{icon(ic)}</span>
-                <span class="row-main">
-                    <span class="row-top">
-                        <span class="row-who">{label}</span>
-                        <span class="row-count">{move || data.with(|d| match d.as_ref() {
+                <span class=format!("sec-ic sec-{sec}") aria-hidden="true">{icon(ic)}</span>
+                <span class="category-content">
+                    <span class="category-heading">
+                        <span class="category-name">{label}</span>
+                        <span class="category-count">{move || data.with(|d| match d.as_ref() {
                             Some(x) if x.2 > 0 => format!("{} new", x.2),
-                            Some(x) => x.1.to_string(),
+                            Some(x) if x.1 == 1 => "1 message".to_string(),
+                            Some(x) => format!("{} messages", x.1),
                             None => String::new(),
                         })}</span>
-                        <span class="row-meta"><time>{move || date_text.get()}</time></span>
                     </span>
-                    <span class="row-subject">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
-                    <span class="row-snippet">{move || data.with(|d| d.as_ref().map(|x| x.6.clone()).unwrap_or_default())}</span>
+                    {move || data.with(|d| d.as_ref().and_then(|x| x.3.clone()))
+                        .map(|preview| view! { <span class="category-preview">{preview}</span> })}
                 </span>
+                <span class="category-chevron" aria-hidden="true">{icon("chevron-right")}</span>
             </a>
             <div class="row-hover-actions" role="group" aria-label=format!("{label} quick actions")>
                 <Show when=has_unread>
