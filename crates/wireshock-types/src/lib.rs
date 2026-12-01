@@ -1028,15 +1028,30 @@ pub struct ReplyModel {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GenerateReply {
-    pub message_id: MessageId,
+    pub message_id: Option<MessageId>,
     pub provider_id: Option<String>,
     pub endpoint: String,
     pub model: Option<String>,
+    pub context: Option<String>,
+    pub revision: Option<DraftRevision>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct DraftRevision {
+    pub draft: GeneratedReply,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedReply {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyPrompt {
+    pub instructions: String,
 }
 
 /// A plain-text message proposed by an assistant.

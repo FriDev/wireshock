@@ -209,6 +209,8 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::GET, ["assistant", "reply-providers", id, "decision-models"]) => {
             json(&reply::decision_models(&ctx, id).await?)
         }
+        (Method::GET, ["assistant", "reply-prompt"]) => json(&reply::prompt(&ctx)?),
+        (Method::PUT, ["assistant", "reply-prompt"]) => json(&reply::save_prompt(&ctx, req.json()?)?),
         (Method::POST, ["assistant", "generate-reply"]) => json(&reply::generate(&ctx, req.json()?).await?),
         (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
         (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,

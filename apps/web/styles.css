@@ -2081,7 +2081,7 @@ textarea:focus {
 .compose-layer {
   position: fixed;
   inset: 0;
-  z-index: 40;
+  z-index: 55;
   pointer-events: none;
 }
 .compose {
@@ -2098,6 +2098,14 @@ textarea:focus {
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-lg);
   animation: rise 0.26s var(--ease);
+}
+.compose.fullscreen {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  padding: var(--sat) env(safe-area-inset-right) var(--sab) env(safe-area-inset-left);
 }
 @keyframes rise {
   from {
@@ -5882,7 +5890,7 @@ textarea {
 .compose-ai-controls {
   display: grid;
   gap: 8px;
-  max-height: min(42dvh, 340px);
+  max-height: min(50dvh, 460px);
   min-width: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -5899,19 +5907,53 @@ textarea {
   border-radius: var(--r);
 }
 
-.compose-ai-preview p {
+.compose-ai-preview h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.compose-ai-preview > .assistant-row:first-child {
+  justify-content: space-between;
+}
+
+.compose-ai-draft-text {
   white-space: pre-wrap;
 }
 
-.compose-ai-preview button {
-  justify-self: start;
+.compose-ai-controls textarea,
+.ai-settings-card textarea {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  resize: vertical;
+}
+
+.compose-ai-controls input {
+  font-size: 16px;
+}
+
+.compose-ai .assistant-row,
+.ai-settings-card .assistant-row {
+  flex-wrap: wrap;
+}
+
+.compose-ai-controls [role="status"]:empty {
+  display: none;
 }
 
 @media (max-width: 850px), (pointer: coarse) {
   .ai-settings-card button,
   .ai-settings-card select,
   .compose-ai button,
-  .compose-ai select {
+  .compose-ai select,
+  .compose-fullscreen-toggle.icon-btn {
+    min-width: 44px;
     min-height: 44px;
     touch-action: manipulation;
   }

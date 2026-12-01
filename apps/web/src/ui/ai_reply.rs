@@ -2,13 +2,15 @@ use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use wireshock_types::{
-    GenerateReply, GeneratedReply, ManagedAiProvider, MessageId, ReplyModel, ReplyProvider, SaveReplyProvider,
+    DraftRevision, GenerateReply, GeneratedReply, ManagedAiProvider, MessageId, ReplyModel,
+    ReplyPrompt, ReplyProvider, SaveReplyProvider,
 };
 
 use crate::api;
 use crate::state::app;
 
 pub(super) const PROVIDERS: &str = "/api/assistant/reply-providers";
+const REPLY_PROMPT: &str = "/api/assistant/reply-prompt";
 const PRESETS: &[(&str, &str)] = &[
     ("OpenCode Go", ManagedAiProvider::OpenCodeGo.chat_base()),
     ("OpenRouter", ManagedAiProvider::OpenRouter.chat_base()),
@@ -35,9 +37,9 @@ async fn discover(provider: &ReplyProvider) -> Result<Vec<ReplyModel>, api::ApiE
 }
 
 #[component]
-pub(super) fn InlineReply(
-    message_id: MessageId,
-    on_insert: Callback<String>,
+pub(super) fn DraftAssistant(
+    message_id: Option<MessageId>,
+    on_insert: Callback<GeneratedReply>,
     on_settings: Callback<()>,
 ) -> impl IntoView {
     let choice = expect_context::<ReplyModelChoice>().0;
@@ -86,21 +88,40 @@ pub(super) fn InlineReply(
     });
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let preview = RwSignal::new(None::<String>);
-    let insert = NodeRef::<html::Button>::new();
+    let preview = RwSignal::new(None::<GeneratedReply>);
+    let editing_setup = RwSignal::new(true);
+    let review_heading = NodeRef::<html::H4>::new();
     Effect::new(move |_| {
-        if preview.with(Option::is_some) {
-            if let Some(button) = insert.get() {
-                let _ = button.focus();
+        if let Some(heading) = review_heading.get() {
+            if heading.offset_width() > 0 {
+                let _ = heading.focus();
             }
         }
     });
-    let generate = move |_| {
+    let context = RwSignal::new(String::new());
+    let instructions = RwSignal::new(String::new());
+    let is_reply = message_id.is_some();
+    let can_generate = move || {
+        !busy.get() && !model.get().trim().is_empty()
+            && (is_reply || !context.with(|notes| notes.trim().is_empty()))
+    };
+    let generate = move |revise: bool| {
         let Some(provider) = active() else { return };
         let model = model.get_untracked().trim().to_string();
-        if model.is_empty() || busy.get_untracked() {
+        if !can_generate() {
             return;
         }
+        let revision = if revise {
+            let Some(draft) = preview.get_untracked() else { return };
+            let instructions = instructions.get_untracked().trim().to_string();
+            if instructions.is_empty() {
+                return;
+            }
+            Some(DraftRevision { draft, instructions })
+        } else {
+            None
+        };
+        let context = (!is_reply).then(|| context.get_untracked());
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -111,6 +132,8 @@ pub(super) fn InlineReply(
                     provider_id: Some(provider.id),
                     endpoint: provider.endpoint,
                     model: Some(model),
+                    context,
+                    revision,
                 },
             )
             .await;
@@ -118,60 +141,104 @@ pub(super) fn InlineReply(
                 return;
             }
             match result {
-                Ok(reply) => preview.set(Some(reply.text)),
+                Ok(draft) => {
+                    preview.set(Some(draft));
+                    instructions.set(String::new());
+                    editing_setup.set(false);
+                }
                 Err(err) => error.set(Some(err.message())),
             }
         });
     };
     view! {
-        <section class="compose-ai-controls" id="compose-ai-reply" aria-label="AI reply">
-            {move || match providers.get() {
-                None => view! { <p role="status">"Loading AI providers…"</p> }.into_any(),
-                Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
-                Some(Ok(items)) if items.is_empty() => view! {
-                    <p>"Add a provider to draft replies with AI."</p>
-                    <button type="button" class="btn sm" on:click=move |_| on_settings.run(())>"Open AI settings"</button>
-                }.into_any(),
-                Some(Ok(items)) => {
-                    let choices = items.clone();
-                    view! {
-                    <label for="compose-ai-provider">"Provider"</label>
-                    <select id="compose-ai-provider" disabled=move || busy.get()
-                        prop:value=move || active().map(|p| p.id).unwrap_or_default()
-                        on:change=move |ev| {
-                            let id = event_target_value(&ev);
-                            let fallback = choices.iter().find(|p| p.id == id).map(|p| p.model.clone()).unwrap_or_default();
-                            selected.set(id.clone());
-                            choice.set(Some((id, fallback)));
-                            preview.set(None);
-                            error.set(None);
-                        }>
-                        {items.into_iter().map(|provider| view! {
-                            <option value=provider.id>{provider.name}</option>
-                        }).collect_view()}
-                    </select>
-                    <ModelPicker catalog refresh model choose busy label="Model" />
-                    <p>{move || active().map(|p| {
-                        let host = p.endpoint.strip_prefix("https://").unwrap_or(&p.endpoint).split('/').next().unwrap_or_default();
-                        format!("Generating shares recent thread text with {host}.")
-                    })}</p>
-                    <div class="assistant-row">
-                        <button type="button" class="btn primary sm" on:click=generate
-                            disabled=move || busy.get() || model.get().trim().is_empty()>
-                            {move || if busy.get() { "Generating…" } else { "Generate reply" }}
-                        </button>
+        <section class="compose-ai-controls" aria-label="AI draft assistant">
+            <Show when=move || editing_setup.get()>
+                {move || match providers.get() {
+                    None => view! { <p role="status">"Loading AI providers…"</p> }.into_any(),
+                    Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+                    Some(Ok(items)) if items.is_empty() => view! {
+                        <p>"Add a provider to draft emails with AI."</p>
+                        <button type="button" class="btn sm" on:click=move |_| on_settings.run(())>"Open AI settings"</button>
+                    }.into_any(),
+                    Some(Ok(items)) => {
+                        let choices = items.clone();
+                        view! {
+                            <label for="compose-ai-provider">"Provider"</label>
+                            <select id="compose-ai-provider" disabled=move || busy.get()
+                                prop:value=move || active().map(|p| p.id).unwrap_or_default()
+                                on:change=move |ev| {
+                                    let id = event_target_value(&ev);
+                                    let fallback = choices.iter().find(|p| p.id == id).map(|p| p.model.clone()).unwrap_or_default();
+                                    selected.set(id.clone());
+                                    choice.set(Some((id, fallback)));
+                                    error.set(None);
+                                }>
+                                {items.into_iter().map(|provider| view! {
+                                    <option value=provider.id>{provider.name}</option>
+                                }).collect_view()}
+                            </select>
+                            <ModelPicker catalog refresh model choose busy label="Model" />
+                            {(!is_reply).then(|| view! {
+                                <label for="compose-ai-context">"What should the email say?"</label>
+                                <textarea id="compose-ai-context" rows="3" maxlength="8000" disabled=move || busy.get()
+                                    placeholder="Include the purpose, key details, and tone."
+                                    prop:value=move || context.get()
+                                    on:input=move |ev| context.set(event_target_value(&ev)) />
+                            })}
+                            <p>{move || active().map(|p| {
+                                let host = p.endpoint.strip_prefix("https://").unwrap_or(&p.endpoint).split('/').next().unwrap_or_default();
+                                let details = if is_reply { "recent thread text" } else { "your notes" };
+                                format!("Generating shares {details} with {host}.")
+                            })}</p>
+                            <div class="assistant-row">
+                                <button type="button" class="btn primary sm" on:click=move |_| generate(false)
+                                    disabled=move || !can_generate()>
+                                    {if is_reply { "Generate reply" } else { "Generate email" }}
+                                </button>
+                                <Show when=move || preview.with(Option::is_some)>
+                                    <button type="button" class="btn sm" disabled=move || busy.get()
+                                        on:click=move |_| {
+                                            error.set(None);
+                                            editing_setup.set(false);
+                                        }>"Back to draft"</button>
+                                </Show>
+                            </div>
+                        }.into_any()
+                    },
+                }}
+            </Show>
+            <Show when=move || !editing_setup.get()>
+                {move || preview.get().map(|draft| view! {
+                    <div class="compose-ai-preview">
+                        <div class="assistant-row">
+                            <h4 node_ref=review_heading tabindex="-1">"Generated draft"</h4>
+                            <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                                on:click=move |_| {
+                                    error.set(None);
+                                    editing_setup.set(true);
+                                }>"Draft settings"</button>
+                        </div>
+                        {draft.subject.clone().map(|subject| view! { <strong>{subject}</strong> })}
+                        <p class="compose-ai-draft-text">{draft.text.clone()}</p>
+                        <label for="compose-ai-revision">"What would you like to change?"</label>
+                        <textarea id="compose-ai-revision" rows="2" maxlength="4000"
+                            placeholder="For example, make it shorter."
+                            disabled=move || busy.get()
+                            prop:value=move || instructions.get()
+                            on:input=move |ev| instructions.set(event_target_value(&ev)) />
+                        <div class="assistant-row">
+                            <button type="button" class="btn sm" on:click=move |_| generate(true)
+                                disabled=move || !can_generate() || instructions.with(|text| text.trim().is_empty())>
+                                "Revise draft"
+                            </button>
+                            <button type="button" class="btn primary sm" disabled=move || busy.get()
+                                on:click=move |_| on_insert.run(draft.clone())>"Insert draft"</button>
+                        </div>
                     </div>
-                }.into_any()
-                },
-            }}
+                })}
+            </Show>
             {move || error.get().map(|value| view! { <p role="alert" class="assistant-error">{value}</p> })}
-            {move || preview.get().map(|text| view! {
-                <div class="compose-ai-preview">
-                    <p>{text.clone()}</p>
-                    <button node_ref=insert type="button" class="btn sm" disabled=move || busy.get()
-                        on:click=move |_| on_insert.run(text.clone())>"Insert draft"</button>
-                </div>
-            })}
+            <p role="status">{move || if busy.get() { "Working on your draft…" } else { "" }}</p>
         </section>
     }
 }
@@ -246,6 +313,7 @@ pub(super) fn AiSettings() -> impl IntoView {
                         }
                     }}
                 </section>
+                <ReplyPromptSettings />
                 <div class="set-card">
                     <div class="set-row">
                         <div class="set-text">
@@ -258,6 +326,79 @@ pub(super) fn AiSettings() -> impl IntoView {
                 <super::assistant::AgentConnections />
             </Show>
         </section>
+    }
+}
+
+#[component]
+fn ReplyPromptSettings() -> impl IntoView {
+    let refresh = RwSignal::new(0);
+    let resource = LocalResource::new(move || {
+        refresh.track();
+        api::get::<ReplyPrompt>(REPLY_PROMPT)
+    });
+    view! {
+        <section class="set-card ai-settings-card" aria-labelledby="reply-prompt-label">
+            <h3 id="reply-prompt-label">"Reply instructions"</h3>
+            {move || match resource.get() {
+                None => view! { <p role="status">"Loading reply instructions…"</p> }.into_any(),
+                Some(Err(err)) => view! {
+                    <p role="alert">{err.message()}</p>
+                    <button type="button" class="btn sm" on:click=move |_| refresh.update(|n| *n += 1)>"Retry"</button>
+                }.into_any(),
+                Some(Ok(prompt)) => view! { <ReplyPromptForm prompt /> }.into_any(),
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn ReplyPromptForm(prompt: ReplyPrompt) -> impl IntoView {
+    let saved = RwSignal::new(prompt.instructions.clone());
+    let instructions = RwSignal::new(prompt.instructions);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let status = RwSignal::new("");
+    let save = move |instructions_to_save: String| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        status.set("");
+        spawn_local(async move {
+            let result = api::send::<_, ReplyPrompt>("PUT", REPLY_PROMPT, &ReplyPrompt {
+                instructions: instructions_to_save,
+            }).await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(prompt) => {
+                    instructions.set(prompt.instructions.clone());
+                    saved.set(prompt.instructions);
+                    status.set("Reply instructions saved.");
+                }
+                Err(err) => error.set(Some(err.message())),
+            }
+        });
+    };
+    view! {
+        <label for="ai-reply-prompt">"System prompt for generated replies"</label>
+        <textarea id="ai-reply-prompt" rows="5" maxlength="4000" disabled=move || busy.get()
+            prop:value=move || instructions.get()
+            on:input=move |ev| {
+                status.set("");
+                instructions.set(event_target_value(&ev));
+            } />
+        <div class="assistant-row">
+            <button type="button" class="btn primary sm"
+                disabled=move || busy.get() || instructions.get() == saved.get()
+                on:click=move |_| save(instructions.get_untracked())>"Save instructions"</button>
+            <button type="button" class="btn ghost sm" disabled=move || busy.get()
+                on:click=move |_| save(String::new())>"Restore default"</button>
+        </div>
+        <p role="status">{move || status.get()}</p>
+        {move || error.get().map(|message| view! { <p role="alert" class="assistant-error">{message}</p> })}
     }
 }
 

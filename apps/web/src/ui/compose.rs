@@ -330,6 +330,9 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let sync_timer = StoredValue::new(None::<TimeoutHandle>);
     let status = RwSignal::new(if init.draft_message_id.is_some() { DraftStatus::Synced } else { DraftStatus::Idle });
     let ai_open = RwSignal::new(false);
+    let ai_mounted = RwSignal::new(false);
+    let fullscreen = RwSignal::new(false);
+    let ai_toggle = NodeRef::<html::Button>::new();
     let reply_to_id = init.reply_to_id;
     let forward_of_id = init.forward_of_id;
     let mode = init.mode.clone();
@@ -737,7 +740,9 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
         if (ev.meta_key() || ev.ctrl_key()) && ev.key() == "Enter" {
             ev.prevent_default();
-            do_send(None);
+            if !ai_open.get_untracked() {
+                do_send(None);
+            }
         } else if ev.key() == "Escape" {
             ev.prevent_default();
             if link_open.get_untracked() {
@@ -746,6 +751,13 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                 sig_menu_open.set(false);
             } else if schedule_open.get_untracked() {
                 schedule_open.set(false);
+            } else if ai_open.get_untracked() {
+                ai_open.set(false);
+                if let Some(button) = ai_toggle.get_untracked() {
+                    let _ = button.focus();
+                }
+            } else if fullscreen.get_untracked() && !app.compose_minimized.get_untracked() {
+                fullscreen.set(false);
             } else {
                 close(true);
             }
@@ -781,7 +793,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <button class="icon-btn sm" aria-label="Close and save draft" title="Close" on:click=move |_| close(true)>{icon("x")}</button>
                 </div>
             </Show>
-            <div class="compose" class:hidden=move || minimized.get() class:dragging=move || dragging.get()
+            <div class="compose" class:fullscreen=move || fullscreen.get() class:hidden=move || minimized.get() class:dragging=move || dragging.get()
                  role="dialog" aria-modal="true" aria-label=title
                  on:dragover=on_dragover on:dragleave=on_dragleave on:drop=on_drop>
                 <Show when=move || dragging.get()>
@@ -800,6 +812,12 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             DraftStatus::Synced => "Draft synced",
                         }}
                     </span>
+                    <button type="button" class="icon-btn sm hide-mobile compose-fullscreen-toggle"
+                        aria-label="Fullscreen composer" title="Fullscreen composer"
+                        aria-pressed=move || fullscreen.get().to_string()
+                        on:click=move |_| fullscreen.update(|value| *value = !*value)>
+                        {move || icon(if fullscreen.get() { "shrink" } else { "maximize" })}
+                    </button>
                     <button class="icon-btn sm hide-mobile" aria-label="Minimize draft" title="Minimize" on:click=move |_| minimized.set(true)>{icon("minimize")}</button>
                     <button class="icon-btn sm hide-mobile" aria-label="Close and keep draft" title="Close & save draft (Esc)" on:click=move |_| close(true)>{icon("x")}</button>
                     <button class="btn primary sm only-mobile" on:click=move |_| do_send(None)>{icon("send")}"Send"</button>
@@ -840,31 +858,43 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             on:input=move |ev| subject.set(event_target_value(&ev)) />
                     </div>
                 </div>
-                {reply_to_id.filter(|_| !app.demo.get_untracked()).map(|message_id| view! {
+                <Show when=move || !app.demo.get()>
                     <div class="compose-ai">
-                        <button type="button" class="btn ghost sm" aria-expanded=move || ai_open.get().to_string()
-                            aria-controls="compose-ai-reply" on:click=move |_| ai_open.update(|open| *open = !*open)>
+                        <button node_ref=ai_toggle type="button" class="btn ghost sm"
+                            aria-expanded=move || ai_open.get().to_string() aria-controls="compose-ai-reply"
+                            on:click=move |_| {
+                                ai_mounted.set(true);
+                                ai_open.update(|open| *open = !*open);
+                            }>
                             {icon("sparkles")}"Draft with AI"
                         </button>
-                        <Show when=move || ai_open.get()>
-                            <super::ai_reply::InlineReply message_id
-                                on_settings=Callback::new(move |()| {
-                                    close(true);
-                                    app.navigate(crate::router::Route::Settings("ai".into()));
-                                })
-                                on_insert=Callback::new(move |text: String| {
-                                    let Some(editor) = editor.get_untracked() else { return };
-                                    let html = format!("<div>{}</div><div><br></div>",
-                                        sync::html_escape(&text).replace('\n', "<br>"));
-                                    if editor.insert_adjacent_html("afterbegin", &html).is_ok() {
-                                        touch();
-                                        ai_open.set(false);
-                                        let _ = editor.focus();
-                                    }
-                                }) />
-                        </Show>
+                        <div id="compose-ai-reply" hidden=move || !ai_open.get()>
+                            <Show when=move || ai_mounted.get()>
+                                <super::ai_reply::DraftAssistant message_id=reply_to_id
+                                    on_settings=Callback::new(move |()| {
+                                        close(true);
+                                        app.navigate(crate::router::Route::Settings("ai".into()));
+                                    })
+                                    on_insert=Callback::new(move |draft: wireshock_types::GeneratedReply| {
+                                        let Some(editor) = editor.get_untracked() else { return };
+                                        let html = format!("<div>{}</div><div><br></div>",
+                                            sync::html_escape(&draft.text).replace('\n', "<br>"));
+                                        if editor.insert_adjacent_html("afterbegin", &html).is_ok() {
+                                            if subject.with_untracked(|current| current.trim().is_empty()) {
+                                                if let Some(generated_subject) = draft.subject {
+                                                    subject.set(generated_subject);
+                                                }
+                                            }
+                                            touch();
+                                            ai_open.set(false);
+                                            ai_mounted.set(false);
+                                            let _ = editor.focus();
+                                        }
+                                    }) />
+                            </Show>
+                        </div>
                     </div>
-                })}
+                </Show>
                 <div class="editor" node_ref=editor contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message body"
                      on:input=move |_| touch() spellcheck="true"></div>
                 <Show when={move || !attachments.get().is_empty() || attaching.get() > 0}>
