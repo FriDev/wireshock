@@ -4,7 +4,7 @@ use super::context_menu::ContextMenuHost;
 use super::list::{self, ItemKey, ListCtx, MailList};
 use super::onboarding::Onboarding;
 use super::overlays::Overlays;
-use super::reader::{act_on_open, is_narrow, open_compose_reply, Reader};
+use super::reader::{act_on_open, is_narrow, open_compose_reply, Reader, ReaderUnsubscribe};
 use super::settings::SettingsPage;
 use super::sidebar::Sidebar;
 use super::{icon, logo};
@@ -76,6 +76,7 @@ fn Shell() -> impl IntoView {
     let app = app();
     let ctx = list::new_ctx(app);
     provide_context(ctx);
+    provide_context(ReaderUnsubscribe::new());
     let assistant_open = super::assistant::AssistantOpen(RwSignal::new(false));
     provide_context(assistant_open);
     provide_context(super::ai_reply::ReplyTarget(RwSignal::new(None)));

@@ -18,6 +18,7 @@ pub mod schema;
 pub mod search;
 pub mod send;
 pub mod store;
+pub mod unsubscribe;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};

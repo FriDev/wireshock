@@ -192,15 +192,24 @@ impl HttpClient for ReqwestHttp {
         request(&self.0, req, url).await
     }
 
+    async fn fetch_unsubscribe(&self, req: HttpRequest) -> Result<u16, String> {
+        let url = wireshock_backend::tenant::unsubscribe::endpoint(&req.url)
+            .ok_or("Invalid unsubscribe endpoint")?;
+        Ok(send(no_redirect_client(), req, url).await?.status().as_u16())
+    }
+
     async fn fetch_reply(&self, req: HttpRequest) -> Result<HttpResponse, String> {
         let url = wireshock_backend::tenant::reply::endpoint(&req.url).map_err(|_| "Invalid reply endpoint")?;
-        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let client = CLIENT.get_or_init(|| build_http_client(reqwest::redirect::Policy::none()));
-        request(client, req, url).await
+        request(no_redirect_client(), req, url).await
     }
 }
 
-async fn request(client: &reqwest::Client, req: HttpRequest, url: url::Url) -> Result<HttpResponse, String> {
+fn no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| build_http_client(reqwest::redirect::Policy::none()))
+}
+
+async fn send(client: &reqwest::Client, req: HttpRequest, url: url::Url) -> Result<reqwest::Response, String> {
     let mut b = client
         .request(req.method, url)
         .timeout(Duration::from_millis(req.timeout_ms.max(1)));
@@ -210,7 +219,11 @@ async fn request(client: &reqwest::Client, req: HttpRequest, url: url::Url) -> R
     if let Some(body) = req.body {
         b = b.body(body);
     }
-    let mut resp = b.send().await.map_err(|e| e.without_url().to_string())?;
+    b.send().await.map_err(|e| e.without_url().to_string())
+}
+
+async fn request(client: &reqwest::Client, req: HttpRequest, url: url::Url) -> Result<HttpResponse, String> {
+    let mut resp = send(client, req, url).await?;
     let status = resp.status().as_u16();
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {

@@ -9,7 +9,7 @@ use crate::sync;
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wireshock_types::*;
 
 pub fn is_narrow() -> bool {
@@ -96,6 +96,119 @@ pub(super) async fn reply_init(app: App, mode: ComposeMode, id: MessageId) -> Op
         ComposeMode::New => {}
     }
     Some(c)
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) enum UnsubscribeTarget {
+    Web(String),
+    OneClick(MessageId, String),
+    Email(Address, AccountId),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReaderUnsubscribe {
+    target: RwSignal<Option<(MessageId, UnsubscribeTarget)>>,
+    status: RwSignal<HashMap<MessageId, UnsubscribeStatus>>,
+}
+
+#[derive(Clone, Copy)]
+enum UnsubscribeStatus {
+    Sending,
+    Sent,
+    WebFallback,
+}
+
+impl ReaderUnsubscribe {
+    pub fn new() -> Self {
+        Self {
+            target: RwSignal::new(None),
+            status: RwSignal::new(HashMap::new()),
+        }
+    }
+
+    pub fn target(self, app: App) -> Option<UnsubscribeTarget> {
+        let Route::Mail { open: Some(open), .. } = app.route.get() else { return None };
+        self.target.with(|value| {
+            let (_, target) = value.as_ref().filter(|(id, _)| *id == open)?;
+            if let UnsubscribeTarget::OneClick(id, url) = target {
+                match self.status.with(|statuses| statuses.get(id).copied()) {
+                    Some(UnsubscribeStatus::Sending | UnsubscribeStatus::Sent) => return None,
+                    Some(UnsubscribeStatus::WebFallback) => return Some(UnsubscribeTarget::Web(url.clone())),
+                    None => {}
+                }
+            }
+            Some(target.clone())
+        })
+    }
+
+    pub fn run(self, app: App) {
+        let Some(target) = self.target(app) else { return };
+        if let UnsubscribeTarget::OneClick(id, url) = target {
+            self.status.update(|statuses| { statuses.insert(id, UnsubscribeStatus::Sending); });
+            spawn_local(async move {
+                let result = crate::api::post::<_, bool>(
+                    &format!("/api/messages/{id}/unsubscribe"),
+                    &serde_json::json!({}),
+                ).await;
+                match result {
+                    Ok(true) => {
+                        let _ = self.status.try_update(|statuses| statuses.insert(id, UnsubscribeStatus::Sent));
+                        app.toast_ok("Unsubscribed");
+                    }
+                    _ => {
+                        let _ = self.status.try_update(|statuses| statuses.insert(id, UnsubscribeStatus::WebFallback));
+                        app.toast_action("Automatic unsubscribe failed.", "Open unsubscribe page", 8_000, move || {
+                            open_unsubscribe(app, UnsubscribeTarget::Web(url.clone()));
+                        });
+                    }
+                }
+            });
+        } else {
+            open_unsubscribe(app, target);
+        }
+    }
+}
+
+fn unsubscribe_target(header: &str, account: &AccountId) -> Option<UnsubscribeTarget> {
+    let mut email = None;
+    for entry in header.split('<').skip(1) {
+        let Some((value, _)) = entry.split_once('>') else { continue };
+        let Ok(url) = web_sys::Url::new(value.trim()) else { continue };
+        match url.protocol().as_str() {
+            "https:" | "http:" if url.username().is_empty() && url.password().is_empty() => {
+                return Some(UnsubscribeTarget::Web(url.href()));
+            }
+            "mailto:" if email.is_none() && !url.pathname().is_empty() => {
+                email = Some(UnsubscribeTarget::Email(
+                    Address { name: None, email: url.pathname() },
+                    account.clone(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    email
+}
+
+fn open_unsubscribe(app: App, target: UnsubscribeTarget) {
+    match target {
+        UnsubscribeTarget::Web(url) => {
+            if let Some(window) = web_sys::window() {
+                if window.open_with_url_and_target_and_features(&url, "_blank", "noopener,noreferrer").is_err() {
+                    app.toast_err("Couldn't open the unsubscribe page");
+                }
+            }
+        }
+        UnsubscribeTarget::OneClick(_, _) => {}
+        UnsubscribeTarget::Email(address, account) => {
+            let mut draft = ComposeInit::blank();
+            draft.account_id = Some(account);
+            draft.to = vec![address];
+            draft.subject = "unsubscribe".into();
+            draft.html = "Please unsubscribe me from this list.".into();
+            app.open_compose(draft);
+        }
+    }
 }
 
 #[component]
@@ -295,9 +408,46 @@ fn Conversation(id: MessageId) -> impl IntoView {
     Effect::new(move |_| reply_target.0.set(Some((id, last_id.get()))));
     let show_ai_reply = move |_| assistant_open.0.set(true);
     let unsub = Memo::new(move |_| {
-        let l = last_id.get();
-        app.bodies.with(|b| b.get(&l).and_then(|d| d.list_unsubscribe.clone()))
+        let latest = last_id.get();
+        app.bodies.with(|bodies| {
+            let detail = bodies.get(&latest)?;
+            let target = unsubscribe_target(detail.list_unsubscribe.as_deref()?, &detail.summary.account_id)?;
+            Some((latest, target))
+        })
     });
+    let unsubscribe_context = expect_context::<ReaderUnsubscribe>();
+    let unsubscribe_check = LocalResource::new(move || {
+        let target = unsub.get();
+        let online = app.online.get();
+        let demo = app.demo.get_untracked();
+        async move {
+            let (latest, target) = target?;
+            let resolved = match &target {
+                UnsubscribeTarget::Web(url) if online && !demo => {
+                    match crate::api::get::<bool>(&format!("/api/messages/{latest}/unsubscribe")).await {
+                        Ok(true) => UnsubscribeTarget::OneClick(latest, url.clone()),
+                        _ => target.clone(),
+                    }
+                }
+                _ => target.clone(),
+            };
+            Some(((latest, target), resolved))
+        }
+    });
+    Effect::new(move |_| {
+        let current = unsub.get();
+        let resolved = unsubscribe_check.get().flatten()
+            .filter(|(checked, _)| Some(checked) == current.as_ref())
+            .map(|(_, target)| (id, target));
+        unsubscribe_context.target.set(resolved);
+    });
+    let unsubscribe_disabled = move || unsubscribe_context.target(app).is_none();
+    let unsubscribe_label = move || match unsubscribe_context.status.with(|status| status.get(&last_id.get()).copied()) {
+        Some(UnsubscribeStatus::Sending) => "Unsubscribing…",
+        Some(UnsubscribeStatus::Sent) => "Unsubscribed",
+        _ => "Unsubscribe",
+    };
+    let run_unsubscribe = move |_| unsubscribe_context.run(app);
     let all_expanded = Memo::new(move |_| {
         let t = thread.get();
         !t.is_empty() && expanded.with(|e| t.iter().all(|m| e.contains(&m.id)))
@@ -311,26 +461,6 @@ fn Conversation(id: MessageId) -> impl IntoView {
         crate::router::navigate(&Route::Mail { mailbox: mb, open: None });
     };
     let back = move |_| go_back();
-
-    let do_unsub = move |_| {
-        let Some(u) = unsub.get_untracked() else { return };
-        let links: Vec<String> = u.split(',').map(|s| s.trim().trim_start_matches('<').trim_end_matches('>').to_string()).collect();
-        if let Some(http) = links.iter().find(|l| l.starts_with("https://") || l.starts_with("http://")) {
-            if let Some(w) = web_sys::window() {
-                let _ = w.open_with_url_and_target(http, "_blank");
-            }
-            app.toast("Opened the sender's unsubscribe page");
-        } else if let Some(mail) = links.iter().find(|l| l.starts_with("mailto:")) {
-            let addr = mail.trim_start_matches("mailto:");
-            let (email, _q) = addr.split_once('?').unwrap_or((addr, ""));
-            let mut c = ComposeInit::blank();
-            c.account_id = head.get_untracked().map(|h| h.account_id);
-            c.to = vec![Address { name: None, email: email.to_string() }];
-            c.subject = "unsubscribe".into();
-            c.html = "Please unsubscribe me from this list.".into();
-            app.open_compose(c);
-        }
-    };
 
     view! {
         <Show when=move || head.get().is_some() fallback=move || view! {
@@ -383,7 +513,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                             if is_narrow() { go_back(); }
                         }>{icon("mail")}</button>
                         <Show when=move || unsub.get().is_some()>
-                            <button class="btn ghost sm hide-mobile" on:click=do_unsub>{icon("unsubscribe")}"Unsubscribe"</button>
+                            <button class="btn ghost sm hide-mobile" disabled=unsubscribe_disabled on:click=run_unsubscribe>{icon("unsubscribe")}{unsubscribe_label}</button>
                         </Show>
                     </div>
                     <div class="bar-spacer"></div>
@@ -486,7 +616,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                 </button>
                             </Show>
                             <Show when=move || unsub.get().is_some()>
-                                <button class="tag tag-btn only-mobile" on:click=do_unsub>"Unsubscribe"</button>
+                                <button class="tag tag-btn only-mobile" disabled=unsubscribe_disabled on:click=run_unsubscribe>{unsubscribe_label}</button>
                             </Show>
                         </div>
                     </header>

@@ -364,9 +364,20 @@ fn Palette() -> impl IntoView {
         v
     };
     let commands = StoredValue::new(all());
+    let reader_unsubscribe = expect_context::<super::reader::ReaderUnsubscribe>();
     let filtered = Memo::new(move |_| {
         let t = q.get().to_lowercase();
-        commands.with_value(|c| c.iter().filter(|x| t.is_empty() || x.label.to_lowercase().contains(&t)).cloned().collect::<Vec<_>>())
+        let mut matches = commands.with_value(|c| c.iter().filter(|x| t.is_empty() || x.label.to_lowercase().contains(&t)).cloned().collect::<Vec<_>>());
+        if "unsubscribe".contains(&t) && reader_unsubscribe.target(app).is_some() {
+            matches.push(Cmd {
+                label: "Unsubscribe".into(),
+                hint: String::new(),
+                icon: "unsubscribe",
+                color: None,
+                run: std::sync::Arc::new(move |app| reader_unsubscribe.run(app)),
+            });
+        }
+        matches
     });
     let run = move |i: usize| {
         let c = filtered.with_untracked(|f| f.get(i).cloned());

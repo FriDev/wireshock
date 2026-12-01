@@ -146,6 +146,13 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             let id = parse_id(id)?;
             json(&messages::detail(&ctx, id).await?)
         }
+        (Method::GET, ["messages", id, "unsubscribe"]) => {
+            json(&super::unsubscribe::supported(&ctx, parse_id(id)?).await?)
+        }
+        (Method::POST, ["messages", id, "unsubscribe"]) => {
+            super::unsubscribe::execute(&ctx, parse_id(id)?).await?;
+            json(&true)
+        }
         (Method::GET, ["messages", id, "invite"]) => {
             let id = parse_id(id)?;
             json(&messages::invite(&ctx, id).await?)

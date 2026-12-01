@@ -15,7 +15,7 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
-  "Window", "Document", "Element", "HtmlElement", "HtmlInputElement", "HtmlTextAreaElement",
+  "Window", "Url", "Document", "Element", "HtmlElement", "HtmlInputElement", "HtmlTextAreaElement",
   "HtmlIFrameElement", "HtmlDivElement", "HtmlSelectElement", "Location", "History", "Navigator",
   "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent", "Touch", "TouchList", "Event",
   "AbortController", "AbortSignal", "AddEventListenerOptions", "EventTarget", "FocusEvent", "InputEvent", "DomRect", "Storage", "MediaQueryList",

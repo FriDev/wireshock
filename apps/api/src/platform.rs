@@ -117,6 +117,14 @@ impl HttpClient for FetchHttp {
         self.request(req).await
     }
 
+    async fn fetch_unsubscribe(&self, req: HttpRequest) -> Result<u16, String> {
+        wireshock_backend::tenant::unsubscribe::endpoint(&req.url)
+            .ok_or("Invalid unsubscribe endpoint")?;
+        self.send(req, worker::RequestRedirect::Manual, async |response: worker::Response| {
+            Ok(response.status_code())
+        }).await
+    }
+
     async fn fetch_reply(&self, req: HttpRequest) -> Result<HttpResponse, String> {
         wireshock_backend::tenant::reply::endpoint(&req.url).map_err(|_| "Invalid reply endpoint")?;
         self.request(req).await
@@ -125,19 +133,7 @@ impl HttpClient for FetchHttp {
 
 impl FetchHttp {
     async fn request(&self, req: HttpRequest) -> Result<HttpResponse, String> {
-        let h = Headers::new();
-        for (k, v) in &req.headers {
-            h.set(k, v).map_err(|e| e.to_string())?;
-        }
-        let mut init = RequestInit::new();
-        init.with_method(method(&req.method)).with_headers(h).with_redirect(worker::RequestRedirect::Error);
-        if let Some(b) = &req.body {
-            let arr = worker::js_sys::Uint8Array::from(b.as_slice());
-            init.with_body(Some(JsValue::from(arr)));
-        }
-        let wreq = worker::Request::new_with_init(&req.url, &init).map_err(|e| e.to_string())?;
-        let fut = async move {
-            let mut resp = Fetch::Request(wreq).send().await.map_err(|e| e.to_string())?;
+        self.send(req, worker::RequestRedirect::Error, async |mut resp: worker::Response| {
             let status = resp.status_code();
             let mut body = Vec::new();
             if let Ok(mut stream) = resp.stream() {
@@ -149,11 +145,34 @@ impl FetchHttp {
                     body.extend_from_slice(&chunk);
                 }
             }
-            Ok::<_, String>(HttpResponse { status, body })
+            Ok(HttpResponse { status, body })
+        }).await
+    }
+
+    async fn send<T>(
+        &self,
+        req: HttpRequest,
+        redirect: worker::RequestRedirect,
+        handle: impl AsyncFnOnce(worker::Response) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let h = Headers::new();
+        for (k, v) in &req.headers {
+            h.set(k, v).map_err(|e| e.to_string())?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(method(&req.method)).with_headers(h).with_redirect(redirect);
+        if let Some(b) = &req.body {
+            let arr = worker::js_sys::Uint8Array::from(b.as_slice());
+            init.with_body(Some(JsValue::from(arr)));
+        }
+        let wreq = worker::Request::new_with_init(&req.url, &init).map_err(|e| e.to_string())?;
+        let fut = async move {
+            let response = Fetch::Request(wreq).send().await.map_err(|e| e.to_string())?;
+            handle(response).await
         };
         wireshock_backend::util::timeout(&WorkerRuntime, req.timeout_ms as i64, fut)
             .await
-            .unwrap_or_else(|| Err(format!("request to {} timed out", req.url)))
+            .unwrap_or_else(|| Err("Outbound request timed out".into()))
     }
 }
 
