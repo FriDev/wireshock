@@ -142,7 +142,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         return Err(ApiErr::unauthorized());
     };
     let user_id = authed.user.id.clone();
-    let named_resource = matches!(segs.as_slice(), ["events"] | ["messages", _, "attachments", _]);
+    let named_resource = matches!(segs.as_slice(), ["events"] | ["messages", _, "attachments", _] | ["image-proxy"]);
     let expected_owner = req.header("x-wireshock-account").or_else(|| {
         named_resource.then(|| req.query.get("account_owner").cloned()).flatten()
     });
@@ -170,6 +170,13 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
             forward(tenants, req, &user_id).await
         }
         (&Method::GET, ["me", "usage"]) => forward(tenants, req, &user_id).await,
+        (&Method::GET, ["image-proxy"]) => {
+            check_origin(&req, env)?;
+            if req.header("sec-fetch-site").is_some_and(|site| site != "same-origin") {
+                return Err(ApiErr::forbidden("Image proxy requires a same-origin request"));
+            }
+            crate::image_proxy::handle(env, &req).await?
+        }
         (&Method::GET, ["autoconfig"]) => crate::autoconfig::handle(env, &req).await?,
         (&Method::GET, ["oauth", kind, "callback"]) if crate::providers::oauth_by_kind(kind).is_some() => {
             oauth_callback(env, tenants, &authed, &req, kind).await?

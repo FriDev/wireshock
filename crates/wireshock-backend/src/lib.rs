@@ -20,6 +20,7 @@ pub mod db;
 pub mod env;
 pub mod error;
 pub mod http;
+pub mod image_proxy;
 pub mod mailer;
 pub mod net;
 pub mod platform;

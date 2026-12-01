@@ -409,8 +409,39 @@ export function sanitizeComposeHtml(html) {
 const DROP = "script,iframe,frame,frameset,object,embed,applet,form,input,button,select,textarea,link,meta,base,noscript,template,portal,audio,video,source,track";
 const URL_ATTRS = ["href", "src", "action", "formaction", "background", "poster", "xlink:href", "srcset"];
 
-function isRemote(u) {
-  return /^\s*(https?:)?\/\//i.test(u);
+const IMAGE_PROXY = "/api/image-proxy";
+
+function rewriteImageSet(value, rewrite) {
+  const candidates = [];
+  // A URL token can contain commas (including in data: URLs). Trailing
+  // commas end a candidate; otherwise the descriptors end at the next comma.
+  const tokens = /[^,\s]\S*|,/g;
+  let match;
+  while ((match = tokens.exec(value))) {
+    const token = match[0];
+    if (token === ",") continue;
+    const url = token.replace(/,+$/, "");
+    let descriptor = "";
+    if (url === token) {
+      const comma = value.indexOf(",", tokens.lastIndex);
+      const end = comma === -1 ? value.length : comma;
+      descriptor = value.slice(tokens.lastIndex, end).trim();
+      tokens.lastIndex = end + 1;
+    }
+    const src = rewrite(url);
+    if (src) candidates.push(descriptor ? `${src} ${descriptor}` : src);
+  }
+  return candidates.join(", ");
+}
+
+function rewriteCssImages(css, rewrite) {
+  return css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi,
+    (match, doubleQuoted, singleQuoted, unquoted) => {
+      const value = doubleQuoted ?? singleQuoted ?? unquoted;
+      const src = rewrite(value);
+      if (src === value) return match;
+      return src ? `url("${src}")` : "none";
+    });
 }
 
 const SRCDOC_CACHE = new Map();
@@ -419,7 +450,8 @@ const SRCDOC_CACHE_MAX = 40;
 /// Returns { srcdoc, remote, paper } (remote = number of blocked remote resources).
 export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const raw = String(html || "");
-  const cacheKey = `${accountQuery()}|${messageId}|${allowRemote ? 1 : 0}|${dark ? 1 : 0}|${raw.length}|${cidMapJson || ""}`;
+  const account = accountQuery();
+  const cacheKey = `${account}|${messageId}|${allowRemote ? 1 : 0}|${dark ? 1 : 0}|${raw.length}|${cidMapJson || ""}`;
   const cached = SRCDOC_CACHE.get(cacheKey);
   if (cached) {
     SRCDOC_CACHE.delete(cacheKey);
@@ -430,6 +462,30 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const doc = new DOMParser().parseFromString(raw, "text/html");
   doc.querySelectorAll(DROP).forEach((n) => n.remove());
   let remote = 0;
+  const proxyQuery = account ? `${account}&` : "?";
+  const attachmentPrefix = `/api/messages/${messageId}/attachments/`;
+  const rewriteImage = (value) => {
+    const src = value.trim();
+    if (/^(data:|blob:)/i.test(src)) return value;
+    const cid = /^cid:(.+)$/i.exec(src);
+    if (cid) {
+      const key = cid[1].replace(/^<|>$/g, "");
+      const part = Object.hasOwn(cidMap, key) ? cidMap[key] : null;
+      return part ? `${attachmentPrefix}${encodeURIComponent(part)}${account}` : null;
+    }
+    if (!/^(?:https?:)?[\\/]{2}/i.test(src)) return null;
+    let url;
+    try {
+      url = new URL(/^https?:/i.test(src) ? src : `https:${src}`);
+    } catch {
+      return null;
+    }
+    if (!allowRemote) {
+      remote++;
+      return null;
+    }
+    return `${IMAGE_PROXY}${proxyQuery}url=${encodeURIComponent(url.href)}`;
+  };
   const all = doc.querySelectorAll("*");
   for (const el of all) {
     for (const attr of Array.from(el.attributes)) {
@@ -445,23 +501,12 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
           continue;
         }
         if (n === "src" || n === "background" || n === "srcset" || n === "poster") {
-          const cid = /^\s*cid:(.+)$/i.exec(v);
-          if (cid) {
-            const part = cidMap[cid[1].replace(/^<|>$/g, "")];
-            if (part) el.setAttribute(attr.name, `/api/messages/${messageId}/attachments/${encodeURIComponent(part)}${accountQuery()}`);
-            continue;
-          }
-          if (isRemote(v) && !allowRemote) {
-            remote++;
-            el.setAttribute("data-blocked-" + n, v);
-            el.removeAttribute(attr.name);
-          }
+          const src = n === "srcset" ? rewriteImageSet(v, rewriteImage) : rewriteImage(v);
+          if (src) el.setAttribute(attr.name, src);
+          else el.removeAttribute(attr.name);
         }
       }
-      if (n === "style" && !allowRemote && /url\(\s*['"]?\s*(https?:)?\/\//i.test(v)) {
-        remote++;
-        el.setAttribute("style", v.replace(/url\([^)]*\)/gi, "none"));
-      }
+      if (n === "style") el.setAttribute("style", rewriteCssImages(v, rewriteImage));
     }
   }
   // Heuristic: emails that paint their own backgrounds keep a light "paper";
@@ -470,11 +515,8 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const adapt = dark && !designed;
 
   doc.querySelectorAll("style").forEach((s) => {
-    if (!allowRemote && /url\(\s*['"]?\s*(https?:)?\/\//i.test(s.textContent)) {
-      remote++;
-      s.textContent = s.textContent.replace(/url\(\s*['"]?\s*(https?:)?\/\/[^)]*\)/gi, "none");
-    }
-    s.textContent = s.textContent.replace(/@import[^;]+;/gi, "");
+    const css = s.textContent.replace(/@import[^;]+;/gi, "");
+    s.textContent = rewriteCssImages(css, rewriteImage);
     // When rendering on a light background (Light theme or Dark-mode paper card),
     // disable `@media (prefers-color-scheme: dark)` rules inside the email so an
     // OS dark theme cannot trigger light-gray/white text on a white background.
@@ -487,7 +529,9 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
     a.setAttribute("rel", "noopener noreferrer");
   });
 
-  const img = allowRemote ? "img-src data: blob: cid: https: http: 'self'" : "img-src data: blob: cid: 'self'";
+  const origin = location.origin;
+  const proxy = allowRemote ? ` ${origin}${IMAGE_PROXY}` : "";
+  const img = `img-src data: blob: ${origin}${attachmentPrefix}${proxy}`;
   const csp = `default-src 'none'; ${img}; style-src 'unsafe-inline'; font-src data:; media-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'`;
   const scheme = adapt ? "dark" : "light only";
   // Allow emergency wrapping without letting auto-layout tables size columns
@@ -499,7 +543,7 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
       color:${adapt ? "#ECEEF5" : "#0F1222"};background:${adapt ? "transparent" : "#FFFFFF"};overflow-wrap:break-word}
     a{color:${adapt ? "#A79DFF" : "#5B4BF0"}}
     img{max-width:100%;height:auto}
-    img:not([src]){visibility:hidden}
+    img:not([src]):not([srcset]){visibility:hidden}
     table{max-width:100%}
     pre{white-space:pre-wrap}
     blockquote{margin:0 0 0 .4em;padding-left:.9em;border-left:2px solid ${adapt ? "#3A4050" : "#D9DCE6"};color:${adapt ? "#B5BBCC" : "#4A5065"}}

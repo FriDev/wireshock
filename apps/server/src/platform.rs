@@ -192,6 +192,31 @@ impl HttpClient for ReqwestHttp {
         request(&self.0, req, url).await
     }
 
+    async fn fetch_image(&self, req: HttpRequest) -> Result<wireshock_backend::image_proxy::ImageFetch, String> {
+        use wireshock_backend::image_proxy::{ImageFetch, MAX_IMAGE_BYTES};
+
+        let url = url::Url::parse(&req.url).map_err(|_| "Invalid image URL")?;
+        let mut resp = send(no_redirect_client(), req, url).await?;
+        match resp.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => {
+                return resp.headers().get(reqwest::header::LOCATION)
+                    .and_then(|location| location.to_str().ok())
+                    .map(|location| ImageFetch::Redirect(location.to_owned()))
+                    .ok_or_else(|| "Missing image redirect".into());
+            }
+            200 => {}
+            _ => return Err("Image request failed".into()),
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if body.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err("Image exceeds size limit".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(ImageFetch::Body(body))
+    }
+
     async fn fetch_unsubscribe(&self, req: HttpRequest) -> Result<u16, String> {
         let url = wireshock_backend::tenant::unsubscribe::endpoint(&req.url)
             .ok_or("Invalid unsubscribe endpoint")?;
