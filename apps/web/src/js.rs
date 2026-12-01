@@ -62,6 +62,8 @@ extern "C" {
 
 #[wasm_bindgen(module = "/js/platform.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = initSidebarTooltips)]
+    pub fn init_sidebar_tooltips();
     #[wasm_bindgen(js_name = passkeySupported)]
     pub fn passkey_supported() -> bool;
     #[wasm_bindgen(catch, js_name = passkeyCreate)]

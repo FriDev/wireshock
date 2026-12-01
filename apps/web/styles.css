@@ -5411,6 +5411,31 @@ textarea {
   pointer-events: none;
 }
 
+.nav-count-compact {
+  display: none;
+}
+.sidebar-tooltip {
+  position: fixed;
+  z-index: 20;
+  max-width: 320px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.sidebar-tooltip::before {
+  content: "";
+  position: absolute;
+  inset: 0 100% 0 auto;
+  width: 14px;
+}
+
 /* Desktop collapsible icon-rail sidebar */
 @media (min-width: 1100px) {
   .app:not(.resizing) {
@@ -5419,26 +5444,23 @@ textarea {
   .app.sidebar-collapsed {
     --side-w: 64px;
   }
-  .app.sidebar-collapsed .side-top {
+  .sidebar-collapsed > .sidebar {
+    --rail-button: 44px;
+  }
+  .sidebar-collapsed > .sidebar .side-top {
     flex-direction: column;
-    gap: 8px;
-    padding: 12px 8px 8px;
-    justify-content: center;
+    gap: 4px;
+    padding: 8px 0 4px;
   }
-  .app.sidebar-collapsed .brand {
-    gap: 0;
+  .sidebar-collapsed > .sidebar .brand {
+    display: grid;
+    place-items: center;
   }
-  .app.sidebar-collapsed .brand span,
-  .app.sidebar-collapsed .compose-btn span,
-  .app.sidebar-collapsed .compose-btn kbd,
-  .app.sidebar-collapsed .nav-heading span,
-  .app.sidebar-collapsed .chev,
-  .app.sidebar-collapsed .folder-list,
-  .app.sidebar-collapsed .warn-ic {
+  .sidebar-collapsed > .sidebar :is(.brand span, .compose-btn span, .compose-btn kbd,
+    .nav-heading span, .nav-heading:not(:has(.icon-btn)), .chev, .folder-list) {
     display: none;
   }
-  .app.sidebar-collapsed .nav-label,
-  .app.sidebar-collapsed .sync-state .state-txt {
+  .sidebar-collapsed > .sidebar :is(.nav-label, .nav-count-full, .sync-state .state-txt) {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -5447,72 +5469,75 @@ textarea {
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .app.sidebar-collapsed .compose-btn {
-    width: 42px;
-    height: 42px;
-    margin: 4px auto 10px;
+  .sidebar-collapsed > .sidebar :is(.brand, .side-toggle, .compose-btn, .nav-heading .icon-btn, .nav-item) {
+    width: var(--rail-button);
+    height: var(--rail-button);
+    flex-shrink: 0;
+    justify-content: center;
+    padding: 0;
+    border-radius: var(--r-sm);
+  }
+  .sidebar-collapsed > .sidebar .compose-btn {
+    margin: 4px auto 6px;
+  }
+  .sidebar-collapsed > .sidebar .side-scroll {
+    padding: 0 0 8px;
+    scrollbar-width: thin;
+  }
+  .sidebar-collapsed > .sidebar .nav-group {
+    width: var(--rail-button);
+    margin: 0 auto;
+    padding: 4px 0;
+  }
+  .sidebar-collapsed > .sidebar .nav-group + .nav-group {
+    border-top: 1px solid var(--border);
+    margin-top: 4px;
+    padding-top: 4px;
+  }
+  .sidebar-collapsed > .sidebar .nav-heading {
     padding: 0;
     justify-content: center;
-    border-radius: 13px;
   }
-  .app.sidebar-collapsed .side-scroll {
-    padding: 4px 8px 12px;
-  }
-  .app.sidebar-collapsed .nav-group + .nav-group {
-    border-top: 1px solid var(--border);
-    padding-top: 8px;
-    margin-top: 6px;
-  }
-  .app.sidebar-collapsed .nav-heading {
-    padding: 2px 0 6px;
-    justify-content: center;
-  }
-  .app.sidebar-collapsed :is(.side-toggle, .nav-heading .icon-btn) .i {
+  .sidebar-collapsed > .sidebar :is(.side-toggle, .nav-heading .icon-btn) .i {
     width: 18px;
     height: 18px;
   }
-  .app.sidebar-collapsed .nav-item {
-    width: 100%;
-    height: auto;
-    min-height: 40px;
-    margin: 2px auto;
-    padding: 5px 2px;
-    flex-direction: column;
-    justify-content: center;
-    gap: 3px;
-  }
-  .app.sidebar-collapsed .nav-count:not(:empty) {
-    min-width: 20px;
-    max-width: 100%;
-    padding: 1px 4px;
-    font-size: 12px;
-    line-height: 1.25;
-    overflow-wrap: anywhere;
+  .sidebar-collapsed > .sidebar .nav-count:not([hidden]) {
+    position: absolute;
+    inset: 1px -4px auto auto;
+    padding: 0 4px;
+    min-width: 16px;
+    border: 1px solid var(--bg);
     border-radius: 99px;
-    background: color-mix(in srgb, var(--accent-text) 13%, var(--bg));
-    color: var(--accent-text);
+    background: var(--accent-text);
+    color: var(--bg);
+    font-size: 10px;
+    line-height: 14px;
     text-align: center;
   }
-  .app.sidebar-collapsed .nav-count.muted:not(:empty) {
-    background: color-mix(in srgb, var(--text-2) 10%, var(--bg));
+  .sidebar-collapsed > .sidebar .nav-count.muted {
+    background: color-mix(in srgb, var(--text-2) 15%, var(--bg));
     color: var(--text-2);
   }
-  .app.sidebar-collapsed .nav-count:empty {
-    display: none;
+  .sidebar-collapsed > .sidebar .nav-count-compact {
+    display: inline;
   }
-  .app.sidebar-collapsed .acc-nav .dot {
+  .sidebar-collapsed > .sidebar .acc-nav .dot {
     width: 12px;
     height: 12px;
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--surface) 80%, transparent);
   }
-  .app.sidebar-collapsed .side-foot {
-    padding: 8px 8px calc(10px + var(--sab));
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
+  .sidebar-collapsed > .sidebar .warn-ic {
+    position: absolute;
+    bottom: 4px;
+    left: 4px;
   }
-  .app.sidebar-collapsed .sync-state {
+  .sidebar-collapsed > .sidebar .side-foot {
+    display: grid;
+    justify-items: center;
+    gap: 4px;
+    padding: 6px 0 calc(8px + var(--sab));
+  }
+  .sidebar-collapsed > .sidebar .sync-state {
     padding: 4px 0;
     justify-content: center;
   }

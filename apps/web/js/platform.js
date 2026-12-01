@@ -714,3 +714,80 @@ export function vibrate(ms) {
     if (navigator.vibrate) navigator.vibrate(ms);
   } catch (_) {}
 }
+
+// Position rail labels against the viewport so the scrolling sidebar can't clip them.
+export function initSidebarTooltips() {
+  const tooltip = document.createElement("div");
+  tooltip.className = "sidebar-tooltip";
+  tooltip.setAttribute("aria-hidden", "true");
+  tooltip.hidden = true;
+  document.body.append(tooltip);
+
+  const desktop = matchMedia("(min-width: 1100px)");
+  const targetFor = (node) => node instanceof Element
+    ? node.closest(".sidebar [data-rail-label]")
+    : null;
+  let hovered = null;
+  let focused = null;
+
+  function hide() {
+    tooltip.hidden = true;
+  }
+
+  function show(target = hovered || focused) {
+    if (!desktop.matches || !target?.closest(".app.sidebar-collapsed")) {
+      hide();
+      return;
+    }
+
+    const rect = target.getBoundingClientRect();
+    const sidebar = target.closest(".sidebar").getBoundingClientRect();
+    const count = target.querySelector(".nav-count:not([hidden]) .nav-count-full");
+    tooltip.textContent = count
+      ? `${target.dataset.railLabel} (${count.textContent})`
+      : target.dataset.railLabel;
+    tooltip.style.left = `${sidebar.right + 4}px`;
+    tooltip.hidden = false;
+    tooltip.style.top = `${Math.max(4, Math.min(
+      rect.top + (rect.height - tooltip.offsetHeight) / 2,
+      window.innerHeight - tooltip.offsetHeight - 4,
+    ))}px`;
+  }
+
+  document.addEventListener("pointerover", (event) => {
+    if (event.pointerType === "touch") return;
+    const target = targetFor(event.target);
+    if (!target || target === targetFor(event.relatedTarget)) return;
+    hovered = target;
+    show();
+  });
+  document.addEventListener("pointerout", (event) => {
+    if (!hovered || targetFor(event.target) !== hovered) return;
+    if (targetFor(event.relatedTarget) === hovered || event.relatedTarget === tooltip) return;
+    hovered = null;
+    show();
+  });
+  tooltip.addEventListener("pointerleave", (event) => {
+    if (hovered && targetFor(event.relatedTarget) === hovered) return;
+    hovered = null;
+    show();
+  });
+  document.addEventListener("focusin", (event) => {
+    const target = targetFor(event.target);
+    focused = target?.matches(":focus-visible") ? target : null;
+    if (focused) show(focused);
+  });
+  document.addEventListener("focusout", (event) => {
+    if (event.target !== focused) return;
+    focused = null;
+    show();
+  });
+  document.addEventListener("pointerdown", hide);
+  document.addEventListener("click", hide);
+  document.addEventListener("scroll", hide, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" || event.key === "[") hide();
+  });
+  window.addEventListener("resize", hide);
+  window.addEventListener("hashchange", hide);
+}

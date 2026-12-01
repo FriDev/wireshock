@@ -7,6 +7,18 @@ use std::collections::HashSet;
 use wireshock_types::*;
 
 #[component]
+fn NavCount(count: Signal<u32>, #[prop(optional)] muted: bool) -> impl IntoView {
+    view! {
+        <span class="nav-count" class:muted=muted hidden=move || count.get() == 0>
+            <span class="nav-count-full">{move || count.get().to_string()}</span>
+            <span class="nav-count-compact" aria-hidden="true">
+                {move || { let n = count.get(); if n > 999 { "999+".into() } else { n.to_string() } }}
+            </span>
+        </span>
+    }
+}
+
+#[component]
 pub fn Sidebar() -> impl IntoView {
     let app = app();
     let expanded = RwSignal::new(HashSet::<AccountId>::new());
@@ -53,13 +65,10 @@ pub fn Sidebar() -> impl IntoView {
         };
         view! {
             <a class="nav-item" href=href class:active=active aria-current=move || active.get().then_some("page")
-               title=move || {
-                   let c = count.get();
-                   if c == 0 { label.to_string() } else { format!("{label} ({c})") }
-               }
+               data-rail-label=label
                on:click=move |_| app.drawer.set(false) on:contextmenu=on_ctx>
                 {icon(ic)}<span class="nav-label">{label}</span>
-                <span class="nav-count" class:muted=muted_count>{move || { let c = count.get(); if c == 0 { String::new() } else { c.to_string() } }}</span>
+                <NavCount count=count muted=muted_count />
             </a>
         }
     };
@@ -67,17 +76,17 @@ pub fn Sidebar() -> impl IntoView {
     view! {
         <nav class="sidebar" aria-label="Mailboxes">
             <div class="side-top">
-                <a class="brand" href="#/all" aria-label="WireShock — All inboxes" title="WireShock — All inboxes">{logo("brand-logo")}<span>"WireShock"</span></a>
+                <a class="brand" href="#/all" aria-label="WireShock — All inboxes" data-rail-label="WireShock — All inboxes">{logo("brand-logo")}<span>"WireShock"</span></a>
                 <button type="button" class="icon-btn sm side-toggle only-desktop"
                     aria-label=move || if app.sidebar_collapsed.get() { "Expand sidebar" } else { "Collapse sidebar" }
                     aria-expanded=move || (!app.sidebar_collapsed.get()).to_string()
-                    title=move || if app.sidebar_collapsed.get() { "Expand sidebar ([)" } else { "Collapse sidebar ([)" }
+                    data-rail-label=move || if app.sidebar_collapsed.get() { "Expand sidebar ([)" } else { "Collapse sidebar ([)" }
                     on:click=move |_| app.toggle_sidebar()>
                     {move || icon(if app.sidebar_collapsed.get() { "panel-left-open" } else { "panel-left-close" })}
                 </button>
                 <button class="icon-btn only-mobile-tablet" aria-label="Close navigation" on:click=move |_| app.drawer.set(false)>{icon("x")}</button>
             </div>
-            <button class="btn primary compose-btn hide-mobile" title="Compose (C)" aria-label="Compose" on:click=move |_| { app.open_compose(ComposeInit::blank()); app.drawer.set(false); }>
+            <button class="btn primary compose-btn hide-mobile" data-rail-label="Compose (C)" aria-label="Compose" on:click=move |_| { app.open_compose(ComposeInit::blank()); app.drawer.set(false); }>
                 {icon("pencil")}<span>"Compose"</span><kbd>"C"</kbd>
             </button>
             <div class="side-scroll">
@@ -89,7 +98,7 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="nav-group">
                     <div class="nav-heading">
                         <span>"Accounts"</span>
-                        <a class="icon-btn sm" href="#/add-account" aria-label="Add account" title="Add account" on:click=move |_| app.drawer.set(false)>{icon("plus")}</a>
+                        <a class="icon-btn sm" href="#/add-account" aria-label="Add account" data-rail-label="Add account" on:click=move |_| app.drawer.set(false)>{icon("plus")}</a>
                     </div>
                     <For each=move || app.accounts.get() key=|a| format!("{}{}{}{:?}", a.id, a.color, a.display_name, a.status) let:acc>
                         <AccountNav acc current expanded />
@@ -108,7 +117,7 @@ pub fn Sidebar() -> impl IntoView {
                 </div>
             </div>
             <div class="side-foot">
-                <a class="nav-item" href="#/settings" title="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>
+                <a class="nav-item" href="#/settings" data-rail-label="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>
                     {icon("settings")}<span class="nav-label">"Settings"</span>
                 </a>
                 <div class="sync-state" role="status">
@@ -162,6 +171,11 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
     });
     let label = acc.email.clone();
     let auth_err = matches!(acc.status, AccountStatus::AuthError { .. });
+    let rail_label = if auth_err {
+        format!("{label} · Needs reconnecting")
+    } else {
+        label.clone()
+    };
     let toggle = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
         ev.stop_propagation();
@@ -178,7 +192,7 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
     view! {
         <div class="acc-nav">
             <a class="nav-item acc" href=router::to_hash(&Route::Mail { mailbox: mb, open: None }) class:active=active
-               aria-current=move || active.get().then_some("page") title=format!("{} <{}>", acc.display_name, acc.email)
+               aria-current=move || active.get().then_some("page") data-rail-label=rail_label
                on:click=move |_| app.drawer.set(false)
                on:contextmenu=move |ev| {
                    ev.prevent_default();
@@ -193,8 +207,8 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
                }>
                 {dot(acc.color.clone())}
                 <span class="nav-label">{label}</span>
-                {auth_err.then(|| view! { <span class="warn-ic" title="Needs reconnecting">{icon("alert")}</span> })}
-                <span class="nav-count">{move || { let c = unread.get(); if c == 0 { String::new() } else { c.to_string() } }}</span>
+                {auth_err.then(|| view! { <span class="warn-ic" role="img" aria-label="Needs reconnecting" title="Needs reconnecting">{icon("alert")}</span> })}
+                <NavCount count=unread.into() />
             </a>
             <button class="chev" class:open=move || is_exp.get() aria-label="Show folders" aria-expanded=move || is_exp.get().to_string() on:click=toggle>{icon("chevron-right")}</button>
             <Show when=move || is_exp.get()>
