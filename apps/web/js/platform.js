@@ -194,8 +194,16 @@ export function notifPermission() {
   return "Notification" in window ? Notification.permission : "unsupported";
 }
 
+export function isAndroidWrapper() {
+  return /\bWireShockAndroid\/1\b/.test(navigator.userAgent);
+}
+
+export function openAndroidConnection() {
+  window.WireShockNative?.postMessage("connection");
+}
+
 export function pushSupported() {
-  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  return !isAndroidWrapper() && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 }
 
 export async function requestNotifPermission() {
@@ -284,6 +292,7 @@ export function onColorSchemeChange(cb) {
 // Service worker
 // ---------------------------------------------------------------------------
 let waitingWorker = null;
+let applyOnControllerChange = false;
 
 export function swRegister(onUpdate, onMessage) {
   if (!("serviceWorker" in navigator)) return;
@@ -294,7 +303,7 @@ export function swRegister(onUpdate, onMessage) {
   });
   let reloading = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (reloading || !waitingWorker) return;
+    if (reloading || !waitingWorker || (isAndroidWrapper() && !applyOnControllerChange)) return;
     reloading = true;
     location.reload();
   });
@@ -320,6 +329,12 @@ export function swRegister(onUpdate, onMessage) {
       .then((reg) => {
         track(reg);
         setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000);
+        if (isAndroidWrapper()) {
+          window.addEventListener("wireshock-android-resume", () => {
+            reg.update().catch(() => {});
+            onMessage(JSON.stringify({ type: "ANDROID_RESUME" }));
+          });
+        }
         document.addEventListener("visibilitychange", () => {
           if (document.visibilityState === "visible") reg.update().catch(() => {});
         });
@@ -330,8 +345,12 @@ export function swRegister(onUpdate, onMessage) {
 }
 
 export function swApplyUpdate() {
-  if (waitingWorker) waitingWorker.postMessage({ type: "SKIP_WAITING" });
-  else location.reload();
+  if (!waitingWorker || (isAndroidWrapper() && waitingWorker.state === "activated")) {
+    location.reload();
+    return;
+  }
+  applyOnControllerChange = true;
+  waitingWorker.postMessage({ type: "SKIP_WAITING" });
 }
 
 export async function requestBgSync() {

@@ -164,6 +164,30 @@ mod tests {
         assert_eq!(db.verify_email_code(email, "fresh-code").await.unwrap(), EmailCodeOutcome::TooManyAttempts);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn android_codes_expire_and_only_the_matching_verifier_can_redeem_once() {
+        use std::rc::Rc;
+        use wireshock_backend::db::{Db, OAuthStateRow};
+        use wireshock_backend::util::now_ms;
+
+        let db = Db::new(Rc::new(GlobalDb(Arc::new(Mutex::new(Connection::open_in_memory().unwrap())))));
+        db.migrate().await.unwrap();
+        let now = now_ms();
+        let grant = OAuthStateRow {
+            state: "active".into(), kind: "android_code".into(),
+            user_id: Some("user".into()), account_id: None, verifier: "s256".into(), nonce: None,
+            created_at: now, expires_at: now + 60_000, invite: None,
+        };
+        db.insert_oauth_state(&grant).await.unwrap();
+        assert!(db.take_android_code("active", "other").await.unwrap().is_none());
+        assert!(db.take_android_code("active", "s256").await.unwrap().is_some());
+        assert!(db.take_android_code("active", "s256").await.unwrap().is_none());
+
+        let expired = OAuthStateRow { state: "expired".into(), expires_at: now - 1, ..grant };
+        db.insert_oauth_state(&expired).await.unwrap();
+        assert!(db.take_android_code("expired", "s256").await.unwrap().is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -326,6 +350,8 @@ mod tests {
             let cfg = Config {
                 app_origin: "http://localhost:8080".into(),
                 rp_id: "localhost".into(),
+                android_signing_sha256: None,
+                android_push: None,
                 master_key: None,
                 dev_mode: true,
                 signups: Signups::Open,

@@ -1,6 +1,7 @@
 //! Authentication: sessions, magic links + 6-digit email codes, passkeys,
 //! Sign in with Google, and the signup policy.
 
+pub mod android;
 pub mod google;
 pub mod passkey;
 pub mod policy;

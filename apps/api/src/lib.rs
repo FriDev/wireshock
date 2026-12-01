@@ -24,7 +24,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     if gmail_push::is_webhook(&path) {
         return gmail_push::webhook(req, &env).await;
     }
-    if path == "/api" || path.starts_with("/api/") {
+    if path == "/api" || path.starts_with("/api/") || path == "/.well-known/assetlinks.json" {
         return api(req, env).await;
     }
     // Normally unreachable: assets are served before the worker except for

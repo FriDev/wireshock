@@ -27,7 +27,7 @@ hkdf = "0.12"
 aes-gcm = "0.10"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdsa", "ecdh"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "zeroize"] }
-rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
+rsa = { version = "0.10", default-features = false, features = ["encoding", "pkcs1v15"] }
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
 getrandom = "0.2"
 

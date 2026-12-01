@@ -516,6 +516,14 @@ impl Db {
         Ok(row.filter(|r| r.expires_at > now_ms()))
     }
 
+    pub async fn take_android_code(&self, hash: &str, challenge: &str) -> ApiResult<Option<OAuthStateRow>> {
+        self.first(
+            "DELETE FROM oauth_states WHERE state = ?1 AND kind = 'android_code'
+                AND verifier = ?2 AND expires_at > ?3 RETURNING *",
+            p![hash, challenge, now_ms()],
+        ).await
+    }
+
     // -- rate limiting ----------------------------------------------------
 
     /// Fixed-window counter. Returns `true` while the caller is within `limit`

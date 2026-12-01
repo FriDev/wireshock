@@ -96,6 +96,7 @@ impl Shared {
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/assetlinks.json", get(api))
         .route("/api", any(api))
         .route("/api/{*rest}", any(api))
         .fallback(crate::web::serve)

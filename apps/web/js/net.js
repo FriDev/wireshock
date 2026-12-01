@@ -13,6 +13,7 @@ export function setAccountOwner(owner) {
     ws?.close();
   }
   if (isDemo()) return;
+  if (previous !== owner) globalThis.WireShockNative?.postMessage?.(owner ? "signed-in" : "signed-out");
   try {
     if (owner) localStorage.setItem("ws.cacheOwner", owner);
     else if (!previous || cachedAccountOwner() === previous) localStorage.removeItem("ws.cacheOwner");

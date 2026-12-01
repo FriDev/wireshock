@@ -1414,7 +1414,34 @@ impl Store {
     }
 
     pub fn has_push_subs(&self) -> SqlResult<bool> {
-        Ok(self.count("SELECT COUNT(*) AS n FROM push_subs", p![])? > 0)
+        Ok(self.count("SELECT (EXISTS(SELECT 1 FROM push_subs)
+            OR EXISTS(SELECT 1 FROM android_push WHERE updated_at >= ?)) AS n",
+            p![crate::android_push::AndroidPush::active_since()])? > 0)
+    }
+
+    pub fn android_push_subs(&self, installation: Option<&str>) -> SqlResult<Vec<crate::android_push::Subscription>> {
+        self.rows("SELECT token, key FROM android_push WHERE updated_at >= ?
+            AND (? IS NULL OR installation = ?) ORDER BY updated_at DESC LIMIT 20",
+            p![crate::android_push::AndroidPush::active_since(), installation, installation])
+    }
+
+    pub fn register_android_push(&self, sub: &crate::android_push::Registration) -> SqlResult<()> {
+        self.exec(
+            "INSERT INTO android_push (installation, token, key, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(installation) DO UPDATE SET token = excluded.token, key = excluded.key,
+             updated_at = excluded.updated_at",
+            p![&sub.installation, &sub.token, &sub.key, now_ms()],
+        )?;
+        self.exec("DELETE FROM android_push WHERE installation NOT IN
+            (SELECT installation FROM android_push ORDER BY updated_at DESC, installation LIMIT 20)", p![])
+    }
+
+    pub fn delete_android_push_token(&self, token: &str, key: &str) -> SqlResult<()> {
+        self.exec("DELETE FROM android_push WHERE token = ? AND key = ?", p![token, key])
+    }
+
+    pub fn delete_android_push_installation(&self, installation: &str) -> SqlResult<()> {
+        self.exec("DELETE FROM android_push WHERE installation = ?", p![installation])
     }
 
     pub fn upsert_push_sub(&self, s: &PushSubscription) -> SqlResult<()> {
@@ -1485,7 +1512,7 @@ impl Store {
     pub fn wipe(&self) -> SqlResult<()> {
         for t in [
             "messages_fts", "bodies", "messages", "folders", "accounts", "account_sync", "tombstones", "ops",
-            "scheduled", "push_subs", "assistant_reviews", "assistant_connections",
+            "scheduled", "push_subs", "android_push", "assistant_reviews", "assistant_connections",
         ] {
             self.exec(&format!("DELETE FROM {t}"), p![])?;
         }

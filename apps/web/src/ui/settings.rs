@@ -51,6 +51,11 @@ pub fn SettingsPage() -> impl IntoView {
                         </a>
                     }
                 }).collect_view()}
+                {js::is_android_wrapper().then(|| view! {
+                    <button type="button" class="nav-item" on:click=move |_| js::open_android_connection()>
+                        {icon("settings")}<span class="nav-label">"Android connection"</span>{icon("chevron-right")}
+                    </button>
+                })}
                 <button class="nav-item danger-text" on:click=move |_| sign_out(app)>{icon("logout")}<span class="nav-label">"Sign out"</span></button>
             </nav>
             <div class="settings-body">
@@ -827,6 +832,20 @@ fn NotificationsSection() -> impl IntoView {
     view! {
         <section class="set-section">
             <h2>"Notifications"</h2>
+            {if js::is_android_wrapper() {
+                view! {
+                    <div class="set-card">
+                        <div class="set-row">
+                            <div class="set-text">
+                                <span class="set-label">"Android notifications"</span>
+                                <p>"Manage notification delivery or send a test to this device."</p>
+                            </div>
+                            <button type="button" class="btn sm" on:click=move |_| js::open_android_connection()>"Manage"</button>
+                        </div>
+                    </div>
+                }.into_any()
+            } else {
+                view! {
             <div class="set-card">
                 <div class="set-row">
                     <div class="set-text">
@@ -872,6 +891,8 @@ fn NotificationsSection() -> impl IntoView {
                     }>{icon("bell")}"Send test notification"</button>
                 </div>
             </div>
+                }.into_any()
+            }}
             {ios_hint.then(|| view! { <div class="callout">{icon("share")}<div>"On iPhone and iPad, add WireShock to your Home Screen (Share → Add to Home Screen) to receive notifications."</div></div> })}
             <h3>"Per account"</h3>
             <div class="set-card">

@@ -24,6 +24,11 @@ services:
       # WIRESHOCK_SMTP_USERNAME: wireshock@example.com
       # WIRESHOCK_SMTP_PASSWORD: change-me
       # WIRESHOCK_SMTP_FROM: WireShock <wireshock@example.com>
+      # Android passkeys and live push (see apps/android/README.md):
+      # WIRESHOCK_ANDROID_SIGNING_SHA256: ${WIRESHOCK_ANDROID_SIGNING_SHA256}
+      # WIRESHOCK_ANDROID_FCM_APP_ID: ${WIRESHOCK_ANDROID_FCM_APP_ID}
+      # WIRESHOCK_ANDROID_FCM_API_KEY: ${WIRESHOCK_ANDROID_FCM_API_KEY}
+      # WIRESHOCK_ANDROID_FCM_SERVICE_ACCOUNT_JSON: ${WIRESHOCK_ANDROID_FCM_SERVICE_ACCOUNT_JSON}
       # Optional "Sign in with Google" (your own OAuth client):
       # WIRESHOCK_GOOGLE_CLIENT_ID: ...
       # WIRESHOCK_GOOGLE_CLIENT_SECRET: ...

@@ -41,6 +41,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 pub struct RelyingParty<'a> {
     pub rp_id: &'a str,
     pub origin: &'a str,
+    pub android_origin: Option<String>,
     pub require_user_verification: bool,
 }
 
@@ -54,7 +55,7 @@ struct ClientData {
     cross_origin: Option<bool>,
 }
 
-fn verify_client_data(raw: &[u8], typ: &str, challenge: &[u8], origin: &str) -> Result<()> {
+fn verify_client_data(raw: &[u8], typ: &str, challenge: &[u8], rp: &RelyingParty<'_>) -> Result<()> {
     let cd: ClientData =
         serde_json::from_slice(raw).map_err(|_| WebauthnError("malformed clientDataJSON".into()))?;
     if cd.typ != typ {
@@ -64,7 +65,7 @@ fn verify_client_data(raw: &[u8], typ: &str, challenge: &[u8], origin: &str) -> 
     if !ct_eq(&got, challenge) {
         return err("challenge mismatch");
     }
-    if cd.origin != origin {
+    if cd.origin != rp.origin && rp.android_origin.as_deref() != Some(cd.origin.as_str()) {
         return err(format!("unexpected origin {}", cd.origin));
     }
     if cd.cross_origin == Some(true) {
@@ -321,7 +322,7 @@ pub fn verify_registration(cred: &Json, challenge: &[u8], rp: &RelyingParty<'_>)
         return err("credential type must be public-key");
     }
     let client_data = field_bytes(cred, &["response", "clientDataJSON"])?;
-    verify_client_data(&client_data, "webauthn.create", challenge, rp.origin)?;
+    verify_client_data(&client_data, "webauthn.create", challenge, rp)?;
 
     let att_obj = field_bytes(cred, &["response", "attestationObject"])?;
     let v: Value = ciborium::de::from_reader(att_obj.as_slice())
@@ -390,7 +391,7 @@ pub fn verify_authentication(
         return err("credential type must be public-key");
     }
     let client_data = field_bytes(cred, &["response", "clientDataJSON"])?;
-    verify_client_data(&client_data, "webauthn.get", challenge, rp.origin)?;
+    verify_client_data(&client_data, "webauthn.get", challenge, rp)?;
     let auth_data = field_bytes(cred, &["response", "authenticatorData"])?;
     let signature = field_bytes(cred, &["response", "signature"])?;
     let ad = parse_authenticator_data(&auth_data)?;
@@ -426,11 +427,24 @@ mod tests {
     const RP: RelyingParty<'static> = RelyingParty {
         rp_id: "localhost",
         origin: "http://localhost:5000",
+        android_origin: None,
         require_user_verification: false,
     };
 
     fn ch(s: &str) -> Vec<u8> {
         b64url_decode(s).unwrap()
+    }
+
+    #[test]
+    fn android_origin_requires_the_configured_signing_digest() {
+        let origin = "android:apk-key-hash:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let raw = serde_json::json!({
+            "type": "webauthn.get", "challenge": "AQ", "origin": origin,
+        }).to_string();
+        assert!(verify_client_data(raw.as_bytes(), "webauthn.get", &[1], &RP).is_err());
+        let rp = RelyingParty { android_origin: Some(origin.into()), ..RP };
+        assert!(verify_client_data(raw.as_bytes(), "webauthn.get", &[1], &rp).is_ok());
+        assert!(verify_client_data(raw.as_bytes(), "webauthn.get", &[2], &rp).is_err());
     }
 
     #[test]

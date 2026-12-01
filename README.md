@@ -45,12 +45,19 @@ docker compose up -d          # see docs/SELF_HOSTING.md for configuration
 
 Passkeys and push notifications require HTTPS. Full guide: **[docs/SELF_HOSTING.md](docs/SELF_HOSTING.md)**.
 
+## Android
+
+The Android APK wraps the live WireShock app and provides native mail
+notifications with Reply, Mark as read, and Archive. It supports hosted and
+self-hosted connections. See the [Android build and server setup](apps/android/README.md).
+
 ## Repository layout
 
 | Path | |
 |---|---|
 | `apps/web` | The PWA (Leptos 0.8, Trunk, service worker, IndexedDB offline cache) |
 | `crates/wireshock-backend` | Backend core: API, auth (passkeys, email codes, Google), sync engine, push, search. Platform-agnostic. |
+| `apps/android` | Android APK wrapper and notification actions |
 | `apps/server` | Self-hosted adapter (axum, SQLite per user, IMAP IDLE) |
 | `apps/api` | Hosted adapter (Cloudflare Worker, Durable Objects, D1) |
 | `crates/wireshock-mail` | IMAP / POP3 / SMTP clients, MIME, threading, smart-inbox classifier, autoconfig. Runtime-agnostic and compiles to wasm. |

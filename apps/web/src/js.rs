@@ -96,6 +96,10 @@ extern "C" {
     pub async fn local_notify(title: &str, body: &str, url: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = setBadge)]
     pub fn set_badge(n: u32);
+    #[wasm_bindgen(js_name = openAndroidConnection)]
+    pub fn open_android_connection();
+    #[wasm_bindgen(js_name = isAndroidWrapper)]
+    pub fn is_android_wrapper() -> bool;
     #[wasm_bindgen(js_name = isIos)]
     pub fn is_ios() -> bool;
     #[wasm_bindgen(js_name = isStandalone)]

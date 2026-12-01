@@ -305,6 +305,12 @@ impl Config {
         wireshock_backend::Config {
             app_origin: self.public_url.clone(),
             rp_id: self.rp_id.clone(),
+            android_signing_sha256: env("ANDROID_SIGNING_SHA256"),
+            android_push: (|| wireshock_backend::android_push::AndroidPush::new(
+                &env("ANDROID_FCM_SERVICE_ACCOUNT_JSON")?,
+                &env("ANDROID_FCM_APP_ID")?,
+                &env("ANDROID_FCM_API_KEY")?,
+            ))(),
             dev_mode: self.dev_mode,
             signups: self.signups,
             instance_name: self.instance_name.clone(),

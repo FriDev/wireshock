@@ -230,6 +230,39 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         }
 
         // -- push -----------------------------------------------------------------------
+        (Method::POST, ["push", "android", "register"]) => {
+            if ctx.env.cfg.android_push.is_none() {
+                return Err(ApiErr::not_configured("Android push"));
+            }
+            let registration: crate::android_push::Registration = req.json()?;
+            if !registration.valid() {
+                return Err(ApiErr::bad_request("Invalid Android notification registration"));
+            }
+            ctx.store.register_android_push(&registration)?;
+            ctx.ensure_alarm_within(ctx.env.cfg.sync.push_ms).await;
+            http::ok()
+        }
+        (Method::POST, ["push", "android", "test"]) => {
+            #[derive(Deserialize)]
+            struct Test {
+                installation: String,
+            }
+            let test: Test = req.json()?;
+            let payload = serde_json::json!({"test": true});
+            if notify::send_android(&ctx, &[payload], Some(&test.installation)).await == 0 {
+                return Err(ApiErr::connection_failed("Could not deliver an Android notification"));
+            }
+            http::ok()
+        }
+        (Method::POST, ["push", "android", "unregister"]) => {
+            #[derive(Deserialize)]
+            struct Unregister {
+                installation: String,
+            }
+            let unregister: Unregister = req.json()?;
+            ctx.store.delete_android_push_installation(&unregister.installation)?;
+            http::ok()
+        }
         (Method::POST, ["push", "subscribe"]) => {
             let s: PushSubscription = req.json()?;
             if s.endpoint.len() > 2048 || !crate::push::supported_endpoint(&s.endpoint) {

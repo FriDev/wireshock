@@ -32,6 +32,9 @@ fn rp(env: &Env) -> RelyingParty<'_> {
     RelyingParty {
         rp_id: &env.cfg.rp_id,
         origin: &env.cfg.app_origin,
+        android_origin: env.cfg.android_signing_digest().map(|digest| {
+            format!("android:apk-key-hash:{}", b64url(&digest))
+        }),
         require_user_verification: true,
     }
 }

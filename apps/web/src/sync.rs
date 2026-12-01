@@ -267,6 +267,21 @@ pub fn boot(app: App) {
     on_update.forget();
     on_msg.forget();
 
+    if js::is_android_wrapper() {
+        Effect::new(move |_| {
+            if app.update_ready.get()
+                && app.phase.get() == Phase::Ready
+                && matches!(app.route.get(), Route::Mail { .. })
+                && !app.accounts.with(|accounts| accounts.is_empty())
+                && app.compose.get().is_none()
+                && app.overlay.get() == Overlay::None
+                && app.outbox_count.get() == 0
+                && app.online.get()
+            {
+                js::sw_apply_update();
+            }
+        });
+    }
     spawn_local(start(app));
 }
 
@@ -282,6 +297,9 @@ fn on_sw_message(app: App, s: &str) {
             }
         }
         Some("DRAIN_OUTBOX") => spawn_local(drain_outbox(app)),
+        Some("ANDROID_RESUME") if app.phase.get_untracked() == Phase::Ready => {
+            spawn_local(pull(app));
+        }
         Some("PUSH") => {
             if let Ok(p) = serde_json::from_value::<PushPayload>(v["payload"].clone()) {
                 if !p.account_id.is_empty() {

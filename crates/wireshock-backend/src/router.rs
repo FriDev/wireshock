@@ -76,6 +76,21 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
     if req.path == "/api/mcp" {
         return mcp(env, tenants, req).await;
     }
+    if req.method == Method::GET && req.path == "/.well-known/assetlinks.json" {
+        let links = env.cfg.android_signing_digest().map(|digest| {
+            let fingerprint = digest.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":");
+            serde_json::json!({
+                "relation": ["delegate_permission/common.get_login_creds"],
+                "target": {
+                    "namespace": "android_app",
+                    "package_name": "com.wireshock.android",
+                    "sha256_cert_fingerprints": [fingerprint],
+                },
+            })
+        });
+        return http::json(&links.into_iter().collect::<Vec<_>>());
+    }
+
     check_csrf(&req, env)?;
     let path = req.path.clone();
     let rest = path.strip_prefix("/api/").unwrap_or("");
@@ -84,6 +99,9 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
 
     // Public endpoints (no session required).
     match (&method, segs.as_slice()) {
+        (&Method::GET, ["push", "android", "config"]) => {
+            return http::json(&env.cfg.android_push.as_ref().map(|push| push.client()));
+        }
         (&Method::GET, ["info"]) => return http::json(&server_info(env)),
         (&Method::GET, ["auth", "session"]) => {
             let authed = auth::authenticate(env, &req).await?;
@@ -97,6 +115,8 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         (&Method::POST, ["auth", "passkey", "signup", "finish"]) => return passkey::signup_finish(env, &req).await,
         (&Method::POST, ["auth", "passkey", "login", "options"]) => return passkey::login_options(env, &req).await,
         (&Method::POST, ["auth", "passkey", "login", "finish"]) => return passkey::login_finish(env, &req).await,
+        (&Method::GET, ["auth", "android", "authorize"]) => return auth::android::authorize(env, &req).await,
+        (&Method::POST, ["auth", "android", "token"]) => return auth::android::token(env, &req).await,
         (&Method::GET, ["auth", "google", "start"]) => return google::start(env, &req).await,
         (&Method::GET, ["auth", "google", "callback"]) => return google::callback(env, &req).await,
         (&Method::POST, ["auth", "logout"]) => {
@@ -128,7 +148,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
     });
     if expected_owner.as_deref().is_some_and(|owner| owner != user_id)
         || (expected_owner.is_none()
-            && ((method == Method::POST && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..]))
+            && ((method == Method::POST && matches!(segs.as_slice(), ["send"] | ["messages", "actions", ..] | ["push", "android", ..]))
                 || (is_mutating(&method) && matches!(segs.as_slice(), ["assistant", ..]))))
     {
         return Err(ApiErr::unauthorized());
@@ -176,7 +196,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         | (&Method::GET, ["assistant", "reply-provider", "models"])
         | (&Method::GET | &Method::POST, ["assistant", "reply-providers"])
         | (&Method::PUT | &Method::DELETE, ["assistant", "reply-providers", _])
-        | (&Method::GET, ["assistant", "reply-providers", _, "models"])
+        | (&Method::GET, ["assistant", "reply-providers", _, "models" | "decision-models"])
         | (&Method::POST, ["assistant", "generate-reply"])
         | (&Method::GET, ["assistant", "reviews"])
         | (&Method::POST, ["assistant", "reviews", _, "approve"])

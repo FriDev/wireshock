@@ -53,6 +53,12 @@ pub fn from_env(env: &Env) -> Config {
     Config {
         app_origin,
         rp_id,
+        android_signing_sha256: env_str(env, "ANDROID_SIGNING_SHA256"),
+        android_push: (|| wireshock_backend::android_push::AndroidPush::new(
+            &env_str(env, "ANDROID_FCM_SERVICE_ACCOUNT_JSON")?,
+            &env_str(env, "ANDROID_FCM_APP_ID")?,
+            &env_str(env, "ANDROID_FCM_API_KEY")?,
+        ))(),
         dev_mode,
         signups,
         instance_name: env_str(env, "INSTANCE_NAME"),

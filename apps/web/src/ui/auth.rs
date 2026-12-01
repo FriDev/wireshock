@@ -357,6 +357,9 @@ pub fn AuthScreen() -> impl IntoView {
             </div>
             <footer class="auth-foot">
                 <p>{icon("lock")}"Free, fast, and private. We never sell or read your mail."</p>
+                {js::is_android_wrapper().then(|| view! {
+                    <button class="link" type="button" on:click=move |_| js::open_android_connection()>"Connection settings"</button>
+                })}
                 <Show when=move || !demo.get()>
                     <a class="link" href="/?demo">"Try the demo"</a>
                 </Show>

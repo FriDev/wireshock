@@ -1,0 +1,10 @@
+<resources>
+    <plurals name="unread_messages">
+        <item quantity="one">%d unread message</item>
+        <item quantity="other">%d unread messages</item>
+    </plurals>
+    <plurals name="mailboxes">
+        <item quantity="one">%d mailbox</item>
+        <item quantity="other">%d mailboxes</item>
+    </plurals>
+</resources>

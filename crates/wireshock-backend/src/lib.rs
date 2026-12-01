@@ -12,6 +12,7 @@
 pub mod sql;
 
 pub mod admin;
+pub mod android_push;
 pub mod auth;
 pub mod autoconfig;
 pub mod crypto;

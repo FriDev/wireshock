@@ -71,7 +71,20 @@ pub async fn new_mail(ctx: &TenantCtx, account: &Account, ids: &[i64]) {
     }
     let unread_total = ctx.store.unread_inbox_total().unwrap_or(0);
     if let Some(p) = payload(account, &eligible, unread_total) {
-        send(ctx, &p, "high", None).await;
+        let android = eligible.iter().filter_map(|mail| {
+            let push = payload(account, std::slice::from_ref(mail), unread_total)?;
+            Some(serde_json::json!({
+                "title": push.title.chars().take(100).collect::<String>(),
+                "body": push.body.chars().take(180).collect::<String>(),
+                "subject": mail.subject.chars().take(100).collect::<String>(),
+                "message_id": mail.id,
+                "account": mail.account_id,
+                "folder": mail.folder_id,
+                "category": mail.category,
+                "unread": unread_total,
+            }))
+        }).collect::<Vec<_>>();
+        futures_util::join!(send(ctx, &p, "high", None), send_android(ctx, &android, None));
     }
 }
 
@@ -109,4 +122,48 @@ pub async fn send(ctx: &TenantCtx, payload: &PushPayload, urgency: &str, endpoin
         }
     }
     (ok, failed)
+}
+
+/// Use the same new-mail decisions as Web Push, with one actionable payload
+/// per message. An explicit installation is used for the Android test.
+pub async fn send_android(ctx: &TenantCtx, messages: &[serde_json::Value], installation: Option<&str>) -> usize {
+    use futures_util::StreamExt;
+
+    let Some(config) = &ctx.env.cfg.android_push else { return 0 };
+    let Some(owner) = ctx.tenant_id() else { return 0 };
+    let subs = ctx.store.android_push_subs(installation).unwrap_or_default();
+    if subs.is_empty() || messages.is_empty() {
+        return 0;
+    }
+    let http = &*ctx.env.http;
+    let bearer = match config.token(http).await {
+        Ok(token) => token,
+        Err(error) => {
+            log::warn!("{error}");
+            return 0;
+        }
+    };
+    let payloads = messages.iter().map(|message| {
+        let mut message = message.clone();
+        message["origin"] = serde_json::json!(ctx.env.cfg.app_origin);
+        message["owner"] = serde_json::json!(owner);
+        message
+    }).collect::<Vec<_>>();
+    let sends = subs.iter().flat_map(|sub| payloads.iter().map(move |payload| (sub, payload)));
+    let bearer = &bearer;
+    let results = futures_util::stream::iter(sends)
+        .map(|(sub, payload)| async move { (sub, config.send(http, bearer, sub, payload).await) })
+        .buffer_unordered(12)
+        .collect::<Vec<_>>().await;
+    let mut delivered = 0;
+    for (sub, outcome) in results {
+        match outcome {
+            PushOutcome::Delivered => delivered += 1,
+            PushOutcome::Gone => {
+                let _ = ctx.store.delete_android_push_token(&sub.token, &sub.key);
+            }
+            PushOutcome::Failed(error) => log::warn!("{error}"),
+        }
+    }
+    delivered
 }

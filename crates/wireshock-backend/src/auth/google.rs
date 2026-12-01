@@ -96,6 +96,14 @@ pub async fn exchange_code(h: &dyn HttpClient, body: String) -> Result<TokenResp
 }
 
 pub async fn start(env: &Env, req: &Request) -> ApiResult<Response> {
+    start_login(env, req, None).await
+}
+
+pub(super) async fn start_login(
+    env: &Env,
+    req: &Request,
+    android: Option<super::android::Authorization>,
+) -> ApiResult<Response> {
     let Some((client_id, _)) = env.cfg.google_login.clone() else {
         return Err(ApiErr::not_configured("Sign in with Google"));
     };
@@ -106,13 +114,19 @@ pub async fn start(env: &Env, req: &Request) -> ApiResult<Response> {
     let verifier = random_token();
     let nonce = random_token();
     let now = now_ms();
+    // The Android flow has its own state kind. Its downstream OAuth request
+    // travels with the Google PKCE verifier in this typed state payload.
+    let (kind, stored_verifier) = match android {
+        Some(android) => ("login_android", serde_json::to_string(&(verifier.as_str(), android))?),
+        None => ("login", verifier.clone()),
+    };
     env.db
         .insert_oauth_state(&OAuthStateRow {
             state: state.clone(),
-            kind: "login".into(),
+            kind: kind.into(),
             user_id: None,
             account_id: None,
-            verifier: verifier.clone(),
+            verifier: stored_verifier,
             nonce: Some(nonce.clone()),
             created_at: now,
             expires_at: now + crate::db::OAUTH_STATE_TTL_MS,
@@ -165,24 +179,40 @@ pub async fn callback(env: &Env, req: &Request) -> ApiResult<Response> {
         return Err(ApiErr::not_configured("Sign in with Google"));
     };
     let q = &req.query;
-    if q.contains_key("error") {
-        return fail("google_cancelled");
-    }
-    let (Some(code), Some(state)) = (q.get("code"), q.get("state")) else {
-        return fail("google_failed");
+    let Some(state) = q.get("state") else {
+        return fail(if q.contains_key("error") { "google_cancelled" } else { "google_failed" });
     };
     if req.cookie(STATE_COOKIE).as_deref() != Some(state.as_str()) {
         return fail("google_state");
     }
-    let Some(st) = env.db.take_oauth_state(state, "login").await? else {
+    let (st, google_verifier, android) = if let Some(st) = env.db.take_oauth_state(state, "login_android").await? {
+        let (verifier, android) = serde_json::from_str::<(String, super::android::Authorization)>(&st.verifier)
+            .map_err(|_| ApiErr::internal("Invalid Android login state"))?;
+        (st, verifier, Some(android))
+    } else if let Some(st) = env.db.take_oauth_state(state, "login").await? {
+        let verifier = st.verifier.clone();
+        (st, verifier, None)
+    } else {
         return fail("google_state");
     };
+    let clear = clear_cookie(&env.cfg, STATE_COOKIE).replace("Path=/;", "Path=/api/auth/google;");
+    let fail = |reason: &str| {
+        let response = match &android {
+            Some(android) => android.fail(reason)?,
+            None => http::redirect(&format!("/#/login?error={reason}"))?,
+        };
+        with_cookie(response, &clear)
+    };
+    if q.contains_key("error") {
+        return fail("google_cancelled");
+    }
+    let Some(code) = q.get("code") else { return fail("google_failed") };
     let body = google_code_exchange_body(
         &client_id,
         &client_secret,
         code,
         &env.cfg.google_login_redirect_uri(),
-        Some(&st.verifier),
+        Some(&google_verifier),
     );
     let tokens = match exchange_code(&*env.http, body).await {
         Ok(t) => t,
@@ -215,8 +245,9 @@ pub async fn callback(env: &Env, req: &Request) -> ApiResult<Response> {
         Err(e) if e.code == "invite_required" || e.code == "invalid_invite" || e.code == "signups_closed" => return fail(e.code),
         Err(e) => return Err(e),
     };
-    let cookie = start_session(env, req, &user).await?;
-    let resp = with_cookie(http::redirect("/")?, &cookie)?;
-    let clear = clear_cookie(&env.cfg, STATE_COOKIE).replace("Path=/;", "Path=/api/auth/google;");
-    with_cookie(resp, &clear)
+    let response = match android {
+        Some(android) => android.complete(env, &user).await?,
+        None => with_cookie(http::redirect("/")?, &start_session(env, req, &user).await?)?,
+    };
+    with_cookie(response, &clear)
 }

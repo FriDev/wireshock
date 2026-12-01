@@ -159,6 +159,9 @@ pub struct Config {
     pub app_origin: String,
     /// WebAuthn relying party id, e.g. `wireshock.com`.
     pub rp_id: String,
+    /// SHA-256 fingerprint of the trusted Android APK signing certificate.
+    pub android_signing_sha256: Option<String>,
+    pub android_push: Option<crate::android_push::AndroidPush>,
     /// Development: returns sign-in links/codes in API responses when no
     /// mailer is configured.
     pub dev_mode: bool,
@@ -193,6 +196,18 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    pub fn android_signing_digest(&self) -> Option<[u8; 32]> {
+        let fingerprint = self.android_signing_sha256.as_deref()?.trim().replace(':', "");
+        if fingerprint.len() != 64 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&fingerprint[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(digest)
+    }
+
     pub fn secure_cookies(&self) -> bool {
         self.app_origin.starts_with("https://")
     }

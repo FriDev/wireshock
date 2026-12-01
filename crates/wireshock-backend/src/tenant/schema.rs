@@ -2,7 +2,7 @@
 
 use super::store::{SqlResult, Store};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -150,6 +150,17 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
                 provider TEXT PRIMARY KEY,
                 token_hash TEXT NOT NULL,
                 auth_generation INTEGER NOT NULL
+            )",
+            p![],
+        )?;
+    }
+    if current < 3 {
+        store.exec(
+            "CREATE TABLE IF NOT EXISTS android_push (
+                installation TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                key TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             )",
             p![],
         )?;
