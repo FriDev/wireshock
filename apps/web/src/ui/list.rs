@@ -356,6 +356,14 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
     let roles: HashMap<FolderId, FolderRole> =
         app.folders.with(|f| f.values().map(|x| (x.id, x.role)).collect());
     let q = search::parse(query);
+    let pinned_open = if *mailbox == Mailbox::Pinned {
+        match app.route.get() {
+            Route::Mail { open, .. } => open,
+            _ => None,
+        }
+    } else {
+        None
+    };
     let searching = !query.is_empty();
     let search_ids: Option<HashSet<MessageId>> = if searching {
         match state {
@@ -465,7 +473,11 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                         FolderRole::Trash | FolderRole::Spam => 1,
                     }
                 };
-                v.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| rank(b.folder_id).cmp(&rank(a.folder_id))));
+                v.sort_by(|a, b| {
+                    b.date.cmp(&a.date)
+                        .then_with(|| (Some(b.id) == pinned_open).cmp(&(Some(a.id) == pinned_open)))
+                        .then_with(|| rank(b.folder_id).cmp(&rank(a.folder_id)))
+                });
                 let mut seen: HashSet<(i64, String, u32, &str)> = HashSet::with_capacity(v.len());
                 v.retain(|m| seen.insert(sync::message_copy_key(m)));
             }
@@ -541,6 +553,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
 
     if !smart {
+        let limit = pinned_open
+            .and_then(|id| rows.iter().position(|(_, row)| row.ids.contains(&id)))
+            .map_or(limit, |index| limit.max(index + 1));
         let has_more_local = if !searching && rows.len() > limit {
             rows.truncate(limit);
             true
@@ -1526,6 +1541,7 @@ fn VirtualList() -> impl IntoView {
     // Keep the keyboard target visible, including virtualized bundles.
     Effect::new(move |_| {
         let open = open_id.get();
+        ctx.mailbox.track();
         let key = match (open, ctx.active_bundle.get()) {
             (Some(id), _) => ItemKey::Row(id),
             (None, Some(sec)) => ItemKey::Bundle(sec),
@@ -1550,6 +1566,14 @@ fn VirtualList() -> impl IntoView {
         }
     });
 
+    let grow_local_window = move || {
+        let visible = if ctx.mailbox.get_untracked() == Mailbox::Pinned {
+            ctx.items.with_untracked(Vec::len)
+        } else {
+            0
+        };
+        ctx.display_limit.update(|n| *n = (*n).max(visible).saturating_add(sync::PAGE_SIZE));
+    };
     // Infinite loading: reveal the next local batch or fetch the next page from
     // the server when scrolling near the bottom (or when rapid archiving drops
     // the remaining rows below one viewport).
@@ -1568,7 +1592,7 @@ fn VirtualList() -> impl IntoView {
             return;
         }
         if more_local {
-            ctx.display_limit.update(|n| *n = n.saturating_add(sync::PAGE_SIZE));
+            grow_local_window();
             return;
         }
         if app.loading_older.get_untracked() || !app.online.get_untracked() {
@@ -1588,7 +1612,7 @@ fn VirtualList() -> impl IntoView {
                     .min()
             })
         });
-        ctx.display_limit.update(|n| *n = n.saturating_add(sync::PAGE_SIZE));
+        grow_local_window();
         spawn_local(sync::load_older(app, key, q, before));
     });
 

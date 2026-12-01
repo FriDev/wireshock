@@ -190,7 +190,7 @@ fn GeneralSection() -> impl IntoView {
                         recat_busy.set(true);
                         spawn_local(async move {
                             match sync::recategorize_inbox(app).await {
-                                Ok(n) => app.toast_ok(if n == 0 { "All messages are already up to date".into() } else { format!("Re-categorized {n} message{}", if n == 1 { "" } else { "s" }) }),
+                                Ok(result) => app.toast_ok(sync::recategorize_notice(result)),
                                 Err(e) => app.toast_err(e),
                             }
                             recat_busy.set(false);

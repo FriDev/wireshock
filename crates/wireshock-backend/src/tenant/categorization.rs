@@ -1,8 +1,9 @@
-//! Opt-in decision requests for newly synced inbox mail.
+//! Opt-in decision requests for inbox mail.
 
+use std::rc::Rc;
 use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
-use wireshock_types::{Category, InboxGrouping, ManagedAiProvider, Settings};
+use wireshock_types::{Category, InboxGrouping, ManagedAiProvider, RecategorizeResponse, Settings};
 
 use super::{reply, store::MsgRow, TenantCtx};
 use crate::error::{ApiErr, ApiResult};
@@ -13,6 +14,35 @@ const MAX_GROUPS: usize = 16;
 pub(super) const TIMEOUT_MS: i64 = 4_000;
 pub(super) const RETRY_MS: i64 = 15 * 60_000;
 pub(super) const MAX_AGE_MS: i64 = 48 * 60 * 60_000;
+
+pub async fn recategorize(ctx: &Rc<TenantCtx>) -> ApiResult<RecategorizeResponse> {
+    if let Some(automatic) = ctx.store.settings()?.inbox_grouping.automatic {
+        reply::decision_connection(ctx, &automatic.provider_id)?;
+        let queued = ctx.store.queue_recategorization(now_ms())?;
+        if queued > 0 {
+            ctx.ensure_alarm_within(5_000).await;
+            let background = ctx.clone();
+            ctx.spawn(async move { run_requested(&background).await });
+        }
+        Ok(RecategorizeResponse { updated: 0, queued })
+    } else {
+        let updated = ctx.store.recategorize_all()?;
+        if updated > 0 {
+            ctx.broadcast_changed();
+        }
+        Ok(RecategorizeResponse { updated, queued: 0 })
+    }
+}
+
+pub(super) async fn run_requested(ctx: &TenantCtx) {
+    let seq = ctx.store.current_seq().unwrap_or(0);
+    if let Err(err) = run(ctx, now_ms() + 20_000).await {
+        log::warn!("Smart Inbox recategorization failed: {}", err.message);
+    }
+    if ctx.store.current_seq().unwrap_or(0) != seq {
+        ctx.broadcast_changed();
+    }
+}
 
 pub async fn save(ctx: &TenantCtx, mut grouping: InboxGrouping) -> ApiResult<Settings> {
     let mut settings = ctx.store.settings()?;
@@ -183,13 +213,13 @@ pub async fn run(ctx: &TenantCtx, deadline: i64) -> ApiResult<()> {
     let (connection, kind) = reply::decision_connection(ctx, &automatic.provider_id)?;
     let now = now_ms();
     ctx.store.exec(
-        "UPDATE messages SET decision_due = 0 WHERE decision_due > 0 AND created_at < ?",
+        "UPDATE messages SET decision_due = 0 WHERE decision_due > 0 AND MAX(created_at, decision_requested_at) < ?",
         p![now - MAX_AGE_MS],
     )?;
     let rows = ctx.store.rows::<MsgRow>(
         "SELECT * FROM messages WHERE decision_due > 0 AND decision_due <= ?
          AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
-         ORDER BY decision_due, id LIMIT 16",
+         ORDER BY (decision_requested_at > 0) DESC, decision_due, id LIMIT 16",
         p![now],
     )?;
     let mut criteria = serde_json::Map::new();
@@ -241,6 +271,13 @@ pub async fn run(ctx: &TenantCtx, deadline: i64) -> ApiResult<()> {
         {
             break;
         }
+        if !ctx.store.message(row.id)?.is_some_and(|current| {
+            current.decision_due == row.decision_due
+                && current.decision_requested_at == row.decision_requested_at
+                && current.folder_id == row.folder_id
+        }) {
+            continue;
+        }
         if ctx.store.sender_category(&row.from_addr().email)?.is_some() {
             ctx.store.exec(
                 "UPDATE messages SET decision_due = 0 WHERE id = ? AND decision_due > 0",
@@ -252,7 +289,7 @@ pub async fn run(ctx: &TenantCtx, deadline: i64) -> ApiResult<()> {
             Some(Ok(choice)) if choice != "other" => {
                 let seq = ctx.store.next_seq()?;
                 ctx.store.exec(
-                    "UPDATE messages SET category = ?, seq = ?, decision_due = -1
+                    "UPDATE messages SET category = ?, seq = ?, decision_due = -2
                      WHERE id = ? AND decision_due > 0
                      AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')",
                     p![choice, seq, row.id],

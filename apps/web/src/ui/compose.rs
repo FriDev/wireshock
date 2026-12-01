@@ -209,7 +209,11 @@ fn AddrField(
                 <For each={move || list.get().into_iter().enumerate().collect::<Vec<_>>()} key=|(i, a)| format!("{i}{}", a.email) let:entry>
                     {
                         let (i, a) = entry;
-                        let shown = display_name(&a);
+                        let shown = a.name.as_deref()
+                            .map(|name| name.trim().trim_matches('"').trim())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(&a.email)
+                            .to_owned();
                         view! {
                             <span class="chip addr-chip" title=a.email.clone()>
                                 <span>{shown}</span>

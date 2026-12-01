@@ -1128,6 +1128,8 @@ pub struct SyncSignatureResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RecategorizeResponse {
     pub updated: u32,
+    #[serde(default)]
+    pub queued: u32,
 }
 
 /// Generic `{ "ok": true }` / error body.

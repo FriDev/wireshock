@@ -24,7 +24,15 @@ const FETCH_TIMEOUT_MS: i64 = 20_000;
 
 /// Parse a raw message, cache its `MessageDetail`, and index the body text.
 pub fn store_detail(ctx: &TenantCtx, row: &MsgRow, raw: &[u8]) -> SqlResult<MessageDetail> {
-    let p = mime::parse_message(raw);
+    store_parsed_detail(ctx, row, mime::parse_message(raw), raw.len())
+}
+
+pub(super) fn store_parsed_detail(
+    ctx: &TenantCtx,
+    row: &MsgRow,
+    p: mime::ParsedMessage,
+    raw_len: usize,
+) -> SqlResult<MessageDetail> {
     let detail = MessageDetail {
         summary: row.summary(),
         message_id_header: p.headers.message_id.clone(),
@@ -39,7 +47,7 @@ pub fn store_detail(ctx: &TenantCtx, row: &MsgRow, raw: &[u8]) -> SqlResult<Mess
         invite: p.invite.clone(),
     };
     let json = serde_json::to_string(&detail).unwrap_or_default();
-    ctx.store.put_body(row.id, &json, raw.len())?;
+    ctx.store.put_body(row.id, &json, raw_len)?;
     let body_text = p
         .text
         .clone()

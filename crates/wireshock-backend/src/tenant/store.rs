@@ -21,6 +21,7 @@ use crate::util::now_ms;
 pub use crate::platform::SqlResult;
 
 pub const MAX_IN: usize = 90;
+const SENT_PLACEHOLDER_UID_BOUND: i64 = -(1 << 32);
 
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
@@ -178,6 +179,8 @@ pub struct MsgRow {
     pub created_at: i64,
     pub seq: i64,
     pub decision_due: i64,
+    #[serde(default)]
+    pub decision_requested_at: i64,
     #[serde(default)]
     pub snoozed_until: Option<i64>,
     #[serde(default)]
@@ -539,6 +542,45 @@ impl Store {
         Ok(updated)
     }
 
+    /// Queue cached inbox mail, preserving manual and legacy assignments (-1).
+    /// Model results written by the current classifier use -2 and can be queued again.
+    pub fn queue_recategorization(&self, now: i64) -> SqlResult<u32> {
+        #[derive(Deserialize)]
+        struct Candidate {
+            id: i64,
+            from_json: String,
+        }
+        let overrides = self.sender_categories()?;
+        let candidates = self.rows::<Candidate>(
+            "SELECT id, from_json FROM messages WHERE on_demand < 2 AND decision_due <> -1
+             AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')",
+            p![],
+        )?;
+        let mut queued = 0;
+        for row in candidates {
+            let Ok(from) = serde_json::from_str::<Address>(&row.from_json) else { continue };
+            if overrides.contains_key(&from.email.trim().to_ascii_lowercase()) {
+                continue;
+            }
+            self.exec(
+                "UPDATE messages SET decision_due = ?, decision_requested_at = MAX(?, decision_requested_at + 1)
+                 WHERE id = ?",
+                p![now, now, row.id],
+            )?;
+            queued += 1;
+        }
+        Ok(queued)
+    }
+
+    pub fn next_recategorization_at(&self) -> SqlResult<Option<i64>> {
+        self.row::<IdRow>(
+            "SELECT decision_due AS id FROM messages WHERE decision_due > 0 AND decision_requested_at > 0
+             AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+             ORDER BY decision_due LIMIT 1",
+            p![],
+        ).map(|row| row.map(|row| row.id))
+    }
+
     // -- ops (idempotency) ----------------------------------------------------
 
     pub fn op_result(&self, id: &str) -> SqlResult<Option<String>> {
@@ -857,11 +899,29 @@ impl Store {
         self.fts_insert(m.id, &m.subject, &addr_text(&m.from_addr()), &addrs_text(&to), &m.snippet, &body)
     }
 
-    /// Insert a message; adopts a pending-move placeholder (uid < 0) with the
+    /// Insert a message; adopts a local placeholder (uid < 0) with the
     /// same Message-ID in the folder so client ids stay stable. Returns the
     /// message id and whether it was newly created.
     pub fn insert_message(&self, m: &NewMsg) -> SqlResult<(i64, bool)> {
         self.insert_synced_message(m, false, false)
+    }
+
+    /// Cache a delivered message while waiting for its provider UID.
+    pub fn insert_sent_placeholder(&self, mut m: NewMsg, now: i64) -> SqlResult<Option<MsgRow>> {
+        if self.row::<IdRow>(
+            "SELECT id FROM messages WHERE folder_id = ? AND message_id_hdr = ? LIMIT 1",
+            p![m.folder_id, m.message_id_hdr.clone()],
+        )?.is_some() {
+            return Ok(None);
+        }
+        // Keep these UIDs far below the -id values used by optimistic moves.
+        m.uid = self.row::<IdRow>(
+            "SELECT COALESCE(MIN(uid), ?) - 1 AS id FROM messages WHERE folder_id = ? AND uid < ?",
+            p![SENT_PLACEHOLDER_UID_BOUND, m.folder_id, SENT_PLACEHOLDER_UID_BOUND],
+        )?.map_or(SENT_PLACEHOLDER_UID_BOUND - 1, |row| row.id);
+        let (id, _) = self.insert_message(&m)?;
+        self.set_flags(id, m.flags, now)?;
+        self.message(id)
     }
 
     pub fn insert_synced_message(&self, m: &NewMsg, decide: bool, auto_tag: bool) -> SqlResult<(i64, bool)> {
@@ -881,10 +941,18 @@ impl Store {
             )?;
             if let Some(ph) = placeholder {
                 let seq = self.next_seq()?;
-                self.exec(
-                    "UPDATE messages SET uid = ?, modseq = ?, seq = ?, pending_until = 0 WHERE id = ?",
-                    p![m.uid, m.modseq, seq, ph.id],
-                )?;
+                if self.folder(m.folder_id)?.is_some_and(|f| f.role() == FolderRole::Sent) {
+                    self.exec(
+                        "UPDATE messages SET uid = ?, modseq = ?, seq = ?, pending_until = 0,
+                         thread_id = ?, date = ?, size = ? WHERE id = ?",
+                        p![m.uid, m.modseq, seq, &m.thread_id, m.date, m.size, ph.id],
+                    )?;
+                } else {
+                    self.exec(
+                        "UPDATE messages SET uid = ?, modseq = ?, seq = ?, pending_until = 0 WHERE id = ?",
+                        p![m.uid, m.modseq, seq, ph.id],
+                    )?;
+                }
                 return Ok((ph.id, false));
             }
         }
@@ -991,8 +1059,9 @@ impl Store {
     pub fn set_flags(&self, id: i64, f: Flags, pending_until: i64) -> SqlResult<()> {
         let seq = self.next_seq()?;
         self.exec(
-            "UPDATE messages SET seen = ?, flagged = ?, answered = ?, draft = ?, pending_until = ?, seq = ? WHERE id = ?",
-            p![f.seen, f.flagged, f.answered, f.draft, pending_until, seq, id],
+            "UPDATE messages SET seen = ?, flagged = ?, answered = ?, draft = ?, pending_until = ?, seq = ?,
+             on_demand = CASE WHEN ? AND flagged = 0 AND on_demand >= 2 THEN 1 ELSE on_demand END WHERE id = ?",
+            p![f.seen, f.flagged, f.answered, f.draft, pending_until, seq, f.flagged, id],
         )
     }
 
@@ -1013,16 +1082,17 @@ impl Store {
             // Free the original (folder, uid) slot if something took it meanwhile.
             self.exec(
                 "UPDATE messages SET folder_id = ?, uid = ?, seen = ?, flagged = ?, answered = ?, draft = ?,
-                 pending_until = 0, seq = ? WHERE id = ?",
-                p![m.folder_id, m.uid, m.seen, m.flagged, m.answered, m.draft, seq, m.id],
+                 pending_until = 0, seq = ?, on_demand = ? WHERE id = ?",
+                p![m.folder_id, m.uid, m.seen, m.flagged, m.answered, m.draft, seq, m.on_demand, m.id],
             )?;
         } else {
             self.exec("DELETE FROM tombstones WHERE kind = 'message' AND ref = ?", p![m.id.to_string()])?;
             self.exec(
                 "INSERT OR IGNORE INTO messages (id, account_id, folder_id, uid, pop_uidl, thread_id, message_id_hdr,
                    from_json, to_json, cc_json, subject, snippet, date, seen, flagged, answered, draft,
-                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due, snoozed_until, resurfaced_at, tag_due, tag_ids)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                   has_attachments, category, size, modseq, on_demand, pending_until, created_at, seq, decision_due,
+                   decision_requested_at, snoozed_until, resurfaced_at, tag_due, tag_ids)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
                 p![
                     m.id,
                     &m.account_id,
@@ -1049,6 +1119,7 @@ impl Store {
                     m.created_at,
                     seq,
                     m.decision_due,
+                    m.decision_requested_at,
                     m.snoozed_until,
                     m.resurfaced_at,
                     m.tag_due,

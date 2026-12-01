@@ -309,7 +309,7 @@ fn Palette() -> impl IntoView {
             Cmd { label: "Re-categorize Smart Inbox".into(), hint: String::new(), icon: "wand", color: None, run: std::sync::Arc::new(|a: App| {
                 spawn_local(async move {
                     match sync::recategorize_inbox(a).await {
-                        Ok(n) => a.toast_ok(if n == 0 { "Smart Inbox is already up to date".into() } else { format!("Re-categorized {n} messages") }),
+                        Ok(result) => a.toast_ok(sync::recategorize_notice(result)),
                         Err(e) => a.toast_err(e),
                     }
                 });

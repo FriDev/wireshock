@@ -267,6 +267,58 @@ mod tests {
     }
 
     #[test]
+    fn sent_placeholder_is_visible_and_adopts_the_provider_copy() {
+        use std::rc::Rc;
+        use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};
+        use wireshock_types::*;
+
+        let store = Store::new(Rc::new(TenantDb(Connection::open_in_memory().unwrap())));
+        schema::migrate(&store).unwrap();
+        let folder_id = store
+            .upsert_folder("acc_1", "Sent", "Sent", "Sent", Some("/"), FolderRole::Sent, true)
+            .unwrap();
+        let before = store.current_seq().unwrap();
+        let mut message = NewMsg {
+            account_id: "acc_1".into(),
+            folder_id,
+            uid: 0,
+            pop_uidl: None,
+            thread_id: "gm:1".into(),
+            message_id_hdr: Some("reply@example.com".into()),
+            from: Address { name: None, email: "sender@example.com".into() },
+            to: vec![],
+            cc: vec![],
+            subject: "Re: Hello".into(),
+            snippet: "My reply".into(),
+            date: 1_000,
+            flags: Flags { seen: true, ..Flags::default() },
+            has_attachments: false,
+            category: Category::People,
+            size: 200,
+            modseq: None,
+            on_demand: false,
+        };
+        let cached = store.insert_sent_placeholder(message.clone(), 1_000).unwrap().unwrap();
+        assert!(cached.uid < 0);
+        let changes = store.changes(before, 100).unwrap();
+        assert!(changes.messages.iter().any(|row| {
+            row.id == cached.id && row.folder_id == folder_id && row.thread_id == "gm:1"
+        }));
+        assert!(store.insert_sent_placeholder(message.clone(), 1_000).unwrap().is_none());
+
+        message.uid = 42;
+        message.thread_id = "gm:2".into();
+        message.date = 2_000;
+        message.size = 300;
+        assert_eq!(store.insert_message(&message).unwrap(), (cached.id, false));
+        let adopted = store.message_by_uid(folder_id, 42).unwrap().unwrap();
+        assert_eq!(adopted.id, cached.id);
+        assert_eq!(adopted.thread_id, "gm:2");
+        assert_eq!((adopted.date, adopted.size), (2_000, 300));
+        assert!(store.insert_sent_placeholder(message, 2_000).unwrap().is_none());
+    }
+
+    #[test]
     fn store_sender_category_recategorize_and_settings_sync() {
         use std::rc::Rc;
         use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};
@@ -335,6 +387,19 @@ mod tests {
         assert_eq!(store.message(m1).unwrap().unwrap().category(), Category::People);
         assert_eq!(store.recategorize_all().unwrap(), 0);
         assert_eq!(store.message(m1).unwrap().unwrap().category(), Category::People);
+
+        // An explicit run queues an earlier model result and keeps sender overrides.
+        store.exec("UPDATE messages SET decision_due = -2, created_at = 1 WHERE id = ?", wireshock_backend::p![m2]).unwrap();
+        assert_eq!(store.queue_recategorization(10_000).unwrap(), 1);
+        assert_eq!(store.next_recategorization_at().unwrap(), Some(10_000));
+        let queued = store.message(m2).unwrap().unwrap();
+        assert_eq!(queued.decision_requested_at, 10_000);
+        assert_eq!(queued.created_at, 1);
+        assert_eq!(store.queue_recategorization(10_000).unwrap(), 1);
+        assert_eq!(store.message(m2).unwrap().unwrap().decision_requested_at, 10_001);
+        store.set_category(m2, Category::People).unwrap();
+        assert_eq!(store.queue_recategorization(10_002).unwrap(), 0);
+        assert_eq!(store.next_recategorization_at().unwrap(), None);
 
         // Settings update appears in incremental changes feed.
         let before = store.current_seq().unwrap();

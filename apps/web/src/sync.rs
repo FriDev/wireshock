@@ -187,14 +187,24 @@ pub async fn assign_tag(app: App, ids: Vec<MessageId>, tag_id: u32, apply: bool)
     Ok(())
 }
 
-pub async fn recategorize_inbox(app: App) -> Result<u32, String> {
+pub async fn recategorize_inbox(app: App) -> Result<RecategorizeResponse, String> {
     let r: RecategorizeResponse = api::post("/api/messages/recategorize", &serde_json::json!({}))
         .await
         .map_err(|e| e.message())?;
     if r.updated > 0 {
         pull(app).await;
     }
-    Ok(r.updated)
+    Ok(r)
+}
+
+pub fn recategorize_notice(result: RecategorizeResponse) -> String {
+    match (result.queued, result.updated) {
+        (0, 0) => "Smart Inbox is up to date".into(),
+        (0, 1) => "Re-categorized 1 message".into(),
+        (0, updated) => format!("Re-categorized {updated} messages"),
+        (1, _) => "Queued 1 message for automatic sorting".into(),
+        (queued, _) => format!("Queued {queued} messages for automatic sorting"),
+    }
 }
 
 pub async fn detect_signature(account_id: &str) -> Result<DetectedSignature, String> {
@@ -1391,6 +1401,22 @@ pub fn act(app: App, mut ids: Vec<MessageId>, action: MessageAction) {
     let epoch = bump_epoch();
     record_mutated(&deduped, epoch);
     apply_local(app, &deduped, &action);
+    if action == MessageAction::Pin {
+        let route = app.route.get_untracked();
+        if let Route::Mail { mailbox, open } = route {
+            let open = snapshot.iter()
+                .filter(|m| m.snoozed_until.is_none()
+                    && !matches!(app.folder_role(m.folder_id), FolderRole::Trash | FolderRole::Spam))
+                .max_by_key(|m| (Some(m.id) == open, m.date, m.id))
+                .map(|m| m.id);
+            if let Some(id) = open {
+                if mailbox != router::Mailbox::Pinned || !app.search.with_untracked(|s| s.is_empty()) {
+                    app.search.set(String::new());
+                    app.navigate(Route::Mail { mailbox: router::Mailbox::Pinned, open: Some(id) });
+                }
+            }
+        }
+    }
 
     let destructive = is_destructive(&action);
     let now = js::now();
@@ -1662,7 +1688,12 @@ fn apply_local(app: App, ids: &[MessageId], action: &MessageAction) {
             match action {
                 MessageAction::MarkRead => m.flags.seen = true,
                 MessageAction::MarkUnread => m.flags.seen = false,
-                MessageAction::Pin => m.flags.flagged = true,
+                MessageAction::Pin => {
+                    if !m.flags.flagged {
+                        m.search_only = false;
+                    }
+                    m.flags.flagged = true;
+                }
                 MessageAction::Unpin => m.flags.flagged = false,
                 MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::NotSpam => {
                     let role = match action {
@@ -1908,7 +1939,6 @@ pub async fn drain_outbox(app: App) {
         DRAIN_AGAIN.with(|a| a.set(true));
         return;
     }
-    let mut sent_any = false;
     let mut acked_any = false;
     loop {
         DRAIN_AGAIN.with(|a| a.set(false));
@@ -1995,14 +2025,15 @@ pub async fn drain_outbox(app: App) {
                     }
                     release_pending(app, &it.ids);
                     app.outbox_count.update(|c| *c = c.saturating_sub(1));
-                    acked_any = true;
                     if it.kind == "send" {
-                        sent_any = true;
                         let scheduled = serde_json::from_str::<SendRequest>(&it.body)
                             .ok()
                             .and_then(|r| r.send_at)
                             .is_some();
                         app.toast_ok(if scheduled { "Scheduled" } else { "Sent" });
+                        spawn_local(pull(app));
+                    } else {
+                        acked_any = true;
                     }
                 }
                 Err(e) if e.retryable() => {
@@ -2035,7 +2066,7 @@ pub async fn drain_outbox(app: App) {
         }
     }
     DRAINING.with(|d| d.set(false));
-    if sent_any || acked_any {
+    if acked_any {
         spawn_local(pull(app));
     }
 }

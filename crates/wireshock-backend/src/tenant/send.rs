@@ -56,6 +56,70 @@ async fn deliver(ctx: &TenantCtx, account: &Account, creds: &AccountCredentials,
         .await
 }
 
+fn cache_sent(
+    ctx: &TenantCtx,
+    account: &Account,
+    raw: &[u8],
+    reply_to_id: Option<i64>,
+    draft_message_id: Option<i64>,
+) {
+    let result = (|| -> super::store::SqlResult<()> {
+        let Some(sent) = ctx.store.folder_by_role(&account.id, FolderRole::Sent)? else {
+            return Ok(());
+        };
+        let parsed = mime::parse_message(raw);
+        let headers = &parsed.headers;
+        let Some(message_id) = headers.message_id.clone() else {
+            return Ok(());
+        };
+        let parent = match reply_to_id {
+            Some(id) => ctx.store.message(id)?,
+            None if headers.in_reply_to.is_some() => match draft_message_id {
+                Some(id) => ctx.store.message(id)?,
+                None => None,
+            },
+            None => None,
+        };
+        let thread_id = parent
+            .filter(|row| row.account_id == account.id)
+            .map(|row| row.thread_id)
+            .unwrap_or_else(|| mime::thread_key(headers, None));
+        let now = now_ms();
+        let message = super::store::NewMsg {
+            account_id: account.id.clone(),
+            folder_id: sent.id,
+            uid: 0,
+            pop_uidl: None,
+            thread_id,
+            message_id_hdr: Some(message_id),
+            from: headers.from.clone().unwrap_or_else(|| Address {
+                name: None,
+                email: account.email.clone(),
+            }),
+            to: headers.to.clone(),
+            cc: headers.cc.clone(),
+            subject: headers.subject.clone(),
+            snippet: parsed.snippet.clone(),
+            date: headers.date.unwrap_or(now),
+            flags: Flags { seen: true, flagged: false, answered: false, draft: false },
+            has_attachments: !parsed.attachments.is_empty(),
+            category: Category::People,
+            size: raw.len().min(u32::MAX as usize) as u32,
+            modseq: None,
+            on_demand: false,
+        };
+        if let Some(row) = ctx.store.insert_sent_placeholder(message, now)? {
+            let result = super::messages::store_parsed_detail(ctx, &row, parsed, raw.len());
+            ctx.broadcast_changed();
+            result?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        log::warn!("could not cache sent message for {}: {e}", account.id);
+    }
+}
+
 /// After a successful send: update local flags/drafts, then run provider
 /// post-send housekeeping (save to Sent when needed, mark `\Answered`,
 /// delete replaced server draft).
@@ -82,7 +146,7 @@ async fn after_send(
         ctx.broadcast_changed();
     }
     let provider = providers::for_account(&account);
-    match ctx
+    let synced_folder = match ctx
         .env
         .with_timeout(
             25_000,
@@ -90,13 +154,22 @@ async fn after_send(
         )
         .await
     {
-        Some(Ok(Some(sent_folder_id))) => {
-            let req = SyncRequest::folder(&ctx, &account.id, sent_folder_id);
-            sync::run_pass(ctx.clone(), req).await;
+        Some(Ok(folder)) => folder,
+        Some(Err(e)) => {
+            log::warn!("post-send steps failed for {}: {e}", account.id);
+            None
         }
-        Some(Ok(None)) => {}
-        Some(Err(e)) => log::warn!("post-send steps failed for {}: {e}", account.id),
-        None => log::warn!("post-send steps timed out for {}", account.id),
+        None => {
+            log::warn!("post-send steps timed out for {}", account.id);
+            None
+        }
+    };
+    let sent_folder_id = synced_folder.or_else(|| {
+        ctx.store.folder_by_role(&account.id, FolderRole::Sent).ok().flatten().map(|folder| folder.id)
+    });
+    if let Some(id) = sent_folder_id {
+        let req = SyncRequest::folder(&ctx, &account.id, id);
+        sync::run_pass(ctx, req).await;
     }
 }
 
@@ -247,6 +320,7 @@ async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: b
     deliver(ctx, &account, &creds, &raw, &rcpts).await?;
     let resp = SendResponse { queued: false, message_id_header: message_id };
     ctx.store.put_op(&req.client_op_id, &serde_json::to_string(&resp).unwrap_or_default())?;
+    cache_sent(ctx, &account, &raw, req.reply_to_id, req.draft_message_id);
     ctx.spawn(after_send(ctx.clone(), account, creds, raw, req.reply_to_id, req.draft_message_id));
     Ok(resp)
 }
@@ -507,6 +581,7 @@ pub async fn rsvp(ctx: &Rc<TenantCtx>, id: i64, req: RsvpRequest) -> ApiResult<R
         }
     }
 
+    cache_sent(ctx, &account, &reply_raw, Some(id), None);
     let c = ctx.clone();
     ctx.spawn(async move {
         after_send(c, account, creds, reply_raw, Some(id), None).await;
@@ -544,6 +619,7 @@ pub async fn run_scheduled(ctx: &Rc<TenantCtx>, deadline: i64) {
         match deliver(ctx, &account, &creds, &raw, &s.recipients).await {
             Ok(()) => {
                 let _ = ctx.store.delete_scheduled(job.id);
+                cache_sent(ctx, &account, &raw, s.reply_to_id, s.draft_message_id);
                 after_send(ctx.clone(), account, creds, raw, s.reply_to_id, s.draft_message_id).await;
             }
             Err(e) => {

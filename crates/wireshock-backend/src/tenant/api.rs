@@ -144,11 +144,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             json(&super::tags::assign(&ctx, req.json()?)?)
         }
         (Method::POST, ["messages", "recategorize"]) => {
-            let updated = ctx.store.recategorize_all()?;
-            if updated > 0 {
-                ctx.broadcast_changed();
-            }
-            json(&RecategorizeResponse { updated })
+            json(&super::categorization::recategorize(&ctx).await?)
         }
         (Method::GET, ["messages", id]) => {
             let id = parse_id(id)?;

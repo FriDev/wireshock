@@ -2176,10 +2176,19 @@ textarea:focus {
   min-width: 120px;
 }
 .addr-chip {
-  height: 26px;
+  height: auto;
+  min-height: 26px;
+  max-width: 100%;
   padding: 0 4px 0 10px;
   background: var(--accent-soft);
   color: var(--accent-text);
+}
+.addr-chip > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.addr-chip > button {
+  flex: none;
 }
 .addr-chip button,
 .att-chip button {

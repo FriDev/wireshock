@@ -297,6 +297,9 @@ impl TenantCtx {
         if let Ok(Some(t)) = self.store.next_scheduled_at() {
             consider(t.max(now + 1_000));
         }
+        if let Ok(Some(t)) = self.store.next_recategorization_at() {
+            consider(t.max(now + 1_000));
+        }
         if let Ok(Some(t)) = self.store.next_snooze_at() {
             consider(t.max(now + 1_000));
         }
@@ -391,6 +394,9 @@ impl Tenant {
             return;
         }
         ctx.refresh_plan().await;
+        if ctx.store.next_recategorization_at().ok().flatten().is_some_and(|at| at <= now_ms()) {
+            categorization::run_requested(&ctx).await;
+        }
         let deadline = now_ms() + ctx.env.cfg.sync.pass_budget_ms;
         if let Err(error) = snooze::wake_due(&ctx).await {
             log::warn!("Could not release snoozed messages: {error}");
