@@ -20,8 +20,13 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /src
 COPY . .
 
-# Trunk fetches a matching wasm-bindgen itself; the post-build hooks
-# (precache list, _headers) need node.
+# Build the lockfile-matched CLI against the builder's libc. The prebuilt
+# Linux ARM64 binary Trunk downloads requires a newer glibc than Bookworm.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    bindgen_package="$(cargo pkgid --locked -p wasm-bindgen)" \
+ && cargo install --locked wasm-bindgen-cli --version "=${bindgen_package##*@}"
+
+# The post-build hooks (precache list, _headers) need node.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cd apps/web && trunk build --release
