@@ -32,8 +32,8 @@ pub(crate) fn pinned_thread_ids(app: App, id: MessageId) -> Vec<MessageId> {
     })
 }
 
-/// Run an action on the open conversation, then advance (desktop) or go
-/// back to the list (mobile).
+/// Advance after archiving from the reader on any screen size.
+/// Other actions that leave the current conversation return phones to the list.
 pub fn act_on_open(app: App, action: MessageAction) {
     let ctx = super::list::ctx();
     let Route::Mail { mailbox, open: Some(id) } = app.route.get_untracked() else { return };
@@ -43,11 +43,14 @@ pub fn act_on_open(app: App, action: MessageAction) {
         ctx.ids_for(id)
     };
     let leaves = matches!(action, MessageAction::Archive | MessageAction::Trash | MessageAction::Spam | MessageAction::Move { .. } | MessageAction::Delete | MessageAction::NotSpam);
-    let next = if leaves { ctx.neighbor(id, 1).or_else(|| ctx.neighbor(id, -1)) } else { None };
+    let next = if leaves && (action == MessageAction::Archive || !is_narrow()) {
+        ctx.neighbor(id, 1).or_else(|| ctx.neighbor(id, -1))
+    } else {
+        None
+    };
     sync::act(app, ids, action);
     if leaves {
-        let open = if is_narrow() { None } else { next };
-        crate::router::replace(&Route::Mail { mailbox, open });
+        crate::router::replace(&Route::Mail { mailbox, open: next });
     }
 }
 

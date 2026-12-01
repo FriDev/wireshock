@@ -347,7 +347,32 @@
 @media (max-width: 850px), (pointer: coarse) {
   .reader-tags,
   .thread-mail-tags {
-    --reader-chip-height: 44px;
+    --reader-chip-height: 36px;
+  }
+
+  .reader-tags .tag,
+  .thread-mail-tags .tag,
+  .reader-tags .mail-tag-trigger,
+  .thread-mail-tags .mail-tag-trigger {
+    padding-inline: 8px;
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .reader-tags :is(.mail-tag-trigger, .tag-cat),
+  .thread-mail-tags .mail-tag-trigger {
+    position: relative;
+    min-inline-size: 44px;
+    touch-action: manipulation;
+  }
+
+  /* Extend the tap area into the gap between chips. */
+  .reader-tags :is(.mail-tag-trigger, .tag-cat)::before,
+  .thread-mail-tags .mail-tag-trigger::before {
+    content: "";
+    position: absolute;
+    inset-block: -4px;
+    inset-inline: 0;
   }
 
   .list-head .icon-btn,
@@ -358,7 +383,8 @@
   .reader-bar .icon-btn,
   .reader-bar .btn,
   .reader-loading .btn,
-  .reader-tags button,
+  .reader-tags :is(.cat-pop, .mail-tag-pop) button,
+  .thread-mail-tags .mail-tag-pop button,
   .reader .tmsg-actions .icon-btn,
   .compose .icon-btn,
   .compose .btn,
@@ -493,6 +519,10 @@
 
   .reader-head {
     padding-inline: 4px;
+  }
+
+  .reader-tags {
+    margin-block-start: 8px;
   }
 
   .mobile-actions.only-mobile {
