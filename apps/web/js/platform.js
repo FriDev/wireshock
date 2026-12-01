@@ -518,18 +518,17 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
 
 /// Sizes an iframe to its content (requires allow-same-origin; scripts stay disabled).
 export function autoHeight(iframe) {
-  let lastH = -1;
   let rafId = 0;
   const fitNow = () => {
     rafId = 0;
     try {
       const d = iframe.contentDocument;
       if (!d || !d.documentElement) return;
+      // Root scrollHeight is at least the viewport height. Measure with a
+      // collapsed frame so the previous fit cannot inflate the next one.
+      iframe.style.height = "0px";
       const h = Math.max(d.documentElement.scrollHeight, d.body ? d.body.scrollHeight : 0) + 2;
-      if (h !== lastH) {
-        lastH = h;
-        iframe.style.height = h + "px";
-      }
+      iframe.style.height = h + "px";
     } catch (_) {}
   };
   const fit = () => {
