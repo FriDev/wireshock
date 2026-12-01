@@ -290,7 +290,10 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
         }
     } else {
         let view = q.get("view").map(String::as_str).unwrap_or("unified_inbox");
+        let include_archived = q.get("include_archived").is_some_and(|v| v == "1");
         let mut cond = match view {
+            "unified_inbox" if include_archived =>
+                "folder_id IN (SELECT id FROM folders WHERE role IN ('inbox', 'archive', 'all'))".to_string(),
             "unified_inbox" => "folder_id IN (SELECT id FROM folders WHERE role = 'inbox')".to_string(),
             "pinned" => "flagged = 1 AND folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash', 'spam'))".to_string(),
             "unread" => "seen = 0 AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')".to_string(),
@@ -311,8 +314,8 @@ pub async fn page(ctx: &Rc<TenantCtx>, q: &HashMap<String, String>) -> ApiResult
             let inboxes: Vec<FolderRow> = ctx
                 .store
                 .rows(
-                    "SELECT * FROM folders WHERE role = 'inbox' AND initial_done != 0 AND oldest_reached = 0",
-                    crate::p![],
+                    "SELECT * FROM folders WHERE (role = 'inbox' OR (? = 1 AND role IN ('archive', 'all'))) AND initial_done != 0 AND oldest_reached = 0",
+                    crate::p![i64::from(include_archived)],
                 )
                 .unwrap_or_default();
             let want = (limit + 1 - rows.len()).max(if category_filter.is_some() { 50 } else { 25 });

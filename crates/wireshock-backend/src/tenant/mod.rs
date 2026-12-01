@@ -13,6 +13,7 @@ pub mod assistant;
 pub mod messages;
 mod mcp;
 pub mod notify;
+pub mod reply;
 pub mod schema;
 pub mod search;
 pub mod send;

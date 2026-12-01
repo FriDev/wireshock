@@ -114,6 +114,17 @@ impl HttpClient for FetchHttp {
         {
             return Err("HTTP destination is unavailable".into());
         }
+        self.request(req).await
+    }
+
+    async fn fetch_reply(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        wireshock_backend::tenant::reply::endpoint(&req.url).map_err(|_| "Invalid reply endpoint")?;
+        self.request(req).await
+    }
+}
+
+impl FetchHttp {
+    async fn request(&self, req: HttpRequest) -> Result<HttpResponse, String> {
         let h = Headers::new();
         for (k, v) in &req.headers {
             h.set(k, v).map_err(|e| e.to_string())?;

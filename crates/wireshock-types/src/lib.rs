@@ -826,6 +826,33 @@ pub struct SaveDraftResponse {
     pub message: MessageSummary,
 }
 
+/// Connection metadata safe to display after saving the write-only key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyProvider {
+    pub endpoint: String,
+    pub model: String,
+    pub has_key: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SaveReplyProvider {
+    pub endpoint: String,
+    pub model: String,
+    /// None keeps the key only when the endpoint is unchanged; empty clears it.
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GenerateReply {
+    pub message_id: MessageId,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GeneratedReply {
+    pub text: String,
+}
+
 /// A plain-text message proposed by an assistant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMail {
@@ -1012,6 +1039,8 @@ pub enum ClientEvent {
 pub struct Settings {
     pub theme: Theme,
     pub smart_inbox: bool,
+    #[serde(default)]
+    pub show_archived: bool,
     pub swipe_left: SwipeAction,
     pub swipe_right: SwipeAction,
     pub load_remote_images: bool,
@@ -1024,6 +1053,7 @@ impl Default for Settings {
         Self {
             theme: Theme::System,
             smart_inbox: true,
+            show_archived: false,
             swipe_left: SwipeAction::Archive,
             swipe_right: SwipeAction::ToggleRead,
             load_remote_images: false,

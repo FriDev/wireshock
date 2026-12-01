@@ -7,7 +7,7 @@ use ::http::Method;
 use serde::Deserialize;
 use wireshock_types::*;
 
-use super::{accounts, actions, assistant, messages, notify, send, TenantCtx};
+use super::{accounts, actions, assistant, messages, notify, reply, send, TenantCtx};
 use crate::error::{ApiErr, ApiResult};
 use crate::http::{self, json, percent_decode, Request, Response};
 use crate::sync::{self, SyncRequest};
@@ -181,6 +181,10 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         }
         (Method::DELETE, ["assistant", "connections", provider]) => assistant::disconnect(&ctx, provider),
         (Method::POST, ["mcp"]) => super::mcp::handle(&ctx, &req, assistant_generation(&req)?).await,
+        (Method::GET, ["assistant", "reply-provider"]) => json(&reply::provider(&ctx)?),
+        (Method::PUT, ["assistant", "reply-provider"]) => json(&reply::save(&ctx, req.json()?)?),
+        (Method::DELETE, ["assistant", "reply-provider"]) => reply::remove(&ctx),
+        (Method::POST, ["assistant", "generate-reply"]) => json(&reply::generate(&ctx, req.json()?).await?),
         (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
         (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,
         (Method::DELETE, ["assistant", "reviews", id]) => assistant::dismiss(&ctx, id),

@@ -33,63 +33,69 @@ pub fn act_on_open(app: App, action: MessageAction) {
 
 pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
     spawn_local(async move {
-        let detail = sync::load_body(app, id).await.ok();
-        let Some(m) = app.messages.with_untracked(|map| map.get(&id).cloned()).or_else(|| detail.as_ref().map(|d| d.summary.clone())) else {
-            return;
-        };
-        let account = app.account(&m.account_id);
-        let own = account.as_ref().map(|a| a.email.to_lowercase()).unwrap_or_default();
-        let mut c = ComposeInit::blank();
-        c.mode = mode.clone();
-        c.account_id = Some(m.account_id.clone());
-        let reply_to = detail.as_ref().map(|d| d.reply_to.clone()).unwrap_or_default();
-        let from_me = m.from.email.to_lowercase() == own;
-        let quoted_body = match &detail {
-            Some(d) => match &d.html {
-                Some(h) => crate::state::sanitize_rich_html(h),
-                None => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
-            },
-            None => sync::html_escape(&m.snippet),
-        };
-        let when = js::fmt_full(m.date as f64);
-        match mode {
-            ComposeMode::Reply | ComposeMode::ReplyAll => {
-                c.subject = if m.subject.to_lowercase().starts_with("re:") { m.subject.clone() } else { format!("Re: {}", m.subject) };
-                c.to = if from_me { m.to.clone() } else if !reply_to.is_empty() { reply_to } else { vec![m.from.clone()] };
-                if mode == ComposeMode::ReplyAll {
-                    let mut seen: HashSet<String> = c.to.iter().map(|a| a.email.to_lowercase()).collect();
-                    seen.insert(own.clone());
-                    for a in m.to.iter().chain(m.cc.iter()) {
-                        if seen.insert(a.email.to_lowercase()) {
-                            c.cc.push(a.clone());
-                        }
+        if let Some(init) = reply_init(app, mode, id).await {
+            app.open_compose(init);
+        }
+    });
+}
+
+pub(super) async fn reply_init(app: App, mode: ComposeMode, id: MessageId) -> Option<ComposeInit> {
+    let detail = sync::load_body(app, id).await.ok();
+    let Some(m) = app.messages.with_untracked(|map| map.get(&id).cloned()).or_else(|| detail.as_ref().map(|d| d.summary.clone())) else {
+        return None;
+    };
+    let account = app.account(&m.account_id);
+    let own = account.as_ref().map(|a| a.email.to_lowercase()).unwrap_or_default();
+    let mut c = ComposeInit::blank();
+    c.mode = mode.clone();
+    c.account_id = Some(m.account_id.clone());
+    let reply_to = detail.as_ref().map(|d| d.reply_to.clone()).unwrap_or_default();
+    let from_me = m.from.email.to_lowercase() == own;
+    let quoted_body = match &detail {
+        Some(d) => match &d.html {
+            Some(h) => crate::state::sanitize_rich_html(h),
+            None => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
+        },
+        None => sync::html_escape(&m.snippet),
+    };
+    let when = js::fmt_full(m.date as f64);
+    match mode {
+        ComposeMode::Reply | ComposeMode::ReplyAll => {
+            c.subject = if m.subject.to_lowercase().starts_with("re:") { m.subject.clone() } else { format!("Re: {}", m.subject) };
+            c.to = if from_me { m.to.clone() } else if !reply_to.is_empty() { reply_to } else { vec![m.from.clone()] };
+            if mode == ComposeMode::ReplyAll {
+                let mut seen: HashSet<String> = c.to.iter().map(|a| a.email.to_lowercase()).collect();
+                seen.insert(own.clone());
+                for a in m.to.iter().chain(m.cc.iter()) {
+                    if seen.insert(a.email.to_lowercase()) {
+                        c.cc.push(a.clone());
                     }
                 }
-                c.reply_to_id = Some(m.id);
-                c.quote_html = format!(
-                    "<p>On {}, {} wrote:</p><blockquote>{}</blockquote>",
-                    sync::html_escape(&when),
-                    sync::html_escape(&fmt_addr(&m.from)),
-                    quoted_body
-                );
             }
-            ComposeMode::Forward => {
-                c.subject = if m.subject.to_lowercase().starts_with("fwd:") { m.subject.clone() } else { format!("Fwd: {}", m.subject) };
-                c.forward_of_id = Some(m.id);
-                let to: Vec<String> = m.to.iter().map(fmt_addr).collect();
-                c.quote_html = format!(
-                    "<p>---------- Forwarded message ----------<br>From: {}<br>Date: {}<br>Subject: {}<br>To: {}</p>{}",
-                    sync::html_escape(&fmt_addr(&m.from)),
-                    sync::html_escape(&when),
-                    sync::html_escape(&m.subject),
-                    sync::html_escape(&to.join(", ")),
-                    quoted_body
-                );
-            }
-            ComposeMode::New => {}
+            c.reply_to_id = Some(m.id);
+            c.quote_html = format!(
+                "<p>On {}, {} wrote:</p><blockquote>{}</blockquote>",
+                sync::html_escape(&when),
+                sync::html_escape(&fmt_addr(&m.from)),
+                quoted_body
+            );
         }
-        app.open_compose(c);
-    });
+        ComposeMode::Forward => {
+            c.subject = if m.subject.to_lowercase().starts_with("fwd:") { m.subject.clone() } else { format!("Fwd: {}", m.subject) };
+            c.forward_of_id = Some(m.id);
+            let to: Vec<String> = m.to.iter().map(fmt_addr).collect();
+            c.quote_html = format!(
+                "<p>---------- Forwarded message ----------<br>From: {}<br>Date: {}<br>Subject: {}<br>To: {}</p>{}",
+                sync::html_escape(&fmt_addr(&m.from)),
+                sync::html_escape(&when),
+                sync::html_escape(&m.subject),
+                sync::html_escape(&to.join(", ")),
+                quoted_body
+            );
+        }
+        ComposeMode::New => {}
+    }
+    Some(c)
 }
 
 #[component]
@@ -284,6 +290,10 @@ fn Conversation(id: MessageId) -> impl IntoView {
             .with(|t| t.iter().rev().find(|m| !m.flags.draft).or_else(|| t.last()).map(|m| m.id))
             .unwrap_or(id)
     });
+    let reply_target = expect_context::<super::ai_reply::ReplyTarget>();
+    let assistant_open = expect_context::<super::assistant::AssistantOpen>();
+    Effect::new(move |_| reply_target.0.set(Some((id, last_id.get()))));
+    let show_ai_reply = move |_| assistant_open.0.set(true);
     let unsub = Memo::new(move |_| {
         let l = last_id.get();
         app.bodies.with(|b| b.get(&l).and_then(|d| d.list_unsubscribe.clone()))
@@ -470,6 +480,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                     })}
                                 })
                             }}
+                            <Show when=move || !app.demo.get()>
+                                <button type="button" class="tag tag-btn only-mobile ai-reply-mobile" on:click=show_ai_reply>
+                                    {icon("sparkles")}"Draft with AI"
+                                </button>
+                            </Show>
                             <Show when=move || unsub.get().is_some()>
                                 <button class="tag tag-btn only-mobile" on:click=do_unsub>"Unsubscribe"</button>
                             </Show>
@@ -481,6 +496,9 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         </For>
                     </ol>
                     <div class="reply-row">
+                        <Show when=move || !app.demo.get()>
+                            <button type="button" class="btn" on:click=show_ai_reply>{icon("sparkles")}"Draft with AI"</button>
+                        </Show>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}"Reply"</button>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}"Reply all"</button>
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}"Forward"</button>

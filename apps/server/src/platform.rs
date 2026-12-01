@@ -162,18 +162,22 @@ fn allowed_http_url(url: &url::Url) -> bool {
 }
 
 pub fn http_client() -> reqwest::Client {
+    build_http_client(reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 || !allowed_http_url(attempt.url()) {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    }))
+}
+
+fn build_http_client(redirect: reqwest::redirect::Policy) -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!("WireShock/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .no_proxy()
         .dns_resolver(Arc::new(PublicDns))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 || !allowed_http_url(attempt.url()) {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
+        .redirect(redirect)
         .build()
         .expect("HTTP client")
 }
@@ -185,27 +189,37 @@ impl HttpClient for ReqwestHttp {
         if !allowed_http_url(&url) {
             return Err("HTTP destination is unavailable".into());
         }
-        let mut b = self
-            .0
-            .request(req.method, url)
-            .timeout(Duration::from_millis(req.timeout_ms.max(1)));
-        for (k, v) in &req.headers {
-            b = b.header(k, v);
-        }
-        if let Some(body) = req.body {
-            b = b.body(body);
-        }
-        let mut resp = b.send().await.map_err(|e| e.without_url().to_string())?;
-        let status = resp.status().as_u16();
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
-            if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
-                return Err("Outbound HTTP response exceeds 2 MiB".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(HttpResponse { status, body })
+        request(&self.0, req, url).await
     }
+
+    async fn fetch_reply(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        let url = wireshock_backend::tenant::reply::endpoint(&req.url).map_err(|_| "Invalid reply endpoint")?;
+        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let client = CLIENT.get_or_init(|| build_http_client(reqwest::redirect::Policy::none()));
+        request(client, req, url).await
+    }
+}
+
+async fn request(client: &reqwest::Client, req: HttpRequest, url: url::Url) -> Result<HttpResponse, String> {
+    let mut b = client
+        .request(req.method, url)
+        .timeout(Duration::from_millis(req.timeout_ms.max(1)));
+    for (k, v) in &req.headers {
+        b = b.header(k, v);
+    }
+    if let Some(body) = req.body {
+        b = b.body(body);
+    }
+    let mut resp = b.send().await.map_err(|e| e.without_url().to_string())?;
+    let status = resp.status().as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if body.len().saturating_add(chunk.len()) > 2 * 1024 * 1024 {
+            return Err("Outbound HTTP response exceeds 2 MiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse { status, body })
 }
 
 pub struct TokioRuntime;

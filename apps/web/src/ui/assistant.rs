@@ -157,6 +157,7 @@ pub fn AssistantPanel() -> impl IntoView {
                     on:click=move |_| open.set(false)>{icon("x")}</button>
             </header>
             <div class="assistant-body">
+                <super::ai_reply::AiReply />
                 <section class="assistant-section" aria-labelledby="assistant-review-title">
                     <div class="assistant-row">
                         <h3 id="assistant-review-title">"Pending approvals"</h3>

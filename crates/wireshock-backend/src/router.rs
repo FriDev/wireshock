@@ -172,7 +172,9 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
             req.headers.insert("x-assistant-generation", generation_header(authed.user.auth_generation)?);
             forward(tenants, req, &user_id).await
         }
-        (&Method::GET, ["assistant", "reviews"])
+        (&Method::GET | &Method::PUT | &Method::DELETE, ["assistant", "reply-provider"])
+        | (&Method::POST, ["assistant", "generate-reply"])
+        | (&Method::GET, ["assistant", "reviews"])
         | (&Method::POST, ["assistant", "reviews", _, "approve"])
         | (&Method::DELETE, ["assistant", "reviews", _]) => forward(tenants, req, &user_id).await,
         (_, [first, ..]) if is_tenant_route(first) => forward(tenants, req, &user_id).await,

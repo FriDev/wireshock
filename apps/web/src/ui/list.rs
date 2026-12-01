@@ -396,8 +396,10 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         if m.search_only {
             return false;
         }
+        let inbox_match = role == FolderRole::Inbox
+            || (settings.show_archived && matches!(role, FolderRole::Archive | FolderRole::All));
         match mailbox {
-            Mailbox::All => role == FolderRole::Inbox,
+            Mailbox::All => inbox_match,
             Mailbox::Pinned => m.flags.flagged && !matches!(role, FolderRole::Trash | FolderRole::Spam),
             Mailbox::Category { account, category } => {
                 if account.as_ref().is_some_and(|a| &m.account_id != a) {
@@ -413,7 +415,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
             Mailbox::Role(r) => {
                 role == *r || (*r == FolderRole::Archive && role == FolderRole::All)
             }
-            Mailbox::Account(a) => role == FolderRole::Inbox && &m.account_id == a,
+            Mailbox::Account(a) => inbox_match && &m.account_id == a,
             Mailbox::Folder(f) => m.folder_id == *f,
             Mailbox::Search(_) => false,
         }
@@ -527,6 +529,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
     rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.date));
 
     let smart = settings.smart_inbox
+        && !settings.show_archived
         && !searching
         && filter == ListFilter::All
         && matches!(mailbox, Mailbox::All | Mailbox::Account(_));
@@ -624,6 +627,15 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
 }
 
 fn mailbox_page_query(app: App, mb: &Mailbox) -> Option<String> {
+    if app.settings.with_untracked(|s| s.show_archived) {
+        match mb {
+            Mailbox::All => return Some("view=unified_inbox&include_archived=1".into()),
+            Mailbox::Account(account) => return Some(format!(
+                "view=unified_inbox&include_archived=1&account_id={}", crate::api::enc(account)
+            )),
+            _ => {}
+        }
+    }
     let smart = app.settings.with_untracked(|s| s.smart_inbox)
         && app.list_filter.get_untracked() == ListFilter::All;
     match mb {
@@ -718,10 +730,13 @@ pub fn MailList() -> impl IntoView {
     // Authoritative unread total for the active mailbox/category (from server
     // folder counts & inbox_counts) so infinite scrolling never inflates it.
     let unread = Memo::new(move |_| {
-        if !ctx.query.get().is_empty() || app.list_filter.get() != ListFilter::All {
+        let mailbox = ctx.mailbox.get();
+        if !ctx.query.get().is_empty() || app.list_filter.get() != ListFilter::All
+            || (matches!(mailbox, Mailbox::All | Mailbox::Account(_)) && app.settings.with(|s| s.show_archived))
+        {
             return loaded_unread.get();
         }
-        match ctx.mailbox.get() {
+        match mailbox {
             Mailbox::All => app.folders.with(|f| {
                 f.values()
                     .filter(|x| x.role == FolderRole::Inbox)
@@ -914,6 +929,18 @@ pub fn MailList() -> impl IntoView {
                         <button class="icon-btn sm" aria-label="Clear search" on:click=move |_| app.clear_search()>{icon("x")}</button>
                     </Show>
                 </div>
+                <Show when=move || ctx.query.get().is_empty()
+                    && matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_))>
+                    <label class="archive-filter">
+                        <input type="checkbox" prop:checked=move || app.settings.with(|s| s.show_archived)
+                            on:change=move |ev| {
+                                let enabled = event_target_checked(&ev);
+                                app.clear_selection();
+                                sync::save_settings(app, |settings| settings.show_archived = enabled);
+                            } />
+                        "Show archived emails"
+                    </label>
+                </Show>
                 <Show when=move || show_filters.get()>
                     <div class="filter-bar" role="tablist" aria-label="Filter messages">
                         {[
@@ -1409,8 +1436,8 @@ fn VirtualList() -> impl IntoView {
     let _ = window_event_listener(leptos::ev::resize, move |_| measure());
 
     // Reset scroll and progressive page window when the mailbox changes.
-    Effect::new(move |prev: Option<Mailbox>| {
-        let mb = ctx.mailbox.get();
+    Effect::new(move |prev: Option<(Mailbox, bool)>| {
+        let mb = (ctx.mailbox.get(), app.settings.with(|s| s.show_archived));
         if prev.as_ref().is_some_and(|p| p != &mb) {
             ctx.display_limit.set(sync::PAGE_SIZE);
             if let Some(el) = scroller.get_untracked() {
@@ -1427,7 +1454,7 @@ fn VirtualList() -> impl IntoView {
         let mb = ctx.mailbox.get();
         let _folders_ready = app.folders.with(|f| f.len());
         let _filter = app.list_filter.get();
-        let _smart = app.settings.with(|s| s.smart_inbox);
+        let _preferences = app.settings.with(|s| (s.smart_inbox, s.show_archived));
         if !ctx.query.get().is_empty() || !app.online.get() || app.loading_older.get_untracked() {
             return;
         }

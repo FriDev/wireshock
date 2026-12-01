@@ -91,6 +91,9 @@ pub struct HttpResponse {
 #[async_trait(?Send)]
 pub trait HttpClient {
     async fn fetch(&self, req: HttpRequest) -> Result<HttpResponse, String>;
+    async fn fetch_reply(&self, _req: HttpRequest) -> Result<HttpResponse, String> {
+        Err("Reply generation is unavailable".into())
+    }
 }
 
 /// How a mail connection is secured.

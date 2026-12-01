@@ -18,3 +18,11 @@ Hosted and self-hosted editions both expose the Model Context Protocol (MCP) at 
 Agents can list connected mailbox addresses, search synced mail, read plain-text messages, create IMAP drafts, and archive messages. Draft creation and archiving take effect immediately.
 
 Send, schedule, and delete tools create requests for approval. Open **Pending approvals** to see the recipient, subject, message, and any scheduled time, or the message affected by deletion. Approve the displayed action or dismiss it. Requests expire after 30 minutes. If a proposed send time has passed by the time you approve it, ask the agent to propose a new time. An agent key cannot approve requests or call WireShock's regular mailbox API.
+
+## Draft a reply from a thread
+
+1. Open a conversation and select **Draft with AI**.
+2. Choose a provider preset or enter a custom public HTTPS base URL or full `/chat/completions` URL. Enter a model ID that supports Chat Completions and add the provider API key if required.
+3. Save the provider and select **Generate reply**. WireShock shares recent plain-text thread context with that endpoint and opens the result in its reply composer for editing.
+
+Presets include OpenRouter, OpenCode Zen, OpenAI, Groq, Mistral, DeepSeek, and xAI. Provider settings follow your WireShock account. The saved API key is encrypted and can be replaced or removed in **Reply provider settings**. OpenCode Zen routes different models to different APIs, so select a Chat Completions model such as `deepseek-v4-flash`. [OpenCode Zen model and endpoint reference](https://opencode.ai/docs/zen)
