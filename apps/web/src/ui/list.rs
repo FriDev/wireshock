@@ -452,11 +452,11 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
     let mut rows: Vec<(u64, Row)> = convs
         .into_iter()
         .map(|mut v| {
+            let flagged = v.iter().any(|m| m.flags.flagged);
             if v.len() > 1 {
                 // Collapse Gmail / multi-label folder duplicates (e.g. Pinned showing
                 // both INBOX and [Gmail]/All Mail copies of the same message).
                 let rank = |fid: FolderId| -> u8 {
-            let flagged = v.iter().any(|m| m.flags.flagged);
                     match role_of(fid) {
                         FolderRole::Inbox => 5,
                         FolderRole::Sent | FolderRole::Drafts => 4,
