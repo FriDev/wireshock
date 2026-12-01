@@ -895,6 +895,19 @@ pub fn MailList() -> impl IntoView {
                             </div>
                         }.into_any()
                     }}
+                    <Show when=move || ctx.query.get().is_empty()
+                        && matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_))>
+                        <label class="archive-filter">
+                            <input type="checkbox" role="switch" class="switch" aria-label="Show archived emails"
+                                prop:checked=move || app.settings.with(|s| s.show_archived)
+                                on:change=move |ev| {
+                                    let enabled = event_target_checked(&ev);
+                                    app.clear_selection();
+                                    sync::save_settings(app, |settings| settings.show_archived = enabled);
+                                } />
+                            "Archived"
+                        </label>
+                    </Show>
                     <super::assistant::AssistantToggle />
                     <button class="icon-btn only-mobile" aria-label="Search" on:click=move |_| {
                         search_open.set(true);
@@ -914,18 +927,6 @@ pub fn MailList() -> impl IntoView {
                         <button class="icon-btn sm" aria-label="Clear search" on:click=move |_| app.clear_search()>{icon("x")}</button>
                     </Show>
                 </div>
-                <Show when=move || ctx.query.get().is_empty()
-                    && matches!(ctx.mailbox.get(), Mailbox::All | Mailbox::Account(_))>
-                    <label class="archive-filter">
-                        <input type="checkbox" prop:checked=move || app.settings.with(|s| s.show_archived)
-                            on:change=move |ev| {
-                                let enabled = event_target_checked(&ev);
-                                app.clear_selection();
-                                sync::save_settings(app, |settings| settings.show_archived = enabled);
-                            } />
-                        "Show archived emails"
-                    </label>
-                </Show>
                 <Show when=move || show_filters.get()>
                     <div class="filter-bar" role="tablist" aria-label="Filter messages">
                         {[

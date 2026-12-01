@@ -894,6 +894,39 @@ textarea:focus {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.archive-filter {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  min-height: 32px;
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.archive-filter .switch {
+  width: 30px;
+  height: 18px;
+}
+.archive-filter .switch::after {
+  width: 12px;
+  height: 12px;
+}
+.archive-filter .switch:checked::after {
+  transform: translateX(12px);
+}
+@media (max-width: 850px), (pointer: coarse) {
+  .archive-filter {
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .archive-filter .switch,
+  .archive-filter .switch::after {
+    transition: none;
+  }
+}
 .search {
   margin-top: 12px;
   display: flex;
@@ -5590,29 +5623,6 @@ textarea {
     box-shadow: none;
     padding-top: var(--sat);
     padding-bottom: var(--sab);
-  }
-}
-
-.archive-filter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: fit-content;
-  min-height: 32px;
-  margin-top: 8px;
-  cursor: pointer;
-  color: var(--text-2);
-  font-size: 13px;
-}
-
-.archive-filter input {
-  accent-color: var(--accent);
-}
-
-@media (max-width: 850px), (pointer: coarse) {
-  .archive-filter {
-    min-height: 44px;
-    touch-action: manipulation;
   }
 }
 
