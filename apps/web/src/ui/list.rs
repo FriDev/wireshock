@@ -58,7 +58,8 @@ pub enum Item {
         category: InboxCategory,
         count: usize,
         unread: usize,
-        preview: String,
+        subject: String,
+        senders: String,
         latest_date: i64,
         ids: Vec<MessageId>,
     },
@@ -86,6 +87,7 @@ struct SearchPageUpdate {
 #[derive(Clone, Copy)]
 pub struct ListCtx {
     pub items: Memo<Vec<Item>>,
+    pub active_bundle: RwSignal<Option<u8>>,
     pub has_more_local: Memo<bool>,
     pub display_limit: RwSignal<usize>,
     pub mailbox: Memo<Mailbox>,
@@ -149,6 +151,34 @@ impl ListCtx {
             }
         }
     }
+
+    /// Move through the rendered list, including Smart Inbox bundles.
+    pub fn adjacent_item(&self, current: Option<ItemKey>, delta: i32) -> Option<ItemKey> {
+        self.items.with_untracked(|items| {
+            let index = items.iter().position(|item| match (current, item) {
+                (Some(ItemKey::Row(id)), Item::Row(row)) => row.ids.contains(&id) || row.id == id,
+                _ => current == Some(item.item_key()),
+            });
+            let next = match index {
+                Some(i) => i.checked_add_signed(delta as isize)?,
+                None => 0,
+            };
+            items.get(next).map(Item::item_key)
+        })
+    }
+
+    pub fn bundle_mailbox(&self, sec: u8) -> Option<Mailbox> {
+        let category = self.items.with_untracked(|items| items.iter().find_map(|item| match item {
+            Item::Bundle { sec: key, category, .. } if *key == sec => Some(*category),
+            _ => None,
+        }))?;
+        let account = match self.mailbox.get_untracked() {
+            Mailbox::Account(id) => Some(id),
+            _ => None,
+        };
+        Some(Mailbox::Category { account, category })
+    }
+
 }
 
 thread_local! {
@@ -304,8 +334,14 @@ pub fn new_ctx(app: App) -> ListCtx {
     });
     let items = Memo::new(move |_| computed.with(|c| c.0.clone()));
     let has_more_local = Memo::new(move |_| computed.with(|c| c.1));
+    let active_bundle = RwSignal::new(None);
+    Effect::new(move |_| {
+        mailbox.track();
+        query.track();
+        active_bundle.set(None);
+    });
     let c = ListCtx {
-        items, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,
+        items, active_bundle, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,
         next_search_page, requested_search_page, loading_search_page, failed_search_page,
     };
     CTX.with(|x| x.set(Some(c)));
@@ -552,23 +588,17 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
                 break;
             }
         }
-        let latest_subj = list.first().map(|r| r.subject.as_str()).unwrap_or("");
-        let preview = if names.is_empty() {
-            "Open to view messages".to_string()
-        } else if names.len() == 1 && !latest_subj.is_empty() {
-            format!("{} — {}", names[0], latest_subj)
-        } else if !latest_subj.is_empty() {
-            format!("{} · {}", names.join(", "), latest_subj)
-        } else {
-            names.join(", ")
-        };
+        let subject = list.first().map(|r| r.subject.clone())
+            .unwrap_or_else(|| "Open to view messages".to_string());
+        let senders = names.join(", ");
         let ids: Vec<MessageId> = list.iter().flat_map(|r| r.ids.iter().copied()).collect();
         Some(Item::Bundle {
             sec,
             category,
             count,
             unread,
-            preview,
+            subject,
+            senders,
             latest_date,
             ids,
         })
@@ -1208,23 +1238,9 @@ fn VirtualList() -> impl IntoView {
     let refreshing = RwSignal::new(false);
 
     let row_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 64.0 } else { 92.0 });
-    let bundle_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 60.0 } else { 68.0 });
     let offsets = Memo::new(move |_| {
-        let rh = row_h.get();
-        let bh = bundle_h.get();
-        ctx.items.with(|it| {
-            let mut o = Vec::with_capacity(it.len() + 1);
-            let mut y = 0.0;
-            o.push(0.0);
-            for i in it {
-                y += match i {
-                    Item::Bundle { .. } => bh,
-                    Item::Row(_) => rh,
-                };
-                o.push(y);
-            }
-            o
-        })
+        let height = row_h.get();
+        ctx.items.with(|items| (0..=items.len()).map(|i| i as f64 * height).collect::<Vec<_>>())
     });
     // Stable item-key → index map (only recomputes when items change, never on scroll).
     let pos_map = Memo::new(move |_| {
@@ -1425,17 +1441,21 @@ fn VirtualList() -> impl IntoView {
         }
     });
 
-    // Keep the open row visible (keyboard navigation).
+    // Keep the keyboard target visible, including virtualized bundles.
     Effect::new(move |_| {
-        let Some(open) = open_id.get() else { return };
-        let Some(el) = scroller.get_untracked() else { return };
-        let idx = pos_map
-            .with_untracked(|p| p.get(&ItemKey::Row(open)).copied())
-            .or_else(|| {
-                ctx.items.with_untracked(|it| {
-                    it.iter().position(|i| matches!(i, Item::Row(r) if r.id == open || r.ids.contains(&open)))
-                })
-            });
+        let open = open_id.get();
+        let key = match (open, ctx.active_bundle.get()) {
+            (Some(id), _) => ItemKey::Row(id),
+            (None, Some(sec)) => ItemKey::Bundle(sec),
+            _ => return,
+        };
+        let Some(el) = scroller.get() else { return };
+        let idx = pos_map.with_untracked(|p| p.get(&key).copied()).or_else(|| {
+            let open = open?;
+            ctx.items.with_untracked(|it| {
+                it.iter().position(|i| matches!(i, Item::Row(r) if r.ids.contains(&open)))
+            })
+        });
         if let Some(i) = idx {
             let (y0, y1) = offsets.with_untracked(|o| (o[i], o[i + 1]));
             let top = el.scroll_top() as f64;
@@ -1629,8 +1649,8 @@ fn CategoryBundle(
     let data = Memo::new(move |_| {
         idx.get().and_then(|i| {
             ctx.items.with(|it| match it.get(i) {
-                Some(Item::Bundle { category, count, unread, preview, latest_date, ids, .. }) => {
-                    Some((*category, *count, *unread, preview.clone(), *latest_date, ids.clone()))
+                Some(Item::Bundle { category, count, unread, subject, senders, latest_date, ids, .. }) => {
+                    Some((*category, *count, *unread, subject.clone(), *latest_date, ids.clone(), senders.clone()))
                 }
                 _ => None,
             })
@@ -1671,40 +1691,41 @@ fn CategoryBundle(
     };
     let has_unread = move || data.with(|d| d.as_ref().is_some_and(|x| x.2 > 0));
     view! {
-        <div class="cat-bundle-wrap"
+        <div class="row-wrap category-row"
              style:transform=move || format!("translate3d(0,{}px,0)", top.get())
              role="listitem">
-            <a class="cat-bundle" class:unread=has_unread href=move || href.get()>
-                <span class=format!("sec-ic cat-bundle-ic sec-{sec}")>{icon(ic)}</span>
-                <span class="cat-bundle-main">
-                    <span class="cat-bundle-top">
-                        <span class="cat-bundle-name">{label}</span>
-                        <Show when=has_unread fallback=move || view! {
-                            <span class="cat-bundle-count">{move || data.with(|d| d.as_ref().map(|x| x.1).unwrap_or(0))}</span>
-                        }>
-                            <span class="cat-bundle-badge">{move || format!("{} new", data.with(|d| d.as_ref().map(|x| x.2).unwrap_or(0)))}</span>
-                        </Show>
-                        <span class="cat-bundle-meta">
-                            <time>{move || date_text.get()}</time>
-                            <span class="cat-bundle-chev">{icon("chevron-right")}</span>
-                        </span>
+            <a class="row" class:unread=has_unread
+               class:open=move || ctx.active_bundle.get() == Some(sec)
+               href=move || href.get()>
+                <span class="row-unread" aria-hidden="true"></span>
+                <span class=format!("avatar sec-ic sec-{sec}") aria-hidden="true">{icon(ic)}</span>
+                <span class="row-main">
+                    <span class="row-top">
+                        <span class="row-who">{label}</span>
+                        <span class="row-count">{move || data.with(|d| match d.as_ref() {
+                            Some(x) if x.2 > 0 => format!("{} new", x.2),
+                            Some(x) => x.1.to_string(),
+                            None => String::new(),
+                        })}</span>
+                        <span class="row-meta"><time>{move || date_text.get()}</time></span>
                     </span>
-                    <span class="cat-bundle-preview">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
+                    <span class="row-subject">{move || data.with(|d| d.as_ref().map(|x| x.3.clone()).unwrap_or_default())}</span>
+                    <span class="row-snippet">{move || data.with(|d| d.as_ref().map(|x| x.6.clone()).unwrap_or_default())}</span>
                 </span>
-                <div class="cat-bundle-actions" role="group" aria-label=format!("{label} quick actions")>
-                    <Show when=has_unread>
-                        <button type="button" class="icon-btn sm" on:click=mark_all title="Mark all as read" aria-label="Mark all as read">
-                            {icon("check-all")}
-                        </button>
-                    </Show>
-                    {can_archive_all.then(|| view! {
-                        <button type="button" class="icon-btn sm" on:click=archive_all
-                            title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
-                            {icon("archive")}
-                        </button>
-                    })}
-                </div>
             </a>
+            <div class="row-hover-actions" role="group" aria-label=format!("{label} quick actions")>
+                <Show when=has_unread>
+                    <button type="button" class="icon-btn sm" on:click=mark_all title="Mark all as read" aria-label="Mark all as read">
+                        {icon("check-all")}
+                    </button>
+                </Show>
+                {can_archive_all.then(|| view! {
+                    <button type="button" class="icon-btn sm" on:click=archive_all
+                        title=format!("Archive all {label}") aria-label=format!("Archive all {label}")>
+                        {icon("archive")}
+                    </button>
+                })}
+            </div>
         </div>
     }
 }
