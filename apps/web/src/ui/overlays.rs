@@ -82,7 +82,8 @@ fn Dialog(title: &'static str, children: Children) -> impl IntoView {
     restore_focus_on_cleanup();
     Effect::new(move |_| {
         if let Some(p) = panel.get() {
-            let initial = p.query_selector("input:not([type=hidden]), select, textarea, .dialog-body button, .dialog-body [href]").ok().flatten()
+            let initial = p.query_selector("[data-initial-focus]").ok().flatten()
+                .or_else(|| p.query_selector("input:not([type=hidden]), select, textarea, .dialog-body button, .dialog-body [href]").ok().flatten())
                 .or_else(|| p.query_selector(".dialog-x").ok().flatten());
             if let Some(el) = initial.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
                 let _ = el.focus();
@@ -515,6 +516,17 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
     let custom = RwSignal::new(String::new());
     let pending = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let parsed = Memo::new(move |_| {
+        let now = js::now();
+        custom.with(|value| {
+            let at = js::parse_snooze_time(value, now);
+            (at.is_finite() && at > now).then_some(at as i64)
+        })
+    });
+    let set_custom = move |value| {
+        custom.set(value);
+        error.set(None);
+    };
     let submit = move |until: Option<i64>| {
         if pending.get_untracked() {
             return;
@@ -565,7 +577,31 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
         {current.map(|until| view! {
             <p class="snooze-current muted">{format!("Returns {}", js::fmt_full(until as f64))}</p>
         })}
-        <ul class="pick-list snooze-presets">
+        <form class="snooze-custom" on:submit=move |ev| {
+            ev.prevent_default();
+            if let Some(at) = parsed.get_untracked() {
+                submit(Some(at));
+            } else {
+                error.set(Some("Enter a future time, such as “in 2 hours” or “tomorrow at noon”.".into()));
+            }
+        }>
+            <label for="snooze-time">"When should this return?"</label>
+            <input id="snooze-time" type="text" data-initial-focus="" autocomplete="off"
+                enterkeyhint="go" aria-describedby="snooze-preview"
+                placeholder="e.g. tomorrow at noon" disabled=move || pending.get()
+                prop:value=move || custom.get()
+                on:input=move |ev| set_custom(event_target_value(&ev)) />
+            <details class="snooze-picker">
+                <summary>"Use a date picker"</summary>
+                <input type="datetime-local" aria-label="Choose a local date and time"
+                    disabled=move || pending.get() on:input=move |ev| set_custom(event_target_value(&ev)) />
+            </details>
+            <p id="snooze-preview" class="snooze-preview" role="status">
+                {move || parsed.get().map(|at| format!("Returns {}", js::fmt_full(at as f64)))}
+            </p>
+            <button class="btn primary" type="submit" disabled=move || pending.get()>"Snooze"</button>
+        </form>
+        <ul class="pick-list snooze-presets" aria-label="Quick snooze times">
             <li><button type="button" disabled=move || pending.get()
                 on:click=move |_| submit(Some(js::now() as i64 + 3_600_000))>{icon("clock")}"In one hour"</button></li>
             <li><button type="button" disabled=move || pending.get()
@@ -573,15 +609,6 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
             <li><button type="button" disabled=move || pending.get()
                 on:click=move |_| submit(Some(js::local_at(7, 8, 0) as i64))>{icon("schedule")}"In one week at 8:00 AM"</button></li>
         </ul>
-        <form class="snooze-custom" on:submit=move |ev| {
-            ev.prevent_default();
-            submit(Some(js::parse_local_input(&custom.get_untracked()) as i64));
-        }>
-            <label for="snooze-time">"Custom date and time"</label>
-            <input id="snooze-time" type="datetime-local" required disabled=move || pending.get()
-                on:input=move |ev| custom.set(event_target_value(&ev)) />
-            <button class="btn primary" type="submit" disabled=move || pending.get()>"Snooze"</button>
-        </form>
         {already_snoozed.then(|| view! {
             <button class="btn ghost block" type="button" disabled=move || pending.get()
                 on:click=move |_| submit(None)>{icon("inbox")}"Return to inbox now"</button>

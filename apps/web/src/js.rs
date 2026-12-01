@@ -2,6 +2,12 @@
 #![allow(dead_code)]
 use wasm_bindgen::prelude::*;
 
+#[wasm_bindgen(module = "/js/snooze.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = parseSnoozeTime)]
+    pub fn parse_snooze_time(value: &str, now: f64) -> f64;
+}
+
 #[wasm_bindgen(module = "/js/net.js")]
 extern "C" {
     #[wasm_bindgen(js_name = setAccountOwner)]

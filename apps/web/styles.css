@@ -6139,8 +6139,23 @@ textarea {
 }
 .snooze-custom input {
   min-width: 0;
+  width: 100%;
   min-height: 44px;
   font-size: 16px;
+}
+.snooze-picker summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  min-height: 44px;
+  align-content: center;
+}
+.snooze-preview {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.snooze-preview:empty {
+  display: none;
 }
 .snooze-status:empty {
   display: none;
