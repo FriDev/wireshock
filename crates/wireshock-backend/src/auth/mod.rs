@@ -101,7 +101,11 @@ pub fn methods(env: &Env) -> AuthMethods {
 
 pub fn session_info(env: &Env, user: Option<&UserRow>) -> SessionInfo {
     SessionInfo {
-        user: user.map(UserRow::to_api),
+        user: user.map(|row| {
+            let mut user = row.to_api();
+            user.is_admin = crate::admin::is_admin(env, row);
+            user
+        }),
         methods: methods(env),
     }
 }

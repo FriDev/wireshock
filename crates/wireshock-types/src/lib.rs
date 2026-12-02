@@ -408,6 +408,8 @@ pub struct ServerInfo {
     /// Base URL the server believes it is served from (used for OAuth redirect hints).
     pub public_url: String,
     pub push: bool,
+    #[serde(default)]
+    pub standalone_admin: bool,
     /// An empty self-hosted instance still needs its first administrator.
     #[serde(default)]
     pub setup_required: bool,
@@ -416,7 +418,7 @@ pub struct ServerInfo {
 }
 
 // ---------------------------------------------------------------------------
-// Self-hosted administration (`/api/admin/*`, admin users only)
+// Instance administration (`/api/admin/*`)
 // ---------------------------------------------------------------------------
 
 /// Signups in `invite` mode need a code: send it as an extra `"invite"`
@@ -458,6 +460,10 @@ pub struct AdminUser {
     pub passkeys: u32,
     #[serde(default)]
     pub plan: Plan,
+    #[serde(default)]
+    pub paid_accounts: u32,
+    #[serde(default)]
+    pub email_verified: bool,
 }
 
 /// `PATCH /api/admin/users/:id` — all fields optional.

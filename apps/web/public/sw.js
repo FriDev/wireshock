@@ -79,6 +79,7 @@ self.addEventListener("fetch", (event) => {
   // The API (including OAuth callbacks and the event WebSocket) always goes
   // straight to the network; the app does its own data caching in IndexedDB.
   if (url.pathname === "/api" || url.pathname.startsWith("/api/")) return;
+  if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return;
   if (req.headers.has("range")) return;
 
   if (req.mode === "navigate") {

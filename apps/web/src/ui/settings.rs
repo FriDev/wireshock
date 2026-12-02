@@ -37,6 +37,8 @@ pub fn SettingsPage() -> impl IntoView {
         let s = section.get();
         if s.starts_with("account-") { "accounts".to_string() } else { s }
     });
+    let instance_admin = move || app.user.with(|u| u.as_ref().is_some_and(|u| u.is_admin))
+        && app.server_info.with(|info| info.as_ref().is_some_and(|info| !info.standalone_admin));
     let body = NodeRef::<html::Div>::new();
     Effect::new(move |previous: Option<String>| {
         let current = section.get();
@@ -60,7 +62,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <h1 tabindex="-1">"Settings"</h1>
                 </div>
                 <div class="settings-nav-items">
-                    {move || SECTIONS.iter().filter(|(id, _, _)| *id != "admin" || app.user.with(|u| u.as_ref().is_some_and(|u| u.is_admin))).map(|(id, label, ic)| {
+                    {move || SECTIONS.iter().filter(|(id, _, _)| *id != "admin" || instance_admin()).map(|(id, label, ic)| {
                         let id = id.to_string();
                         let id2 = id.clone();
                         let selected = move || active.get() == id2 || (active.get().is_empty() && id2 == "general");
@@ -93,7 +95,7 @@ pub fn SettingsPage() -> impl IntoView {
                     "security" => view! { <SecuritySection /> }.into_any(),
                     "shortcuts" => view! { <ShortcutsSection /> }.into_any(),
                     "plan" => view! { <super::admin::PlanSection /> }.into_any(),
-                    "admin" => view! { <super::admin::AdminSection /> }.into_any(),
+                    "admin" if instance_admin() => view! { <super::admin::AdminSection /> }.into_any(),
                     _ => view! { <GeneralSection /> }.into_any(),
                 }}
             </div>

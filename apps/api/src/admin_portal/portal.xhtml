@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>WireShock Administration</title>
+  <link rel="icon" href="/logo-mark.svg" />
+  <style nonce="{{nonce}}"><![CDATA[{{css}}]]></style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><img src="/logo-mark.svg" width="31" height="31" alt="" /><span>WireShock</span><span class="brand-section">Administration</span></div>
+      <a class="mail-link" href="/">Back to mail</a>
+    </div>
+  </header>
+  <main>
+    <div class="masthead">
+      <div><h1>Operations</h1><p>User growth, subscriptions, and service checks for hosted WireShock.</p></div>
+      <div class="refresh"><span id="updated"></span><button id="refresh" type="button">Refresh</button></div>
+    </div>
+    <p id="notice" role="status" class="notice">Loading operations…</p>
+    <div id="overview" class="overview" hidden="hidden">
+      <section class="surface growth" aria-labelledby="growth-title">
+        <div class="panel-head"><div><h2 id="growth-title">User growth</h2><p id="signup-range"></p></div><span id="policy" class="tag"></span></div>
+        <div class="growth-total"><strong id="signup-total"></strong><span>signups in 30 days</span><span id="signup-week" class="week"></span></div>
+        <div id="trend"></div>
+        <dl id="metrics" class="metrics"></dl>
+        <p class="metric-note">Activity counts use retained sign-in sessions.</p>
+      </section>
+      <section class="surface health" aria-labelledby="health-title">
+        <div class="panel-head"><div><h2 id="health-title">System health</h2><p>Checks from this environment</p></div></div>
+        <ul id="checks" class="checks"></ul>
+      </section>
+    </div>
+    <section class="surface directory" aria-labelledby="directory-title">
+      <div class="panel-head">
+        <div><h2 id="directory-title">User directory</h2><p>Newest accounts first</p></div>
+        <form id="search-form" class="search"><input id="query" type="search" maxlength="254" placeholder="Name or email" aria-label="Search by name or email" /><button type="submit">Search</button></form>
+      </div>
+      <p id="user-status" role="status" class="notice">Loading users…</p>
+      <div id="user-list"></div>
+      <div id="pagination" class="pagination" hidden="hidden">
+        <button id="previous" type="button">Previous</button><span id="page-number"></span><button id="next" type="button">Next</button>
+      </div>
+    </section>
+    <details class="surface invites">
+      <summary>Signup invites</summary>
+      <div class="invites-body">
+        <form id="invite-form" class="invite-form">
+          <label>Email (optional)<input id="invite-email" type="email" /></label>
+          <label>Note (optional)<input id="invite-note" maxlength="200" /></label>
+          <label>Expires<select id="invite-days"><option value="1">1 day</option><option value="7" selected="selected">7 days</option><option value="30">30 days</option><option value="0">Never</option></select></label>
+          <button type="submit">Create invite</button>
+        </form>
+        <p id="invite-status" role="status" class="notice"></p>
+        <div id="invite-list"></div>
+      </div>
+    </details>
+  </main>
+  <script nonce="{{nonce}}"><![CDATA[{{js}}]]></script>
+</body>
+</html>

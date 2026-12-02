@@ -7,6 +7,7 @@
 
 pub mod config;
 mod gmail_push;
+mod admin_portal;
 mod billing;
 pub mod logging;
 pub mod platform;
@@ -21,6 +22,9 @@ pub use tenant::Tenant;
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     logging::init();
     let path = req.path();
+    if path == "/admin" || path.starts_with("/admin/") {
+        return admin_portal::fetch(req, &env).await;
+    }
     if gmail_push::is_webhook(&path) {
         return gmail_push::webhook(req, &env).await;
     }
@@ -69,21 +73,37 @@ async fn api(mut req: Request, env: Env) -> Result<Response> {
 
 /// Daily housekeeping of the global D1 (expired sessions, links, states).
 #[event(scheduled)]
-async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    use wireshock_backend::{p, util::now_ms};
     logging::init();
-    if let Err(err) = async {
-        env.d1("DB")?.prepare("DELETE FROM gmail_watches WHERE expires_at <= ?")
-            .bind(&[(wireshock_backend::util::now_ms() as f64).into()])?.run().await?;
-        Ok::<_, worker::Error>(())
-    }.await {
+    let core = match platform::core_env(&env) {
+        Ok(core) => core,
+        Err(err) => {
+            worker::console_error!("D1 unavailable: {err}");
+            return;
+        }
+    };
+    let watch_cleanup = core.db.run("DELETE FROM gmail_watches WHERE expires_at <= ?1", p![now_ms()]).await;
+    let global_cleanup = core.db.cleanup().await;
+    if let Err(err) = &watch_cleanup {
         worker::console_error!("Gmail watch cleanup failed: {err}");
     }
-    match platform::core_env(&env) {
-        Ok(e) => {
-            if let Err(err) = e.db.cleanup().await {
-                worker::console_error!("D1 cleanup failed: {err}");
-            }
-        }
-        Err(e) => worker::console_error!("D1 unavailable: {e}"),
+    if let Err(err) = &global_cleanup {
+        worker::console_error!("D1 cleanup failed: {err}");
+    }
+    let succeeded = watch_cleanup.is_ok() && global_cleanup.is_ok();
+    let finished_at = now_ms();
+    if let Err(err) = core.db.run(
+        "INSERT INTO housekeeping_status (singleton, scheduled_at, finished_at, succeeded, last_success_at)
+         VALUES (1, ?1, ?2, ?3, CASE WHEN ?3 THEN ?2 END)
+         ON CONFLICT(singleton) DO UPDATE SET
+            scheduled_at = excluded.scheduled_at,
+            finished_at = excluded.finished_at,
+            succeeded = excluded.succeeded,
+            last_success_at = COALESCE(excluded.last_success_at, housekeeping_status.last_success_at)
+         WHERE excluded.scheduled_at >= housekeeping_status.scheduled_at",
+        p![event.schedule() as i64, finished_at, succeeded],
+    ).await {
+        worker::console_error!("Could not record housekeeping status: {err}");
     }
 }

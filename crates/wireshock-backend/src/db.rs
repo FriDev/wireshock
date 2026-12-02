@@ -182,15 +182,28 @@ impl Db {
 
     // -- admin ------------------------------------------------------------
 
+    const ADMIN_USER_SELECT: &str =
+        "SELECT u.id, u.email, u.name, u.is_admin, u.email_verified, u.plan, u.paid_accounts, u.created_at,
+                (SELECT MAX(last_seen_at) FROM sessions s
+                 WHERE s.user_id = u.id AND s.auth_generation = u.auth_generation) AS last_seen_at,
+                (SELECT COUNT(*) FROM passkeys k
+                 WHERE k.user_id = u.id AND k.auth_generation = u.auth_generation) AS passkeys
+         FROM users u";
+
     pub async fn admin_users(&self) -> ApiResult<Vec<AdminUserRow>> {
+        self.all(&format!("{} ORDER BY u.created_at DESC, u.id DESC", Self::ADMIN_USER_SELECT), p![]).await
+    }
+
+    pub async fn admin_user(&self, id: &str) -> ApiResult<Option<AdminUserRow>> {
+        self.first(&format!("{} WHERE u.id = ?1", Self::ADMIN_USER_SELECT), p![id]).await
+    }
+
+    pub async fn admin_user_page(&self, search: &str, offset: u32, limit: u32) -> ApiResult<Vec<AdminUserRow>> {
         self.all(
-            "SELECT u.id, u.email, u.name, u.is_admin, u.plan, u.created_at,
-                    (SELECT MAX(last_seen_at) FROM sessions s WHERE s.user_id = u.id) AS last_seen_at,
-                    (SELECT COUNT(*) FROM passkeys k WHERE k.user_id = u.id) AS passkeys
-             FROM users u ORDER BY u.created_at",
-            p![],
-        )
-        .await
+            &format!("{} WHERE ?1 = '' OR instr(lower(u.email), ?1) > 0 OR instr(lower(u.name), ?1) > 0
+                      ORDER BY u.created_at DESC, u.id DESC LIMIT ?2 OFFSET ?3", Self::ADMIN_USER_SELECT),
+            p![search, limit, offset],
+        ).await
     }
 
     pub async fn all_user_ids(&self) -> ApiResult<Vec<String>> {
@@ -656,6 +669,8 @@ pub struct AdminUserRow {
     pub email: String,
     pub name: Option<String>,
     pub is_admin: i64,
+    pub email_verified: i64,
+    pub paid_accounts: u32,
     #[serde(default)]
     pub plan: Option<String>,
     pub created_at: i64,

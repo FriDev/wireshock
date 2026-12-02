@@ -70,6 +70,7 @@ async fn server_info(env: &Env) -> ApiResult<Response> {
         instance_name: env.cfg.instance_name.clone(),
         public_url: env.cfg.app_origin.clone(),
         push: env.cfg.vapid_private_key.is_some(),
+        standalone_admin: !env.cfg.self_hosted,
         setup_required,
         setup_code_required: setup_required && env.cfg.setup_code.is_some(),
     })?;
