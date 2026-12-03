@@ -79,13 +79,13 @@ function render(svg, size, file, background) {
   console.log(`icons/${file} ${size}x${size} ${png.length} B`);
 }
 
-render(logo, 192, "icon-192.png");
-render(logo, 512, "icon-512.png");
+render(logo, 192, "aero-prism-icon-192.png");
+render(logo, 512, "aero-prism-icon-512.png");
 render(logo, 32, "favicon-32.png");
 // Maskable: safe zone is a circle of radius 40% -> keep content well inside.
-render(fullBleed(0.78), 512, "maskable-512.png", "#1D6BF3");
+render(fullBleed(0.78), 512, "aero-prism-maskable-512.png", "#1D6BF3");
 // iOS applies its own rounding; must be opaque.
-render(fullBleed(0.90), 180, "apple-touch-icon.png", "#1D6BF3");
+render(fullBleed(0.90), 180, "aero-prism-apple-touch-icon.png", "#1D6BF3");
 // Let the notification renderer apply its own corner mask.
 render(fullBleed(1), 192, "notification-192.png");
 render(badge, 96, "badge-96.png");

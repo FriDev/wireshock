@@ -42,7 +42,7 @@ The WireShock mark replaces literal envelope-and-bolt clipart with a precision-c
 | Variant | File | Usage |
 |---|---|---|
 | Primary Mark | `logo-mark.svg` / `logo-mark-512.png` | App icon, favicon, header brand, avatars |
-| Full-Bleed Square | `logo-mark-square.svg` / `apple-touch-icon.png` / `maskable-512.png` | iOS home screen, Android adaptive/maskable icons, app stores |
+| Full-Bleed Square | `logo-mark-square.svg` / `aero-prism-apple-touch-icon.png` / `aero-prism-maskable-512.png` | iOS home screen, Android adaptive/maskable icons, app stores |
 | Monochrome Dark | `logo-mark-mono-dark.svg` | Single-color light prints, stamps, watermarks (`#0B1324`) |
 | Monochrome White | `logo-mark-mono-white.svg` / `badge-96.png` | Dark photography, OS notification badges (`#FFFFFF`) |
 | Wordmark Lockups | `wordmark.svg`, `wordmark-on-dark.svg`, `wordmark-mono-*.svg` | Marketing banners, press kits, presentations (outlined Inter Bold, `-0.025em` tracking) |
