@@ -266,13 +266,17 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             #[derive(Deserialize)]
             struct Test {
                 installation: String,
+                test_id: Option<String>,
             }
             let test: Test = req.json()?;
-            let payload = serde_json::json!({"test": true});
+            let test_id = test.test_id.filter(|id| {
+                id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            });
+            let payload = serde_json::json!({"test": true, "test_id": test_id});
             if notify::send_android(&ctx, &[payload], Some(&test.installation)).await == 0 {
                 return Err(ApiErr::connection_failed("Could not deliver an Android notification"));
             }
-            http::ok()
+            json(&serde_json::json!({"ok": true, "receipt": test_id.is_some()}))
         }
         (Method::POST, ["push", "android", "unregister"]) => {
             #[derive(Deserialize)]

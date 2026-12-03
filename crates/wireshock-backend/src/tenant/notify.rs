@@ -70,22 +70,29 @@ pub async fn new_mail(ctx: &TenantCtx, account: &Account, ids: &[i64]) {
         return;
     }
     let unread_total = ctx.store.unread_inbox_total().unwrap_or(0);
-    if let Some(p) = payload(account, &eligible, unread_total) {
-        let android = eligible.iter().filter_map(|mail| {
-            let push = payload(account, std::slice::from_ref(mail), unread_total)?;
-            Some(serde_json::json!({
-                "title": push.title.chars().take(100).collect::<String>(),
-                "body": push.body.chars().take(180).collect::<String>(),
-                "subject": mail.subject.chars().take(100).collect::<String>(),
-                "message_id": mail.id,
-                "account": mail.account_id,
-                "folder": mail.folder_id,
-                "category": mail.category,
-                "unread": unread_total,
-            }))
-        }).collect::<Vec<_>>();
-        futures_util::join!(send(ctx, &p, "high", None), send_android(ctx, &android, None));
-    }
+    let android = eligible.iter().filter_map(|mail| {
+        let push = payload(account, std::slice::from_ref(mail), unread_total)?;
+        Some(serde_json::json!({
+            "title": push.title.chars().take(100).collect::<String>(),
+            "body": push.body.chars().take(180).collect::<String>(),
+            "subject": mail.subject.chars().take(100).collect::<String>(),
+            "message_id": mail.id,
+            "account": mail.account_id,
+            "folder": mail.folder_id,
+            "category": mail.category,
+            "unread": unread_total,
+        }))
+    }).collect::<Vec<_>>();
+    use futures_util::StreamExt;
+    let web = futures_util::stream::iter(eligible.iter().filter_map(|mail| {
+        let mut push = payload(account, std::slice::from_ref(mail), unread_total)?;
+        push.tag = format!("message-{}", mail.id);
+        Some(push)
+    }))
+    .map(|push| async move { send(ctx, &push, "high", None).await })
+    .buffer_unordered(6)
+    .collect::<Vec<_>>();
+    futures_util::join!(web, send_android(ctx, &android, None));
 }
 
 /// Send a payload to every subscription, pruning dead ones. Returns
@@ -95,7 +102,11 @@ pub async fn send(ctx: &TenantCtx, payload: &PushPayload, urgency: &str, endpoin
         return (0, 0);
     };
     let subs = ctx.store.push_subs().unwrap_or_default();
-    let body = serde_json::to_vec(payload).unwrap_or_default();
+    let mut data = serde_json::to_value(payload).unwrap_or_default();
+    if let (Some(object), Some(owner)) = (data.as_object_mut(), ctx.tenant_id()) {
+        object.insert("owner".into(), owner.into());
+    }
+    let body = serde_json::to_vec(&data).unwrap_or_default();
     let futures = subs.iter().filter(|s| endpoint.is_none_or(|e| s.endpoint == e)).map(|s| {
         let vapid = &vapid;
         let body = &body;
@@ -151,8 +162,9 @@ pub async fn send_android(ctx: &TenantCtx, messages: &[serde_json::Value], insta
     }).collect::<Vec<_>>();
     let sends = subs.iter().flat_map(|sub| payloads.iter().map(move |payload| (sub, payload)));
     let bearer = &bearer;
+    let retry = installation.is_none().then_some(ctx.env.rt.as_ref());
     let results = futures_util::stream::iter(sends)
-        .map(|(sub, payload)| async move { (sub, config.send(http, bearer, sub, payload).await) })
+        .map(|(sub, payload)| async move { (sub, config.send(http, bearer, sub, payload, retry).await) })
         .buffer_unordered(12)
         .collect::<Vec<_>>().await;
     let mut delivered = 0;

@@ -327,6 +327,7 @@ fn on_sw_message(app: App, s: &str) {
             }
         }
         Some("DRAIN_OUTBOX") => spawn_local(drain_outbox(app)),
+        Some("PUSH_TEST_RECEIVED") => app.toast_ok("This browser received the test notification."),
         Some("ANDROID_RESUME") if app.phase.get_untracked() == Phase::Ready => {
             spawn_local(pull(app));
         }
@@ -460,6 +461,9 @@ pub async fn after_sign_in(app: App) {
         router::replace(&Route::default());
     }
     spawn_local(refresh_usage(app));
+    if !app.demo.get_untracked() && js::push_supported() && js::notif_permission() == "granted" {
+        spawn_local(async { let _ = crate::ui::onboarding::register_push().await; });
+    }
     if let Ok(s) = api::get::<Settings>("/api/settings").await {
         meta_set("settings", &s).await;
         app.settings.set(s);

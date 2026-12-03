@@ -202,6 +202,19 @@ export function openAndroidConnection() {
   window.WireShockNative?.postMessage("connection");
 }
 
+const PUSH_PREFERENCES = "wireshock-push-preferences";
+
+export async function notificationActionPair(owner) {
+  const cache = await caches.open(PUSH_PREFERENCES);
+  const response = await cache.match("/api/push/preferences/" + encodeURIComponent(owner));
+  return response ? await response.text() : "reply,archive";
+}
+
+export async function setNotificationActionPair(owner, value) {
+  const cache = await caches.open(PUSH_PREFERENCES);
+  await cache.put("/api/push/preferences/" + encodeURIComponent(owner), new Response(value));
+}
+
 export function pushSupported() {
   return !isAndroidWrapper() && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 }
@@ -213,9 +226,12 @@ export async function requestNotifPermission() {
 
 export async function pushSubscribe(vapidB64url) {
   const reg = await navigator.serviceWorker.getRegistration();
-  if (!reg?.active) throw new Error("Reload WireShock and try turning on notifications again.");
+  const registration = reg?.active ? reg : await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("WireShock’s notification service hasn’t started. Reload and try again.")), 8_000)),
+  ]);
   const key = new Uint8Array(b64urlToBuf(vapidB64url));
-  let sub = await reg.pushManager.getSubscription();
+  let sub = await registration.pushManager.getSubscription();
   if (sub) {
     const currentKey = new Uint8Array(sub.options.applicationServerKey || []);
     if (currentKey.length !== key.length || key.some((byte, i) => byte !== currentKey[i])) {
@@ -223,7 +239,16 @@ export async function pushSubscribe(vapidB64url) {
       sub = null;
     }
   }
-  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+  if (!sub) {
+    try {
+      sub = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+    } catch (error) {
+      if (error?.name === "AbortError" && await navigator.brave?.isBrave?.()) {
+        throw new Error("In Brave’s Privacy and security settings, enable Use Google services for push messaging, then reopen WireShock and try again.");
+      }
+      throw error;
+    }
+  }
   const j = sub.toJSON();
   return JSON.stringify({ endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, device: deviceLabel() });
 }

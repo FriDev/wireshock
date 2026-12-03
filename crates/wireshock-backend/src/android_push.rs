@@ -9,7 +9,7 @@ use rsa::signature::{SignatureEncoding, Signer};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::platform::{HttpClient, HttpRequest};
+use crate::platform::{HttpClient, HttpRequest, Runtime};
 use crate::push::PushOutcome;
 use crate::util::{b64url, b64url_decode, now_ms, random_bytes};
 
@@ -190,6 +190,7 @@ impl AndroidPush {
         bearer: &str,
         sub: &Subscription,
         message: &Value,
+        retry: Option<&dyn Runtime>,
     ) -> PushOutcome {
         let Some(payload) = encrypt(&sub.key, message) else {
             return PushOutcome::Gone;
@@ -202,21 +203,30 @@ impl AndroidPush {
             }
         })
         .to_string();
-        let response = http
-            .fetch(HttpRequest {
-                method: http::Method::POST,
-                url: format!(
-                    "https://fcm.googleapis.com/v1/projects/{}/messages:send",
-                    self.service.project_id
-                ),
-                headers: vec![
-                    ("Authorization".into(), format!("Bearer {bearer}")),
-                    ("Content-Type".into(), "application/json".into()),
-                ],
-                body: Some(body.into_bytes()),
-                timeout_ms: 10_000,
-            })
-            .await;
+        let request = HttpRequest {
+            method: http::Method::POST,
+            url: format!(
+                "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+                self.service.project_id
+            ),
+            headers: vec![
+                ("Authorization".into(), format!("Bearer {bearer}")),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            body: Some(body.into_bytes()),
+            timeout_ms: 10_000,
+        };
+        let mut response = http.fetch(request.clone()).await;
+        if let Some(runtime) = retry {
+            // Retry a transport failure or FCM INTERNAL once. Unavailable
+            // and quota errors require server-provided retry timing.
+            if response.as_ref().map_or(true, |r| r.status == 500) {
+                runtime
+                    .sleep(10_000 + u64::from(random_bytes::<1>()[0]) * 4)
+                    .await;
+                response = http.fetch(request).await;
+            }
+        }
         match response {
             Ok(r) if (200..300).contains(&r.status) => PushOutcome::Delivered,
             Ok(r)
@@ -308,9 +318,54 @@ mod tests {
         };
         let message = json!({"message_id": 42, "subject": "Private subject"});
         let outcome = config
-            .send(&PushEndpoint, "test-token", &sub, &message)
+            .send(&PushEndpoint, "test-token", &sub, &message, None)
             .now_or_never();
         assert_eq!(outcome, Some(PushOutcome::Delivered));
+    }
+
+    #[test]
+    fn retries_internal_errors_once_after_a_delay() {
+        use futures_util::FutureExt;
+        use std::cell::Cell;
+
+        struct FailOnce(Cell<u8>);
+        #[async_trait::async_trait(?Send)]
+        impl HttpClient for FailOnce {
+            async fn fetch(&self, _: HttpRequest) -> Result<crate::platform::HttpResponse, String> {
+                let calls = self.0.get();
+                self.0.set(calls + 1);
+                Ok(crate::platform::HttpResponse {
+                    status: if calls == 0 { 500 } else { 200 },
+                    body: vec![],
+                })
+            }
+        }
+
+        struct Timer(Cell<u64>);
+        #[async_trait::async_trait(?Send)]
+        impl Runtime for Timer {
+            async fn sleep(&self, ms: u64) {
+                self.0.set(ms);
+            }
+        }
+
+        let config = AndroidPush::new(
+            r#"{"project_id":"mail-project","client_email":"test@example.test","private_key":"unused"}"#,
+            "1:1234:android:abc",
+            "client-api-key",
+        ).unwrap();
+        let sub = Subscription {
+            token: "test-device-token-12345".into(),
+            key: b64url(&[7; 32]),
+        };
+        let endpoint = FailOnce(Cell::new(0));
+        let timer = Timer(Cell::new(0));
+        let outcome = config
+            .send(&endpoint, "test-token", &sub, &json!({}), Some(&timer))
+            .now_or_never();
+        assert_eq!(outcome, Some(PushOutcome::Delivered));
+        assert_eq!(endpoint.0.get(), 2);
+        assert!(timer.0.get() >= 10_000);
     }
 
     #[test]

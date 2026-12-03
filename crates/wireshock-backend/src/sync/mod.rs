@@ -224,13 +224,13 @@ async fn sync_account(ctx: Rc<TenantCtx>, row: AccountRow, req: &SyncRequest) {
             st.retry_at = 0;
             let status_changed = set_status(&ctx, &id, AccountStatus::Ok);
             let _ = ctx.store.set_last_sync(&id, now, status_changed || report.inserted > 0 || row.last_sync_at.is_none());
-            if req.folder.is_none() || row.last_sync_at.is_none() {
-                crate::tenant::accounts::auto_pull_signature(&ctx, &id).await;
-            }
             if !report.notify.is_empty() {
                 if let Some(account) = ctx.store.account_row(&id).ok().flatten().and_then(|r| r.account()) {
                     notify::new_mail(&ctx, &account, &report.notify).await;
                 }
+            }
+            if req.folder.is_none() || row.last_sync_at.is_none() {
+                crate::tenant::accounts::auto_pull_signature(&ctx, &id).await;
             }
         }
         Some(Err(SyncError::Auth(msg))) => {

@@ -68,11 +68,17 @@ pub async fn enable_push(app: App) -> Result<bool, String> {
     if app.demo.get_untracked() {
         return Ok(true);
     }
+    register_push().await?;
+    Ok(true)
+}
+
+/// Refresh a granted device subscription without prompting again.
+pub(crate) async fn register_push() -> Result<(), String> {
     let key: VapidKey = api::get("/api/push/vapid").await.map_err(|e| e.message())?;
     let sub = js::push_subscribe(&key.public_key).await.map_err(|e| js::err_msg(&e))?;
     let sub: PushSubscription = serde_json::from_str(&sub.as_string().unwrap_or_default()).map_err(|e| e.to_string())?;
     let _: OkResponse = api::post("/api/push/subscribe", &sub).await.map_err(|e| e.message())?;
-    Ok(true)
+    Ok(())
 }
 
 #[component]

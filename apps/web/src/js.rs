@@ -92,6 +92,10 @@ extern "C" {
     pub fn exec_format(cmd: &str, value: Option<String>);
     #[wasm_bindgen(js_name = notifPermission)]
     pub fn notif_permission() -> String;
+    #[wasm_bindgen(catch, js_name = notificationActionPair)]
+    pub async fn notification_action_pair(owner: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = setNotificationActionPair)]
+    pub async fn set_notification_action_pair(owner: &str, value: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = pushSupported)]
     pub fn push_supported() -> bool;
     #[wasm_bindgen(catch, js_name = requestNotifPermission)]

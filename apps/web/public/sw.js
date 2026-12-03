@@ -184,6 +184,34 @@ async function staleWhileRevalidate(event) {
 
 // ---------------------------------------------------------------- push
 
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(restorePushSubscription());
+});
+
+async function restorePushSubscription() {
+  try {
+    const session = await fetch("/api/auth/session", { cache: "no-store" });
+    const owner = session.ok && (await session.json()).user?.id;
+    if (!owner) return;
+    const response = await fetch("/api/push/vapid", { cache: "no-store" });
+    if (!response.ok) return;
+    const key = (await response.json()).public_key.replace(/-/g, "+").replace(/_/g, "/");
+    const decoded = atob(key.padEnd(Math.ceil(key.length / 4) * 4, "="));
+    const options = { userVisibleOnly: true, applicationServerKey: Uint8Array.from(decoded, (c) => c.charCodeAt(0)) };
+    const push = self.registration.pushManager;
+    if (await push.permissionState(options) !== "granted") return;
+    const subscription = (await push.getSubscription()) || (await push.subscribe(options));
+    const { endpoint, keys } = subscription.toJSON();
+    await fetch("/api/push/subscribe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-WireShock": "1", "X-WireShock-Account": owner },
+      body: JSON.stringify({ endpoint, keys }),
+    });
+  } catch (_) {
+    // The signed-in app retries registration on its next launch.
+  }
+}
+
 self.addEventListener("push", (event) => {
   event.waitUntil(handlePush(event));
 });
@@ -203,6 +231,7 @@ async function handlePush(event) {
     url: typeof p.url === "string" && p.url ? p.url : "/",
     account_id: p.account_id ?? null,
     message_id: p.message_id ?? null,
+    owner: typeof p.owner === "string" ? p.owner : null,
     unread_total: Number.isFinite(p.unread_total) ? p.unread_total : null,
   };
 
@@ -221,16 +250,22 @@ async function handlePush(event) {
   // they may throttle/revoke the subscription (Safari does). When the app is
   // focused the in-app toast is the primary UI, so show it silently and
   // dismiss it shortly after.
+  const actions = !focused && payload.owner && Number.isSafeInteger(payload.message_id)
+    ? await notificationActions(payload.owner) : [];
   await self.registration.showNotification(payload.title, {
     body: payload.body,
     tag: payload.tag,
     icon: ICON,
     badge: BADGE,
-    data: { url: payload.url },
+    data: { url: payload.url, owner: payload.owner, message_id: payload.message_id, operation: crypto.randomUUID() },
+    actions,
     renotify: !focused,
     silent: !!focused,
     timestamp: Date.now(),
   });
+  if (payload.tag === "test") {
+    for (const client of windows) client.postMessage({ type: "PUSH_TEST_RECEIVED" });
+  }
   if (focused) {
     // Stay inside event.waitUntil so the worker isn't killed before closing.
     await new Promise((r) => setTimeout(r, 4000));
@@ -239,11 +274,80 @@ async function handlePush(event) {
   }
 }
 
+const MAIL_ACTIONS = {
+  reply: { action: "reply", title: "Reply", type: "text" },
+  archive: { action: "archive", title: "Archive" },
+  mark_read: { action: "mark_read", title: "Mark as read" },
+};
+
+async function notificationActions(owner) {
+  let pair = "reply,archive";
+  try {
+    const cache = await caches.open("wireshock-push-preferences");
+    const response = await cache.match("/api/push/preferences/" + encodeURIComponent(owner));
+    if (response) pair = await response.text();
+  } catch (_) {}
+  const choices = [...new Set(pair.split(","))].filter((action) => Object.hasOwn(MAIL_ACTIONS, action));
+  return (choices.length === 2 ? choices : ["reply", "archive"]).map((action) => MAIL_ACTIONS[action]);
+}
+
 self.addEventListener("notificationclick", (event) => {
-  event.notification.close();
-  const raw = (event.notification.data && event.notification.data.url) || "/";
-  event.waitUntil(openOrFocus(raw));
+  event.waitUntil(handleNotificationClick(event));
 });
+
+async function handleNotificationClick(event) {
+  const notification = event.notification;
+  const data = notification.data || {};
+  const raw = data.url || "/";
+  const action = event.action;
+  if (!Object.hasOwn(MAIL_ACTIONS, action) || !data.owner || !Number.isSafeInteger(data.message_id)
+      || (action === "reply" && typeof event.reply !== "string")) {
+    notification.close();
+    await openOrFocus(raw);
+    return;
+  }
+
+  try {
+    const ownerHeaders = { "X-WireShock-Account": data.owner };
+    const id = data.message_id;
+    const operation = data.operation + "-" + action;
+    let path = "/api/messages/actions";
+    let body = { client_op_id: operation, ids: [id], action: { type: action } };
+    if (action === "reply") {
+      const text = event.reply.trim();
+      if (!text) return;
+      const response = await fetch("/api/messages/" + id, { headers: ownerHeaders, cache: "no-store" });
+      if (!response.ok) throw new Error("Message unavailable");
+      const detail = await response.json();
+      const summary = detail.summary;
+      path = "/api/send";
+      body = {
+        client_op_id: operation,
+        account_id: summary.account_id,
+        to: detail.reply_to?.length ? detail.reply_to : [summary.from],
+        cc: [],
+        bcc: [],
+        subject: /^re:/i.test(summary.subject) ? summary.subject : "Re: " + summary.subject,
+        text,
+        reply_to_id: id,
+        attachments: [],
+      };
+    }
+    const result = await fetch(path, {
+      method: "POST",
+      headers: { ...ownerHeaders, "Content-Type": "application/json", "X-WireShock": "1" },
+      credentials: "same-origin",
+      body: JSON.stringify(body),
+    });
+    if (!result.ok) throw new Error("Mail action failed");
+    notification.close();
+  } catch (_) {
+    await self.registration.showNotification(
+      action === "reply" ? "Reply wasn’t sent" : "Mail action couldn’t be completed",
+      { body: "Open WireShock to try again.", icon: ICON, badge: BADGE, data: { url: raw } },
+    );
+  }
+}
 
 async function openOrFocus(raw) {
   let url;

@@ -856,6 +856,49 @@ fn SignatureEditorCard(acc_id: AccountId) -> impl IntoView {
 }
 
 #[component]
+fn NotificationActionPicker() -> impl IntoView {
+    let Some(owner) = app().user.get_untracked().map(|user| user.id) else {
+        return ().into_any();
+    };
+    let owner = StoredValue::new(owner);
+    let pair = RwSignal::new("reply,archive".to_string());
+    let busy = RwSignal::new(true);
+    let app = app();
+    spawn_local(async move {
+        if let Ok(value) = js::notification_action_pair(&owner.get_value()).await {
+            if let Some(value) = value.as_string() {
+                pair.set(value);
+            }
+        }
+        busy.set(false);
+    });
+    view! {
+        <label class="set-row account-notification-row">
+            <div class="set-text">
+                <span class="set-label">"Notification actions"</span>
+                <p>"Choose which two actions appear on mail notifications on this device."</p>
+            </div>
+            <select prop:value=move || pair.get() disabled=move || busy.get()
+                on:change=move |event| {
+                    let value = event_target_value(&event);
+                    busy.set(true);
+                    spawn_local(async move {
+                        match js::set_notification_action_pair(&owner.get_value(), &value).await {
+                            Ok(_) => pair.set(value),
+                            Err(_) => app.toast_err("Couldn’t save notification actions."),
+                        }
+                        busy.set(false);
+                    });
+                }>
+                <option value="reply,archive">"Reply and Archive"</option>
+                <option value="reply,mark_read">"Reply and Mark as read"</option>
+                <option value="archive,mark_read">"Archive and Mark as read"</option>
+            </select>
+        </label>
+    }.into_any()
+}
+
+#[component]
 fn NotificationsSection() -> impl IntoView {
     let app = app();
     let perm = RwSignal::new(if js::push_supported() { js::notif_permission() } else { "unsupported".into() });
@@ -914,18 +957,27 @@ fn NotificationsSection() -> impl IntoView {
                                 let _ = js::local_notify("WireShock", "Notifications are working. New mail will show up like this.", "/#/all").await;
                                 return;
                             }
+                            if let Err(error) = super::onboarding::register_push().await {
+                                subscribed.set(false);
+                                app.toast_err(error);
+                                return;
+                            }
                             let Some(endpoint) = js::push_endpoint().await.ok().and_then(|v| v.as_string()) else {
                                 subscribed.set(false);
                                 app.toast_err("Turn on notifications on this device before testing.");
                                 return;
                             };
                             match api::post::<_, OkResponse>("/api/push/test", &serde_json::json!({ "endpoint": endpoint })).await {
-                                Ok(_) => app.toast("Test sent — it should arrive in a few seconds."),
+                                Ok(_) => {
+                                    subscribed.set(true);
+                                    app.toast("Test sent. Waiting for this browser to receive it.");
+                                }
                                 Err(e) => app.toast_err(e.message()),
                             }
                         });
                     }>{icon("bell")}"Send test notification"</button>
                 </div>
+                {js::push_supported().then(|| view! { <NotificationActionPicker /> })}
             </div>
                 }.into_any()
             }}
