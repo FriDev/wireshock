@@ -211,6 +211,24 @@ mod tests {
     }
 
     #[test]
+    fn restores_snooze_columns_for_version_six_workspace_databases() {
+        use std::rc::Rc;
+        use wireshock_backend::tenant::{schema, store::Store};
+
+        let store = Store::new(Rc::new(TenantDb(Connection::open_in_memory().unwrap())));
+        schema::migrate(&store).unwrap();
+        store.exec("DROP INDEX messages_snoozed_until", vec![]).unwrap();
+        store.exec("ALTER TABLE messages DROP COLUMN snoozed_until", vec![]).unwrap();
+        store.exec("ALTER TABLE messages DROP COLUMN resurfaced_at", vec![]).unwrap();
+        store.meta_set("schema_version", "6").unwrap();
+
+        schema::migrate(&store).unwrap();
+
+        assert_eq!(store.next_snooze_at().unwrap(), None);
+        store.count("SELECT COUNT(resurfaced_at) AS n FROM messages", vec![]).unwrap();
+    }
+
+    #[test]
     fn inbox_snoozes_survive_migration_and_release_into_paginated_changes() {
         use std::rc::Rc;
         use wireshock_backend::tenant::{schema, store::Store};

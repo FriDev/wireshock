@@ -174,7 +174,8 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
             p![],
         )?;
     }
-    if current < 5 {
+    // Local tag builds reached version 6 before the snooze migration was merged.
+    {
         for column in ["snoozed_until", "resurfaced_at"] {
             if store.count(&format!("SELECT COUNT({column}) AS n FROM messages WHERE 0"), p![]).is_err() {
                 store.exec(&format!("ALTER TABLE messages ADD COLUMN {column} INTEGER"), p![])?;
