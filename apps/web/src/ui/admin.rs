@@ -1,5 +1,5 @@
 //! Settings → Plan & usage (every user) and Administration (admins only):
-//! users list and signup invites.
+//! operational metrics, user directory and signup invites.
 use super::icon;
 use crate::api::{self, enc};
 use crate::js;
@@ -196,17 +196,20 @@ pub fn AdminSection() -> impl IntoView {
     let users = RwSignal::new(None::<Result<Vec<AdminUser>, String>>);
     let invites = RwSignal::new(None::<Result<Vec<Invite>, String>>);
     let fresh = RwSignal::new(None::<String>);
-    let load = move || {
+    let load_users = move || {
         users.set(None);
-        invites.set(None);
         spawn_local(async move {
             users.try_set(Some(api::get::<Vec<AdminUser>>("/api/admin/users").await.map_err(|e| e.message())));
         });
+    };
+    let load_invites = move || {
+        invites.set(None);
         spawn_local(async move {
             invites.try_set(Some(api::get::<Vec<Invite>>("/api/admin/invites").await.map_err(|e| e.message())));
         });
     };
-    load();
+    load_users();
+    load_invites();
 
     let note = RwSignal::new(String::new());
     let email = RwSignal::new(String::new());
@@ -250,74 +253,223 @@ pub fn AdminSection() -> impl IntoView {
         });
     };
 
-    let policy = move || match app.server_info.with(|i| i.as_ref().map(|i| i.signups.clone())).as_deref() {
-        Some("open") => "Open: anyone who can reach this server can create an account.",
-        Some("closed") => "Closed: no new accounts can be created.",
-        _ => "Invite only: new people need an invite from an administrator.",
+    let load_state = Memo::new(move |_| users.with(|state| match state {
+        None => None,
+        Some(Err(err)) => Some(Err(err.clone())),
+        Some(Ok(_)) => Some(Ok(())),
+    }));
+    let signup_policy = move || match app.server_info.with(|i| i.as_ref().map(|i| i.signups.clone())).as_deref() {
+        Some("open") => "Open signups",
+        Some("closed") => "Signups closed",
+        Some("invite") => "Invite-only signups",
+        _ => "Signups",
     };
 
     view! {
-        <section class="set-section">
-            <h2 tabindex="-1">"Administration"</h2>
-            <p class="set-intro">{policy}" The policy is set by the server's configuration ("<code>"signups"</code>")."</p>
+        <section class="set-section admin-dashboard">
+            <header class="admin-heading">
+                <div>
+                    <h2 tabindex="-1">"Administration"</h2>
+                    <p>"User growth and account activity for this WireShock instance."</p>
+                </div>
+                <span class="plan-badge">{signup_policy}</span>
+            </header>
 
-            <h3>"Invite someone"</h3>
-            <div class="set-card">
-                <form class="invite-form" on:submit=create novalidate>
-                    <label class="field"><span>"Note "<em class="muted">"(optional)"</em></span>
-                        <input type="text" placeholder="For Sam" prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) /></label>
-                    <label class="field"><span>"Only for email "<em class="muted">"(optional)"</em></span>
-                        <input type="email" inputmode="email" placeholder="sam@example.com" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
-                    <label class="field"><span>"Expires"</span>
-                        <select prop:value=move || days.get() on:change=move |ev| days.set(event_target_value(&ev))>
-                            <option value="1">"In 1 day"</option>
-                            <option value="7">"In 7 days"</option>
-                            <option value="30">"In 30 days"</option>
-                            <option value="0">"Never"</option>
-                        </select></label>
-                    <button class="btn primary" type="submit" disabled=move || busy.get()>{icon("user-plus")}{move || if busy.get() { "Creating invite…" } else { "Create invite link" }}</button>
-                </form>
-            </div>
+            {move || match load_state.get() {
+                None => view! { <div class="set-card set-row" role="status"><super::ai_reply::FlowLoading label="Loading administration…" /></div> }.into_any(),
+                Some(Err(err)) => view! {
+                    <div class="set-card set-row"><p role="alert">{err}</p><button type="button" class="btn" on:click=move |_| load_users()>"Try again"</button></div>
+                }.into_any(),
+                Some(Ok(())) => view! { <AdminOverview users /><UserDirectory users /> }.into_any(),
+            }}
 
-            <h3>"Invites"</h3>
-            <div class="set-card">
-                {move || match invites.get() {
-                    None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading invites…" /></p></div> }.into_any(),
-                    Some(Err(e)) => view! { <div class="set-row"><p role="alert">{e}</p><button type="button" class="btn sm" on:click=move |_| load()>"Try again"</button></div> }.into_any(),
-                    Some(Ok(list)) if list.is_empty() => view! { <div class="set-row"><p class="muted">"No invites yet. Create one above and send the link to the person you're inviting."</p></div> }.into_any(),
-                    Some(Ok(list)) => list.into_iter().map(|inv| view! { <InviteRow inv fresh invites /> }).collect_view().into_any(),
-                }}
-            </div>
+            <details class="set-card admin-invites">
+                <summary>"Signup invites"</summary>
+                <div class="admin-invite-body">
+                    <div class="set-card">
+                        <form class="invite-form" on:submit=create novalidate>
+                            <label class="field"><span>"Note "<em class="muted">"(optional)"</em></span>
+                                <input type="text" placeholder="For Sam" prop:value=move || note.get() on:input=move |ev| note.set(event_target_value(&ev)) /></label>
+                            <label class="field"><span>"Only for email "<em class="muted">"(optional)"</em></span>
+                                <input type="email" inputmode="email" placeholder="sam@example.com" prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
+                            <label class="field"><span>"Expires"</span>
+                                <select prop:value=move || days.get() on:change=move |ev| days.set(event_target_value(&ev))>
+                                    <option value="1">"In 1 day"</option>
+                                    <option value="7">"In 7 days"</option>
+                                    <option value="30">"In 30 days"</option>
+                                    <option value="0">"Never"</option>
+                                </select></label>
+                            <button class="btn primary" type="submit" disabled=move || busy.get()>{icon("user-plus")}{move || if busy.get() { "Creating invite…" } else { "Create invite link" }}</button>
+                        </form>
+                    </div>
 
-            <h3>"Users"</h3>
-            <div class="set-card">
-                {move || match users.get() {
-                    None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading users…" /></p></div> }.into_any(),
-                    Some(Err(e)) => view! { <div class="set-row"><p role="alert">{e}</p><button type="button" class="btn sm" on:click=move |_| load()>"Try again"</button></div> }.into_any(),
-                    Some(Ok(list)) if list.is_empty() => view! { <div class="set-row"><p class="muted">"No users found."</p></div> }.into_any(),
-                    Some(Ok(list)) => list.into_iter().map(|u| {
-                        let meta = format!(
-                            "Joined {}{} · {} passkey{}",
-                            js::fmt_date(u.created_at as f64, true),
-                            u.last_seen_at.map(|t| format!(" · active {}", short_time(t))).unwrap_or_default(),
-                            u.passkeys,
-                            if u.passkeys == 1 { "" } else { "s" }
-                        );
-                        let addr = Address { name: u.name.clone(), email: u.email.clone() };
-                        view! {
-                            <div class="set-row user-row">
-                                <super::Avatar addr size=32 />
-                                <div class="set-text">
-                                    <span class="set-label">{u.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| u.email.clone())}
-                                        {u.is_admin.then(|| view! { <span class="role-chip">"Admin"</span> })}</span>
-                                    <p>{u.email.clone()}" · "{meta}</p>
-                                </div>
-                                <PlanSelect id=u.id.clone() plan=u.plan users />
+                    <h3>"Invites"</h3>
+                    <div class="set-card">
+                        {move || match invites.get() {
+                            None => view! { <div class="set-row"><p role="status"><super::ai_reply::FlowLoading label="Loading invites…" /></p></div> }.into_any(),
+                            Some(Err(e)) => view! { <div class="set-row"><p role="alert">{e}</p><button type="button" class="btn sm" on:click=move |_| load_invites()>"Try again"</button></div> }.into_any(),
+                            Some(Ok(list)) if list.is_empty() => view! { <div class="set-row"><p class="muted">"No invites yet. Create one above and send the link to the person you're inviting."</p></div> }.into_any(),
+                            Some(Ok(list)) => list.into_iter().map(|inv| view! { <InviteRow inv fresh invites /> }).collect_view().into_any(),
+                        }}
+                    </div>
+
+                </div>
+            </details>
+        </section>
+    }
+}
+
+const DAY_MS: i64 = 86_400_000;
+const SIGNUP_DAYS: usize = 30;
+const USERS_PER_PAGE: usize = 20;
+
+fn utc_day_label(timestamp: i64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(timestamp as f64));
+    format!("{} {}", MONTHS[date.get_utc_month() as usize], date.get_utc_date())
+}
+
+#[component]
+fn AdminOverview(users: RwSignal<Option<Result<Vec<AdminUser>, String>>>) -> impl IntoView {
+    move || {
+        let now = js::now() as i64;
+        let first_day = now.div_euclid(DAY_MS) - (SIGNUP_DAYS as i64 - 1);
+        let mut signups = [0usize; SIGNUP_DAYS];
+        let (total, active, paid) = users.with(|state| {
+            let Some(Ok(list)) = state else { return (0, 0, 0) };
+            let mut active = 0;
+            let mut paid = 0;
+            for user in list {
+                let day = user.created_at.div_euclid(DAY_MS) - first_day;
+                if let Ok(index) = usize::try_from(day) {
+                    if let Some(count) = signups.get_mut(index) { *count += 1; }
+                }
+                active += usize::from(user.last_seen_at.is_some_and(|seen| seen >= now - 7 * DAY_MS));
+                paid += usize::from(user.paid_accounts > 0);
+            }
+            (list.len(), active, paid)
+        });
+        let recent = signups.iter().sum::<usize>();
+        let peak = signups.iter().copied().max().unwrap_or(0);
+        let date_range = format!("{} – {} · UTC", utc_day_label(first_day * DAY_MS), utc_day_label(now));
+        view! {
+            <dl class="set-card admin-metrics">
+                <div><dt>"Total users"</dt><dd>{total}</dd><dd class="admin-metric-note">"Registered accounts"</dd></div>
+                <div><dt>"New signups"</dt><dd>{recent}</dd><dd class="admin-metric-note">"Last 30 calendar days"</dd></div>
+                <div><dt>"Recently active"</dt><dd>{active}</dd><dd class="admin-metric-note">"Session seen in the last 7 days"</dd></div>
+                <div><dt>"Paid users"</dt><dd>{paid}</dd><dd class="admin-metric-note">"Accounts with a paid subscription"</dd></div>
+            </dl>
+            <section class="set-card admin-signups" aria-labelledby="admin-signups-title">
+                <div class="admin-section-heading">
+                    <h3 id="admin-signups-title">"Daily signups"</h3>
+                    <span>{date_range}</span>
+                </div>
+                {if peak == 0 {
+                    view! { <p class="admin-empty">"No signups in this period."</p> }.into_any()
+                } else {
+                    view! {
+                        <div class="admin-chart">
+                            <span class="admin-chart-scale" aria-hidden="true"><span>{peak}</span><span>"0"</span></span>
+                            <div class="admin-chart-bars" role="list" aria-label="Signups by day">
+                                {signups.into_iter().enumerate().map(|(index, count)| {
+                                    let date = utc_day_label((first_day + index as i64) * DAY_MS);
+                                    let label = format!("{date}: {count} signups");
+                                    view! {
+                                        <div role="listitem" aria-label=label.clone() title=label>
+                                            <span style=format!("height: {}%", 100.0 * count as f64 / peak as f64)></span>
+                                        </div>
+                                    }
+                                }).collect_view()}
                             </div>
-                        }
-                    }).collect_view().into_any(),
+                        </div>
+                        <div class="admin-chart-dates" aria-hidden="true">
+                            <span>{utc_day_label(first_day * DAY_MS)}</span>
+                            <span>{utc_day_label((first_day + 14) * DAY_MS)}</span>
+                            <span>{utc_day_label(now)}</span>
+                        </div>
+                    }.into_any()
                 }}
+            </section>
+        }
+    }
+}
+
+#[component]
+fn UserDirectory(users: RwSignal<Option<Result<Vec<AdminUser>, String>>>) -> impl IntoView {
+    let search = RwSignal::new(String::new());
+    let page = RwSignal::new(0usize);
+    view! {
+        <section class="set-card admin-directory" aria-labelledby="admin-users-title">
+            <div class="admin-section-heading">
+                <h3 id="admin-users-title">"User directory"</h3>
+                <input class="admin-search" type="search" aria-label="Search users by name or email"
+                    placeholder="Search by name or email" on:input=move |ev| {
+                        page.set(0);
+                        search.set(event_target_value(&ev));
+                    } />
             </div>
+            {move || {
+                let query = search.get().trim().to_lowercase();
+                let current = page.get();
+                let (total, entries) = users.with(|state| {
+                    let Some(Ok(list)) = state else { return (0, Vec::new()) };
+                    let mut total = 0;
+                    let mut entries = Vec::new();
+                    for user in list.iter().filter(|u| query.is_empty() || u.email.to_lowercase().contains(&query)
+                        || u.name.as_ref().is_some_and(|name| name.to_lowercase().contains(&query))) {
+                        if (current * USERS_PER_PAGE..(current + 1) * USERS_PER_PAGE).contains(&total) {
+                            entries.push(user.clone());
+                        }
+                        total += 1;
+                    }
+                    (total, entries)
+                });
+                let shown = entries.len();
+                view! {
+                    {if entries.is_empty() {
+                        view! { <p class="admin-empty">{if query.is_empty() { "No users yet." } else { "No users match your search." }}</p> }.into_any()
+                    } else {
+                        view! {
+                            <ul class="admin-users">
+                                {entries.into_iter().map(|u| {
+                                    let name = u.name.as_deref().filter(|n| !n.trim().is_empty());
+                                    let addr = Address { name: u.name.clone(), email: u.email.clone() };
+                                    let joined = js::fmt_date(u.created_at as f64, true);
+                                    let seen = u.last_seen_at.map(|t| format!("Seen {}", short_time(t)));
+                                    view! {
+                                        <li class="set-row user-row">
+                                            <super::Avatar addr size=36 />
+                                            <div class="set-text">
+                                                <span class="set-label">{name.unwrap_or(&u.email).to_string()}
+                                                    {u.is_admin.then(|| view! { <span class="role-chip">"Admin"</span> })}</span>
+                                                {name.is_some().then(|| view! { <p>{u.email.clone()}</p> })}
+                                                <p class="admin-user-meta">
+                                                    <span>{format!("Joined {joined}")}</span>
+                                                    {seen.map(|seen| view! { <span>{seen}</span> })}
+                                                    <span>{format!("{} passkey{}", u.passkeys, if u.passkeys == 1 { "" } else { "s" })}</span>
+                                                    {(u.paid_accounts > 0).then(|| view! { <span>"Paid"</span> })}
+                                                </p>
+                                            </div>
+                                            <PlanSelect id=u.id plan=u.plan users />
+                                        </li>
+                                    }
+                                }).collect_view()}
+                            </ul>
+                        }.into_any()
+                    }}
+                    <footer class="admin-directory-footer">
+                        <span role="status">{if total == 0 { "0 users".into() } else {
+                            format!("{}–{} of {total}", current * USERS_PER_PAGE + 1, current * USERS_PER_PAGE + shown)
+                        }}</span>
+                        {(total > USERS_PER_PAGE).then(|| view! {
+                            <div>
+                                <button type="button" class="btn sm" disabled=current == 0 on:click=move |_| page.set(current.saturating_sub(1))>"Previous"</button>
+                                <button type="button" class="btn sm" disabled={(current + 1) * USERS_PER_PAGE >= total} on:click=move |_| page.set(current + 1)>"Next"</button>
+                            </div>
+                        })}
+                    </footer>
+                }
+            }}
         </section>
     }
 }
@@ -396,7 +548,7 @@ fn PlanSelect(id: String, plan: Plan, users: RwSignal<Option<Result<Vec<AdminUse
     let selected = RwSignal::new(plan);
     let saving = RwSignal::new(false);
     view! {
-        <select class="plan-select" aria-label="Plan" aria-busy=move || saving.get().to_string()
+        <select class="plan-select" aria-label="Assigned plan" aria-busy=move || saving.get().to_string()
             prop:value=move || key(selected.get()) disabled=move || saving.get() on:change=move |ev| {
             if saving.get_untracked() { return; }
             let p = if event_target_value(&ev) == "pro" { Plan::Pro } else { Plan::Free };
@@ -406,7 +558,7 @@ fn PlanSelect(id: String, plan: Plan, users: RwSignal<Option<Result<Vec<AdminUse
             spawn_local(async move {
                 match api::send::<_, AdminUser>("PATCH", &format!("/api/admin/users/{}", enc(&id)), &UpdateUser { plan: Some(p) }).await {
                     Ok(u) => {
-                        users.update(|l| if let Some(Ok(l)) = l { if let Some(x) = l.iter_mut().find(|x| x.id == u.id) { *x = u; } });
+                        users.try_update(|l| if let Some(Ok(l)) = l { if let Some(x) = l.iter_mut().find(|x| x.id == u.id) { *x = u; } });
                         app.toast_ok(format!("Plan changed to {}", plan_label(p)));
                         if app.user.with_untracked(|me| me.as_ref().is_some_and(|me| me.id == id)) {
                             spawn_local(sync::refresh_usage(app));
