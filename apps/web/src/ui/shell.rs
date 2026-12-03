@@ -41,7 +41,7 @@ fn theme_effect(app: App) {
         if let Ok(list) = doc.query_selector_all("meta[name=theme-color]") {
             for i in 0..list.length() {
                 if let Some(el) = list.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) {
-                    let _ = el.set_attribute("content", if dark { "#060B16" } else { "#E7EFFC" });
+                    let _ = el.set_attribute("content", if dark { "#101C2E" } else { "#E7EFFC" });
                     let _ = el.remove_attribute("media");
                 }
             }

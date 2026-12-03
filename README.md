@@ -49,8 +49,9 @@ Enter a domain for automatic HTTPS or press Enter for a localhost install. Open 
 
 ## Android
 
-The Android APK wraps the live WireShock app and provides native mail
-notifications with Reply, Mark as read, and Archive. It supports hosted and
+The Android APK opens the live WireShock app in a Trusted Web Activity and
+uses its Web Push notifications. Choose two actions from Reply, Mark as read,
+and Archive. It supports hosted and
 self-hosted connections. See the [Android build and server setup](apps/android/README.md).
 
 ## Repository layout

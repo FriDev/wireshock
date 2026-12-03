@@ -86,7 +86,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         let links = env.cfg.android_signing_digest().map(|digest| {
             let fingerprint = digest.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":");
             serde_json::json!({
-                "relation": ["delegate_permission/common.get_login_creds"],
+                "relation": ["delegate_permission/common.get_login_creds", "delegate_permission/common.handle_all_urls"],
                 "target": {
                     "namespace": "android_app",
                     "package_name": "com.wireshock.android",

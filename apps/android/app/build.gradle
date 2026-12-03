@@ -1,12 +1,12 @@
 plugins {
-    id 'com.android.application' version '8.9.2'
+    id 'com.android.application' version '8.10.1'
 }
 
 def releaseKeystore = System.getenv('ANDROID_KEYSTORE_FILE')
 
 android {
     namespace 'com.wireshock.android'
-    compileSdk 35
+    compileSdk 36
 
     defaultConfig {
         applicationId 'com.wireshock.android'
@@ -30,9 +30,5 @@ android {
 }
 
 dependencies {
-    implementation 'com.google.firebase:firebase-messaging:24.1.2'
-    implementation 'androidx.work:work-runtime:2.10.1'
-    implementation 'androidx.webkit:webkit:1.14.0'
-    implementation 'androidx.credentials:credentials:1.5.0'
-    implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+    implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.7.4'
 }

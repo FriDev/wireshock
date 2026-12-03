@@ -1,0 +1,13 @@
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/connection_primary_ripple">
+    <item>
+        <selector>
+            <item android:state_enabled="false">
+                <shape><corners android:radius="12dp" /><solid android:color="@color/connection_primary_disabled" /></shape>
+            </item>
+            <item>
+                <shape><corners android:radius="12dp" /><solid android:color="@color/connection_primary_fill" /></shape>
+            </item>
+        </selector>
+    </item>
+</ripple>

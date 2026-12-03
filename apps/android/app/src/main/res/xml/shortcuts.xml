@@ -1,0 +1,7 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="connection" android:enabled="true"
+        android:icon="@drawable/prism" android:shortcutShortLabel="@string/connection">
+        <intent android:action="com.wireshock.android.CONNECTION"
+            android:targetPackage="com.wireshock.android" android:targetClass="com.wireshock.android.MainActivity" />
+    </shortcut>
+</shortcuts>

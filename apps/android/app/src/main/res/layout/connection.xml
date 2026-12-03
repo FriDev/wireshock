@@ -1,0 +1,47 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:fillViewport="true" android:fitsSystemWindows="true"
+    android:clipToPadding="false">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:gravity="center_vertical"
+        android:paddingVertical="32dp" android:paddingHorizontal="@dimen/connection_gutter"
+        android:focusableInTouchMode="true">
+        <ImageView android:layout_width="60dp" android:layout_height="60dp"
+            android:src="@drawable/prism" android:importantForAccessibility="no" />
+        <TextView android:id="@+id/connection_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="24dp" android:text="@string/title"
+            android:textAppearance="?android:attr/textAppearanceLarge" android:textSize="30sp"
+            android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:text="@string/connection_intro"
+            android:textAppearance="?android:attr/textAppearanceMedium" android:textSize="16sp"
+            android:lineSpacingExtra="3dp" />
+        <Button android:id="@+id/hosted" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="24dp" android:minHeight="48dp"
+            android:background="@drawable/connection_primary"
+            android:paddingVertical="12dp" android:paddingHorizontal="16dp"
+            android:textColor="@color/connection_primary_label"
+            android:text="@string/hosted" android:textAllCaps="false" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="28dp" android:labelFor="@id/address"
+            android:text="@string/address" android:textStyle="bold" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" android:text="@string/example_address"
+            android:textAppearance="?android:attr/textAppearanceSmall" />
+        <EditText android:id="@+id/address" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="4dp" android:minHeight="48dp"
+            android:importantForAutofill="no" android:inputType="textUri"
+            android:imeOptions="actionGo" android:singleLine="true" android:textSize="16sp" />
+        <Button android:id="@+id/custom" android:layout_width="match_parent" android:layout_height="wrap_content"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_marginTop="8dp" android:minHeight="48dp"
+            android:textColor="?android:attr/colorAccent" android:text="@string/custom" android:textAllCaps="false" />
+        <ProgressBar android:id="@+id/opening" style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:indeterminate="true"
+            android:importantForAccessibility="no" android:visibility="gone" />
+        <TextView android:id="@+id/error" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="8dp" android:accessibilityLiveRegion="polite"
+            android:textSize="14sp" android:visibility="gone" />
+    </LinearLayout>
+</ScrollView>

@@ -1,0 +1,3 @@
+<resources>
+    <dimen name="connection_gutter">24dp</dimen>
+</resources>

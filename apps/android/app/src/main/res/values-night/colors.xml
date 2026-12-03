@@ -1,0 +1,7 @@
+<resources>
+    <color name="connection_primary_fill">#7DD3FC</color>
+    <color name="connection_primary_text">#101C2E</color>
+    <color name="connection_primary_ripple">#40101C2E</color>
+    <color name="connection_primary_disabled">#29445F</color>
+    <color name="connection_primary_disabled_label">#B4C9E3</color>
+</resources>

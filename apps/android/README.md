@@ -1,35 +1,28 @@
 # WireShock for Android
 
-The Android app opens the live WireShock web app. On first launch, choose
-WireShock or enter the HTTPS origin of a self-hosted WireShock server.
-Use the sign-in methods the server has enabled. For email sign-in, enter the
-six-digit code in the app. Passkeys require the server setup below.
+The APK opens the live WireShock PWA as a Trusted Web Activity in a compatible
+Android browser. Select hosted WireShock or enter the HTTPS address of a
+self-hosted server. To switch servers later, long-press the WireShock launcher
+icon and choose **Connection**. The app remembers your server, and backing out
+of the browser returns you to Android.
 
-Android displays mail notifications with **Reply**, **Mark as read**, and
-**Archive**. They share the current WireShock session and respect each mailbox's
-notification preferences. The connection screen shows mailbox and unread counts
-and links to Android's notification settings.
+Sign in using the methods your server offers. The APK uses the browser's
+WireShock session and existing Web Push subscriptions. Upgrading from the old
+Android wrapper can require signing in again and enabling Web Push once under
+**Settings → Notifications**.
 
-When live notifications are configured, WireShock sends a high-priority Android
-push as soon as it detects mail, from the same server event that sends PWA
-notifications. Each installation gets encrypted data and can show the message
-and its actions as soon as the push arrives. Connection → Send a test
-notification exercises that delivery path.
+Use **Notification actions** in that section to choose any pair of **Reply**,
+**Archive**, and **Mark as read** on this device. Chromium on Android can show
+two actions. Inline replies depend on browser support. Where text input is
+unavailable, tapping Reply opens the message. Use **Send test notification**
+to check that the browser delivers a push notification.
 
-WireShock also checks for new mail while open and schedules fallback background
-checks. Android schedules background work at intervals of at least 15 minutes
-and may delay checks while idle. Reopen the app after force-stopping it.
-Notification actions queued offline run when connectivity returns and the same
-account is still signed in.
-
-The web app is loaded live and its service worker checks for updates. Current
-WireShock servers apply the new web build automatically when the inbox is idle.
-An open composer, settings screen, or pending outbox defers the reload. Native
-notification checks use the API independently of the web build.
+Notification timing starts when the server detects the new message. The
+mail provider's sync or push configuration determines that detection time.
 
 ## Build and release
 
-With JDK 17, Gradle 8.11.1 and Android SDK platform 35 installed:
+With JDK 17, Gradle 8.11.1 and Android SDK platform 36 installed:
 
 ```sh
 cd apps/android
@@ -37,53 +30,29 @@ gradle :app:assembleDebug :app:lintDebug
 ```
 
 The **Android APK** workflow builds a debug APK for pull requests and manual
-runs. A `v*` tag builds a release APK and attaches it, its SHA-256 checksum, and
-its signing certificate fingerprint to the corresponding GitHub release.
+runs. A `v*` tag builds a release APK and attaches it, its SHA-256 checksum,
+and its signing certificate fingerprint to the corresponding GitHub release.
 
 Set `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
 and `ANDROID_KEY_PASSWORD` in the repository's release secrets. Keep the same
-signing key across APK releases so Android can install upgrades in place.
+signing key across releases so Android can install upgrades in place.
 
-## Enable passkeys for the APK
+## Verify a WireShock server
 
-Set `ANDROID_SIGNING_SHA256` on the hosted server or
-`WIRESHOCK_ANDROID_SIGNING_SHA256` on a self-hosted server to the deployed APK's
-signing certificate SHA-256 fingerprint from `apksigner verify --print-certs`
-(the certificate digest, distinct from the APK file checksum). This configures
-both WebAuthn origin verification and `/.well-known/assetlinks.json`. The
-association must be served on the WebAuthn relying party domain over HTTPS. If
-your relying party ID uses a parent domain, serve the same association on that
-domain too. Self-hosted servers need the association to support passkey sign-in
-in the APK. Install a current Android System WebView for passkey support.
+Set `ANDROID_SIGNING_SHA256` on hosted WireShock or
+`WIRESHOCK_ANDROID_SIGNING_SHA256` on a self-hosted server to the APK's signing
+certificate digest from `apksigner verify --print-certs`. The server publishes
+`/.well-known/assetlinks.json` with the `delegate_permission/common.handle_all_urls`
+relation. Use the digest of the exact installed build. Debug and release
+certificates have different fingerprints.
 
-The app supports email codes, passkeys, and Google sign-in when the selected
-server offers them. Google opens in the system browser. After authenticating,
-tap **Return to WireShock** to finish sign-in in the app. WireShock's Android
-OAuth endpoints issue a short-lived authorization code bound to the app's PKCE
-challenge. The app exchanges the code for its own WireShock session. Google's
-existing WireShock callback and client credentials are used on the server.
+A compatible browser verifies that association before it opens the URL
+fullscreen and delegates notifications to the APK. A server with an unverified
+association opens with the browser's toolbar and uses browser-managed push. For
+a server-specific fullscreen build, also add your domain to the APK's
+`asset_statements` in `app/src/main/res/values/strings.xml`.
 
-Open **Settings → Android connection** in WireShock or long-press its launcher
-icon and choose **Connection** to switch servers or manage notifications.
+The browser-backed app uses WireShock's existing VAPID/Web Push setup. Native
+Android push configuration applies to older WebView builds.
 
-[Android WebView passkey setup](https://developer.android.com/identity/sign-in/credential-manager-webview)
-
-## Enable live Android push
-
-Enable the Firebase Cloud Messaging API in a Firebase project. Add an Android
-app with package name `com.wireshock.android`. Set these variables on the
-hosted server. Prefix each name with `WIRESHOCK_` on a self-hosted server.
-
-| Variable | Value |
-| --- | --- |
-| `ANDROID_FCM_APP_ID` | The Android app's Firebase App ID |
-| `ANDROID_FCM_API_KEY` | The Android app's API key |
-| `ANDROID_FCM_SERVICE_ACCOUNT_JSON` | Secret. Service-account JSON with permission to send FCM messages in the project |
-
-Each self-hosted server can use its own Firebase project with the same APK.
-The client obtains public app configuration from the selected server after
-sign-in. The service-account key stays on the server. Android devices need
-Google Play services for FCM. Delivery timing follows the server's mail
-detection cadence and the device's connectivity.
-
-[FCM HTTP v1 setup](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+[Trusted Web Activity integration guide](https://developer.chrome.com/docs/android/trusted-web-activity/integration-guide/)

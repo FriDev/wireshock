@@ -1,0 +1,13 @@
+<resources>
+    <string name="connection">Connection</string>
+    <string name="title">Open WireShock</string>
+    <string name="connection_intro">Choose WireShock or enter the HTTPS address of your self-hosted server.</string>
+    <string name="hosted">Continue to WireShock</string>
+    <string name="address">Self-hosted server URL</string>
+    <string name="example_address">https://mail.example.org</string>
+    <string name="custom">Open self-hosted server</string>
+    <string name="opening">Opening WireShock…</string>
+    <string name="invalid_address">Enter the HTTPS address of your WireShock server.</string>
+    <string name="browser_unavailable">Install a browser to open WireShock.</string>
+    <string name="asset_statements" translatable="false">[{\"relation\":[\"delegate_permission/common.handle_all_urls\"],\"target\":{\"namespace\":\"web\",\"site\":\"https://app.wireshock.com\"}}]</string>
+</resources>
