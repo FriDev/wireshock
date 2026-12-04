@@ -53,13 +53,15 @@
   --shadow-lg: 0 24px 60px rgba(15, 34, 72, 0.16), 0 6px 16px rgba(15, 34, 72, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   --shadow-island: 0 18px 44px rgba(15, 34, 72, 0.09), 0 2px 8px rgba(15, 34, 72, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.95);
 
-  --r-sm: 9px;
-  --r: 11px;
-  --r-lg: 16px;
-  --r-island: 20px;
+  --r-sm: 4px;
+  --r: 4px;
+  --r-lg: 6px;
+  --r-island: 6px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable", "Segoe UI", Inter, Roboto, "Helvetica Neue", sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
   --row-h: 92px;
+  --bundle-h: 44px;
+  --section-h: 28px;
   --head-h: 48px;
   --side-w: 248px;
   --list-w: 392px;
@@ -149,6 +151,7 @@
 
 [data-density="compact"] {
   --row-h: 64px;
+  --bundle-h: 38px;
 }
 
 *,
@@ -889,8 +892,12 @@ textarea:focus {
   position: relative;
 }
 .list-head {
-  padding: calc(14px + var(--sat)) 16px 10px 20px;
+  padding: calc(13px + var(--sat)) 16px 0 16px;
+  border-bottom: 1px solid var(--border);
   flex: none;
+}
+.list-head:not(:has(.filter-bar)) {
+  padding-bottom: 10px;
 }
 .list-head-row {
   display: flex;
@@ -1180,7 +1187,9 @@ textarea:focus {
   place-items: center;
   width: 22px;
   height: 22px;
-  border-radius: 7px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--muted);
 }
 .sec-ic .i {
   width: 14px;
@@ -3709,7 +3718,13 @@ textarea:focus {
     }
   }
   .list-head {
-    padding: calc(8px + var(--sat)) 10px 8px 6px;
+    padding: calc(8px + var(--sat)) 10px 0 6px;
+  }
+  .list-head:not(:has(.filter-bar)) {
+    padding-bottom: 8px;
+  }
+  .filter-bar {
+    padding-inline: 10px;
   }
   .list-title h1 {
     font-size: 20px;
@@ -4153,9 +4168,9 @@ textarea {
   box-shadow: var(--shadow-sm);
 }
 
-/* Squircle avatars & glowing optical account dots */
+/* Crisp micro-radius avatars & glowing optical account dots */
 .avatar {
-  border-radius: 11px;
+  border-radius: 4px;
 }
 .dot {
   box-shadow: 0 0 8px color-mix(in srgb, var(--c) 55%, transparent);
@@ -4163,11 +4178,11 @@ textarea {
 
 /* Sidebar polish */
 .brand-logo {
-  border-radius: 8px;
+  border-radius: 4px;
   box-shadow: 0 4px 12px rgba(29, 107, 243, 0.24);
 }
 .nav-item {
-  border-radius: 10px;
+  border-radius: 4px;
   transition: background-color 0.16s var(--ease), color 0.16s var(--ease);
 }
 .nav-item:hover {
@@ -4185,13 +4200,13 @@ textarea {
   font-weight: 700;
 }
 
-/* Search glass pill */
+/* Search field — flat architectural micro-radius */
 .search {
   background: var(--glass-subtle);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 0 8px 0 14px;
-  gap: 10px;
+  border-radius: 4px;
+  padding: 0 8px 0 11px;
+  gap: 8px;
 }
 .search input {
   padding: 0 2px;
@@ -4199,7 +4214,7 @@ textarea {
 .search:focus-within {
   background: var(--glass-strong);
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 /* Saved OAuth client reuse pill in onboarding */
@@ -4279,9 +4294,9 @@ textarea {
   opacity: 1;
 }
 .row::after {
-  left: 72px;
+  left: 0;
   right: 0;
-  opacity: 0.55;
+  opacity: 0.65;
 }
 .row:hover {
   background: var(--accent-softer);
@@ -4334,7 +4349,7 @@ textarea {
 }
 .tmsg {
   border: 1px solid var(--glass-border);
-  border-radius: var(--r-lg);
+  border-radius: 4px;
   background: var(--glass-strong);
   box-shadow: var(--shadow-sm);
 }
@@ -4348,7 +4363,7 @@ textarea {
 }
 .html-wrap.paper {
   background: #ffffff;
-  border-radius: 12px;
+  border-radius: 4px;
   padding: 12px;
   box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
 }
@@ -4495,12 +4510,12 @@ textarea {
   background: color-mix(in srgb, var(--spark-gold) 20%, transparent);
 }
 
-/* Quick filter strip below search */
+/* Architectural underline filter tabs flush with list-head hairline */
 .filter-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 10px;
+  gap: 18px;
+  margin-top: 8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -4508,27 +4523,44 @@ textarea {
   display: none;
 }
 .filter-pill {
+  position: relative;
   flex: none;
-  height: 27px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--glass-subtle);
+  height: auto;
+  padding: 6px 0 9px;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
   color: var(--muted);
   font-size: 12.5px;
-  font-weight: 560;
+  font-weight: 600;
   cursor: pointer;
-  transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
+  transition: color 0.14s var(--ease);
+  touch-action: manipulation;
 }
 .filter-pill:hover {
-  background: var(--glass-strong);
+  background: transparent;
   color: var(--text);
 }
 .filter-pill.on {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-  color: var(--accent-text);
-  font-weight: 620;
+  background: transparent;
+  color: var(--text);
+  font-weight: 650;
+}
+.filter-pill.on::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+}
+@media (max-width: 850px), (pointer: coarse) {
+  .filter-pill {
+    min-height: 40px;
+    display: inline-flex;
+    align-items: center;
+  }
 }
 
 /* Bulk selection toolbar */
@@ -4537,9 +4569,9 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: 0 12px 8px;
+  margin: 8px 12px;
   padding: 6px 8px 6px 10px;
-  border-radius: 12px;
+  border-radius: 4px;
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
   flex: none;
@@ -4567,7 +4599,7 @@ textarea {
   place-items: center;
   width: 20px;
   height: 20px;
-  border-radius: 6px;
+  border-radius: 3px;
   border: 1.5px solid var(--border-strong);
   background: var(--glass-strong);
   color: transparent;
@@ -4596,7 +4628,7 @@ textarea {
   margin-top: 1px;
   width: 40px;
   height: 40px;
-  border-radius: 11px;
+  border-radius: 4px;
   cursor: pointer;
   display: grid;
   place-items: center;
@@ -4635,30 +4667,76 @@ textarea {
   background: color-mix(in srgb, var(--accent) 13%, transparent);
 }
 
-/* Smart Inbox categories sit inside the virtual list's fixed-height slots. */
+/* Flat Architectural Grid — quiet section dividers & compact edge-to-edge bundle rows */
+.list-section-row {
+  height: var(--section-h);
+}
+.list-section-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 100%;
+  padding: 0 16px;
+  background: color-mix(in srgb, var(--surface-2) 34%, transparent);
+  border-bottom: 1px solid var(--border);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  user-select: none;
+}
+.list-section-label,
+.list-section-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-section-meta {
+  flex: none;
+  opacity: 0.85;
+}
+
 .category-row {
-  padding: 5px 12px;
+  height: var(--bundle-h);
+  padding: 0;
 }
 .category-link {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
   height: 100%;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--glass-subtle);
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--surface-2) 18%, transparent);
   color: var(--text);
   text-decoration: none;
   touch-action: manipulation;
+  transition: background-color 0.12s var(--ease);
+}
+.category-link::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 0.12s var(--ease);
 }
 .category-link:hover {
-  background: var(--glass-strong);
-  border-color: var(--border-strong);
+  background: var(--accent-softer);
 }
 .category-link[aria-current="page"] {
   background: var(--accent-soft);
-  border-color: var(--accent);
+}
+.category-link[aria-current="page"]::before {
+  opacity: 1;
 }
 .category-link:focus-visible {
   outline: 2px solid var(--accent);
@@ -4666,61 +4744,73 @@ textarea {
 }
 .category-link .sec-ic {
   flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
 }
-.category-content {
-  display: grid;
+.category-link .sec-ic .i {
+  width: 13px;
+  height: 13px;
+}
+.category-main {
+  display: flex;
+  align-items: baseline;
   flex: 1;
   min-width: 0;
-  gap: 3px;
+  gap: 6px;
+  overflow: hidden;
 }
-.category-heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.category-name,
-.category-preview {
+.category-name {
+  flex: none;
+  max-width: 52%;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 660;
+  color: var(--text);
 }
-.category-name {
-  font-size: 14px;
-  font-weight: 650;
+.category-sep {
+  flex: none;
+  color: var(--faint);
+  font-size: 11px;
+}
+.category-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 12px;
 }
 .category-count {
   flex: none;
-  border-radius: 999px;
-  padding: 1px 6px;
-  background: var(--glass-strong);
+  border-radius: 3px;
+  padding: 2px 6px;
+  background: var(--surface-2);
   color: var(--muted);
   font-size: 11px;
+  font-weight: 650;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
 .category-link.has-unread .category-count {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
-.category-preview {
-  color: var(--muted);
-  font-size: 12px;
-}
 .category-chevron {
   display: grid;
   flex: none;
   place-items: center;
-  color: var(--muted);
+  color: var(--faint);
 }
 .category-chevron .i {
-  width: 16px;
-  height: 16px;
+  width: 13px;
+  height: 13px;
 }
 
-/* Desktop row hover quick-action pill (no nested backdrop-filter inside scroller) */
+/* Desktop row hover quick-action bar (flat micro-radius, no nested backdrop-filter) */
 .row-hover-actions {
   position: absolute;
   right: 10px;
@@ -4729,8 +4819,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border-radius: 10px;
+  padding: 2px;
+  border-radius: 4px;
   background: var(--raised);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-sm);
@@ -4750,12 +4840,13 @@ textarea {
   transition: opacity 0.13s var(--ease), transform 0.13s var(--ease), visibility 0s linear 0s;
 }
 .category-row .row-hover-actions {
-  right: 20px;
+  right: 12px;
 }
 @media (hover: hover) and (min-width: 1100px) {
   .category-row:has(.row-hover-actions button):is(:hover, :focus-within) .category-link {
-    padding-right: 84px;
+    padding-right: 78px;
   }
+  .category-row:has(.row-hover-actions button):is(:hover, :focus-within) .category-count,
   .category-row:has(.row-hover-actions button):is(:hover, :focus-within) .category-chevron {
     display: none;
   }

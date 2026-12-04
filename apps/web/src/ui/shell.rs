@@ -211,6 +211,7 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     }
                     ctx.active_bundle.set(Some(sec));
                 }
+                ItemKey::Section(_) => {}
             }
         };
         let selected_ids = || -> Vec<MessageId> {

@@ -26,6 +26,7 @@ pub const SEC_NEWS: u64 = 3;
 /// whenever an item above is archived.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ItemKey {
+    Section(u8),
     Bundle(u64),
     Row(MessageId),
 }
@@ -55,6 +56,11 @@ pub struct Row {
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item {
+    Section {
+        id: u8,
+        label: String,
+        meta: String,
+    },
     Bundle {
         sec: u64,
         category: InboxCategory,
@@ -69,6 +75,7 @@ pub enum Item {
 impl Item {
     pub fn item_key(&self) -> ItemKey {
         match self {
+            Item::Section { id, .. } => ItemKey::Section(*id),
             Item::Bundle { sec, .. } => ItemKey::Bundle(*sec),
             Item::Row(r) => ItemKey::Row(r.id),
         }
@@ -152,18 +159,25 @@ impl ListCtx {
         }
     }
 
-    /// Move through the rendered list, including Smart Inbox bundles.
+    /// Move through the rendered list, including Smart Inbox bundles, skipping section headers.
     pub fn adjacent_item(&self, current: Option<ItemKey>, delta: i32) -> Option<ItemKey> {
+        let step: isize = if delta < 0 { -1 } else { 1 };
         self.items.with_untracked(|items| {
             let index = items.iter().position(|item| match (current, item) {
                 (Some(ItemKey::Row(id)), Item::Row(row)) => row.ids.contains(&id) || row.id == id,
                 _ => current == Some(item.item_key()),
             });
-            let next = match index {
-                Some(i) => i.checked_add_signed(delta as isize)?,
-                None => 0,
+            let mut next = match index {
+                Some(i) => i.checked_add_signed(step)?,
+                None => if step < 0 { items.len().checked_sub(1)? } else { 0 },
             };
-            items.get(next).map(Item::item_key)
+            while let Some(item) = items.get(next) {
+                if !matches!(item, Item::Section { .. }) {
+                    return Some(item.item_key());
+                }
+                next = next.checked_add_signed(step)?;
+            }
+            None
         })
     }
 
@@ -617,15 +631,38 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         people.truncate(limit);
     }
 
-    let mut out = Vec::with_capacity(people.len() + 3);
+    let mut built_bundles = Vec::new();
     if let Some(b) = make_bundle(SEC_PINNED, InboxCategory::Pinned, &pinned) {
-        out.push(b);
+        built_bundles.push(b);
     }
     for group in settings.inbox_grouping.bundles() {
         let Some(category) = InboxCategory::from_mail_category(group.category) else { continue };
         let sec = cat_sec(category);
         if let Some(bundle) = make_bundle(sec, category, bundles.get(&sec).map_or(&[], Vec::as_slice)) {
-            out.push(bundle);
+            built_bundles.push(bundle);
+        }
+    }
+
+    let mut out = Vec::with_capacity(people.len() + built_bundles.len() + 2);
+    if !built_bundles.is_empty() {
+        out.push(Item::Section {
+            id: 0,
+            label: format!("Bundles · {}", built_bundles.len()),
+            meta: "Smart Inbox".into(),
+        });
+        out.extend(built_bundles);
+        if !people.is_empty() {
+            let people_unread = people.iter().filter(|r| r.unread).count();
+            let people_label = if people_unread > 0 {
+                format!("People · {people_unread} unread")
+            } else {
+                "People".into()
+            };
+            out.push(Item::Section {
+                id: 1,
+                label: people_label,
+                meta: "Newest".into(),
+            });
         }
     }
     out.extend(people.into_iter().map(Item::Row));
@@ -1311,10 +1348,25 @@ fn VirtualList() -> impl IntoView {
     const REFRESH_THRESHOLD: f64 = 64.0;
     let refreshing = RwSignal::new(false);
 
-    let row_h = Memo::new(move |_| if app.settings.with(|s| s.density == Density::Compact) { 64.0 } else { 92.0 });
     let offsets = Memo::new(move |_| {
-        let height = row_h.get();
-        ctx.items.with(|items| (0..=items.len()).map(|i| i as f64 * height).collect::<Vec<_>>())
+        let compact = app.settings.with(|s| s.density == Density::Compact);
+        let row_h = if compact { 64.0 } else { 92.0 };
+        let bundle_h = if compact { 38.0 } else { 44.0 };
+        let section_h = 28.0;
+        ctx.items.with(|items| {
+            let mut out = Vec::with_capacity(items.len() + 1);
+            let mut y = 0.0;
+            out.push(y);
+            for item in items {
+                y += match item {
+                    Item::Section { .. } => section_h,
+                    Item::Bundle { .. } => bundle_h,
+                    Item::Row(_) => row_h,
+                };
+                out.push(y);
+            }
+            out
+        })
     });
     // Stable item-key → index map (only recomputes when items change, never on scroll).
     let pos_map = Memo::new(move |_| {
@@ -1664,6 +1716,7 @@ fn VirtualList() -> impl IntoView {
                 <div class="vlist" style:height=move || format!("{}px", total.get())>
                     <For each=move || visible_keys.get() key=|k| *k let:k>
                         {match k {
+                            ItemKey::Section(id) => view! { <ListSectionHeader id pos_map offsets /> }.into_any(),
                             ItemKey::Bundle(sec) => view! { <CategoryBundle sec pos_map offsets /> }.into_any(),
                             ItemKey::Row(id) => view! { <MessageRow id pos_map offsets multi_account account_emails open_id /> }.into_any(),
                         }}
@@ -1780,6 +1833,39 @@ fn EmptyState() -> impl IntoView {
 }
 
 #[component]
+fn ListSectionHeader(
+    id: u8,
+    pos_map: Memo<HashMap<ItemKey, usize>>,
+    offsets: Memo<Vec<f64>>,
+) -> impl IntoView {
+    let ctx = expect_context::<ListCtx>();
+    let idx = Memo::new(move |_| pos_map.with(|p| p.get(&ItemKey::Section(id)).copied()));
+    let top = Memo::new(move |_| {
+        idx.get()
+            .and_then(|i| offsets.with(|o| o.get(i).copied()))
+            .unwrap_or(0.0)
+    });
+    let data = Memo::new(move |_| {
+        idx.get().and_then(|i| {
+            ctx.items.with(|it| match it.get(i) {
+                Some(Item::Section { label, meta, .. }) => Some((label.clone(), meta.clone())),
+                _ => None,
+            })
+        })
+    });
+    view! {
+        <div class="row-wrap list-section-row"
+             style:transform=move || format!("translate3d(0,{}px,0)", top.get())
+             role="presentation">
+            <div class="list-section-hdr">
+                <span class="list-section-label">{move || data.with(|d| d.as_ref().map(|x| x.0.clone()).unwrap_or_default())}</span>
+                <span class="list-section-meta">{move || data.with(|d| d.as_ref().map(|x| x.1.clone()).unwrap_or_default())}</span>
+            </div>
+        </div>
+    }
+}
+
+#[component]
 fn CategoryBundle(
     sec: u64,
     pos_map: Memo<HashMap<ItemKey, usize>>,
@@ -1836,27 +1922,40 @@ fn CategoryBundle(
         }
     };
     let has_unread = move || data.with(|d| d.as_ref().is_some_and(|x| x.2 > 0));
+    let count_text = move || {
+        data.with(|d| match d.as_ref() {
+            Some(x) if x.2 > 0 => format!("{} new", x.2),
+            Some(x) => format!("{}", x.1),
+            None => String::new(),
+        })
+    };
+    let aria_label = move || {
+        let name = label();
+        data.with(|d| match d.as_ref() {
+            Some(x) if x.2 > 0 => format!("{name}, {} new", x.2),
+            Some(x) if x.1 == 1 => format!("{name}, 1 message"),
+            Some(x) => format!("{name}, {} messages", x.1),
+            None => name,
+        })
+    };
     view! {
         <div class="row-wrap category-row"
              style:transform=move || format!("translate3d(0,{}px,0)", top.get())
              role="listitem">
             <a class="category-link" class:has-unread=has_unread
+               aria-label=aria_label
                aria-current=move || (ctx.active_bundle.get() == Some(sec)).then_some("page")
                href=move || href.get()>
                 <span class=format!("sec-ic sec-{sec}") aria-hidden="true">{icon(ic)}</span>
-                <span class="category-content">
-                    <span class="category-heading">
-                        <span class="category-name">{label}</span>
-                        <span class="category-count">{move || data.with(|d| match d.as_ref() {
-                            Some(x) if x.2 > 0 => format!("{} new", x.2),
-                            Some(x) if x.1 == 1 => "1 message".to_string(),
-                            Some(x) => format!("{} messages", x.1),
-                            None => String::new(),
-                        })}</span>
-                    </span>
+                <span class="category-main">
+                    <span class="category-name">{label}</span>
                     {move || data.with(|d| d.as_ref().and_then(|x| x.3.clone()))
-                        .map(|preview| view! { <span class="category-preview">{preview}</span> })}
+                        .map(|preview| view! {
+                            <span class="category-sep" aria-hidden="true">"·"</span>
+                            <span class="category-preview">{preview}</span>
+                        })}
                 </span>
+                <span class="category-count" aria-hidden="true">{count_text}</span>
                 <span class="category-chevron" aria-hidden="true">{icon("chevron-right")}</span>
             </a>
             <div class="row-hover-actions" role="group" aria-label=move || format!("{} quick actions", label())>
