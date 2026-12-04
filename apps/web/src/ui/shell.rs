@@ -255,6 +255,51 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     go(item, true);
                 }
             }
+            "ArrowRight" if in_mail && !ev.shift_key() => {
+                let in_tablist = ev.target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|el| el.closest("[role=\"tablist\"]").ok().flatten().is_some());
+                if in_tablist {
+                    handled = false;
+                } else if let Some(sec) = bundle.filter(|sec| ctx.bundle_mailbox(*sec).is_some()) {
+                    go(ItemKey::Bundle(sec), true);
+                    js::focus_el(".scroller");
+                } else if open.is_none() {
+                    if let Some(item) = ctx.adjacent_item(None, 1) {
+                        js::focus_el(".scroller");
+                        go(item, true);
+                    } else {
+                        handled = false;
+                    }
+                } else {
+                    js::focus_el(".reader-scroll");
+                }
+            }
+            "ArrowLeft" if in_mail && !ev.shift_key() => {
+                let in_tablist = ev.target()
+                    .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                    .is_some_and(|el| el.closest("[role=\"tablist\"]").ok().flatten().is_some());
+                if in_tablist {
+                    handled = false;
+                } else if app.reader_fullscreen.get_untracked() {
+                    app.reader_fullscreen.set(false);
+                } else if open.is_some() {
+                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+                    js::focus_el(".scroller");
+                } else if let Some(parent) = mailbox.parent_inbox() {
+                    app.navigate(Route::Mail { mailbox: parent, open: None });
+                    js::focus_el(".scroller");
+                } else if bundle.is_some() {
+                    ctx.active_bundle.set(None);
+                } else if !app.search.get_untracked().is_empty() {
+                    app.clear_search();
+                } else if mailbox != Mailbox::All {
+                    app.navigate(Route::Mail { mailbox: Mailbox::All, open: None });
+                    js::focus_el(".scroller");
+                } else {
+                    handled = false;
+                }
+            }
             "Escape" => {
                 if app.reader_fullscreen.get_untracked() {
                     app.reader_fullscreen.set(false);

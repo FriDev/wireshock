@@ -1134,8 +1134,8 @@ fn SecuritySection() -> impl IntoView {
 pub const SHORTCUTS: [(&str, &str); 21] = [
     ("j / ↓", "Next conversation or category"),
     ("k / ↑", "Previous conversation or category"),
-    ("Enter", "Open conversation or category"),
-    ("Esc", "Exit fullscreen / close / clear selection"),
+    ("→ / Enter", "Enter category or open conversation"),
+    ("← / Esc", "Go back / close conversation"),
     ("e", "Archive"),
     ("#", "Move to Trash"),
     ("!", "Mark as spam"),

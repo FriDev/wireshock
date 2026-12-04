@@ -1655,6 +1655,9 @@ textarea:focus {
   contain: layout style;
   padding: 26px clamp(16px, 4vw, 44px) calc(40px + var(--sab));
 }
+.reader-scroll:focus {
+  outline: none;
+}
 .reader-head,
 .thread,
 .reply-row {

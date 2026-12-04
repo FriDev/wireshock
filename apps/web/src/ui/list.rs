@@ -349,10 +349,19 @@ pub fn new_ctx(app: App) -> ListCtx {
     let items = Memo::new(move |_| computed.with(|c| c.0.clone()));
     let has_more_local = Memo::new(move |_| computed.with(|c| c.1));
     let active_bundle = RwSignal::new(None);
-    Effect::new(move |_| {
-        mailbox.track();
-        query.track();
-        active_bundle.set(None);
+    Effect::new(move |prev: Option<(Mailbox, String)>| {
+        let mb = mailbox.get();
+        let q = query.get();
+        let restored = prev.as_ref().and_then(|(prev_mb, _)| match prev_mb {
+            Mailbox::Category { category, .. }
+                if q.is_empty() && prev_mb.parent_inbox().as_ref() == Some(&mb) =>
+            {
+                Some(cat_sec(*category))
+            }
+            _ => None,
+        });
+        active_bundle.set(restored);
+        (mb, q)
     });
     let c = ListCtx {
         items, active_bundle, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,

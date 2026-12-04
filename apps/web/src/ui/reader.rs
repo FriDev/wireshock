@@ -609,7 +609,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         </button>
                     </div>
                 </div>
-                <div class="reader-scroll">
+                <div class="reader-scroll" tabindex="-1">
                     <header class="reader-head">
                         <h2 class="reader-subject">{move || head.get().map(|h| if h.subject.trim().is_empty() { "(no subject)".to_string() } else { h.subject }).unwrap_or_default()}</h2>
                         <div class="reader-tags">
