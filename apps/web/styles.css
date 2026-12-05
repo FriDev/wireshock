@@ -6823,3 +6823,68 @@ textarea {
     font-size: 16px;
   }
 }
+
+.agent-permissions {
+  display: grid;
+  gap: 8px;
+  padding-block: 12px;
+  border-block: 1px solid var(--border);
+}
+.agent-permissions details {
+  min-width: 0;
+}
+.agent-permissions summary {
+  cursor: pointer;
+  line-height: 1.4;
+  padding-block: 10px;
+  font-weight: 600;
+}
+.agent-permission-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding-block: 8px;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+}
+.agent-tool-list {
+  display: grid;
+  column-gap: 12px;
+}
+.agent-tool-list h4 {
+  margin: 12px 0 4px;
+}
+.agent-tool {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(9.5rem, max-content);
+  align-items: center;
+  gap: 4px 12px;
+  padding-block: 8px;
+  border-top: 1px solid var(--border);
+}
+.agent-tool label {
+  font-weight: 600;
+}
+.agent-tool p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.agent-tool select {
+  min-width: 0;
+}
+@media (max-width: 600px) {
+  .agent-tool {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 850px), (pointer: coarse) {
+  .agent-permissions :is(select, button, summary) {
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+  .agent-permissions select {
+    font-size: 16px;
+  }
+}
