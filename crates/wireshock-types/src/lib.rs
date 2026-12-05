@@ -1067,6 +1067,16 @@ pub struct ReplyPrompt {
     pub instructions: String,
 }
 
+/// Permission for one MCP tool on one agent connection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPermission {
+    #[default]
+    Deny,
+    Ask,
+    Allow,
+}
+
 /// A plain-text message proposed by an assistant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantMail {
@@ -1079,9 +1089,30 @@ pub struct AssistantMail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AssistantAction {
+    Tool {
+        name: String,
+        arguments: serde_json::Value,
+        #[serde(default)]
+        preview: McpReviewPreview,
+    },
     Send { mail: AssistantMail },
     Schedule { mail: AssistantMail, send_at: UnixMs },
     Delete { message: MessageSummary, permanent: bool },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpReviewPreview {
+    pub title: String,
+    pub messages: Vec<McpReviewMessage>,
+    pub destination: Option<String>,
+    pub message_locations: std::collections::BTreeMap<MessageId, FolderId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpReviewMessage {
+    pub id: MessageId,
+    pub subject: String,
+    pub sender: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

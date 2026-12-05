@@ -111,18 +111,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         }
         (Method::POST, ["sync"]) => {
             let account = q.get("account_id").filter(|a| !a.is_empty()).cloned();
-            if let Some(a) = &account {
-                if ctx.store.account_row(a)?.is_none() {
-                    return Err(ApiErr::not_found("Account"));
-                }
-            }
-            let c = ctx.clone();
-            let mut sr = SyncRequest::manual(&ctx, account.map(|a| vec![a]));
-            sr.relist = true;
-            ctx.spawn(async move {
-                sync::run_pass(c.clone(), sr).await;
-                c.reschedule().await;
-            });
+            queue_sync(&ctx, account)?;
             http::ok()
         }
         // -- messages ------------------------------------------------------------------
@@ -191,6 +180,8 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             assistant::connect(&ctx, provider, assistant_generation(&req)?)
         }
         (Method::DELETE, ["assistant", "connections", provider]) => assistant::disconnect(&ctx, provider),
+        (Method::GET, ["assistant", "permissions", provider]) => super::mcp::permission_view(&ctx, provider, assistant_generation(&req)?),
+        (Method::POST, ["assistant", "permissions", provider]) => super::mcp::save_permissions(&ctx, provider, req.json()?),
         (Method::POST, ["mcp"]) => super::mcp::handle(&ctx, &req, assistant_generation(&req)?).await,
         (Method::GET, ["assistant", "reply-provider"]) => json(&reply::provider(&ctx)?),
         (Method::GET, ["assistant", "reply-provider", "models"]) => {
@@ -212,7 +203,7 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
         (Method::PUT, ["assistant", "reply-prompt"]) => json(&reply::save_prompt(&ctx, req.json()?)?),
         (Method::POST, ["assistant", "generate-reply"]) => json(&reply::generate(&ctx, req.json()?).await?),
         (Method::GET, ["assistant", "reviews"]) => json(&assistant::reviews(&ctx)?),
-        (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id).await,
+        (Method::POST, ["assistant", "reviews", id, "approve"]) => assistant::approve(&ctx, id, assistant_generation(&req)?).await,
         (Method::DELETE, ["assistant", "reviews", id]) => assistant::dismiss(&ctx, id),
 
         // -- usage -----------------------------------------------------------------
@@ -352,4 +343,20 @@ fn assistant_generation(req: &Request) -> ApiResult<i64> {
     req.header("x-assistant-generation")
         .and_then(|s| s.parse().ok())
         .ok_or_else(ApiErr::unauthorized)
+}
+
+pub(super) fn queue_sync(ctx: &Rc<TenantCtx>, account: Option<String>) -> ApiResult<()> {
+    if let Some(id) = &account {
+        if ctx.store.account_row(id)?.is_none() {
+            return Err(ApiErr::not_found("Account"));
+        }
+    }
+    let tenant = ctx.clone();
+    let mut request = SyncRequest::manual(ctx, account.map(|id| vec![id]));
+    request.relist = true;
+    ctx.spawn(async move {
+        sync::run_pass(tenant.clone(), request).await;
+        tenant.reschedule().await;
+    });
+    Ok(())
 }

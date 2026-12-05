@@ -2,7 +2,7 @@
 
 use super::store::{SqlResult, Store};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const V1: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)",
@@ -207,6 +207,9 @@ pub fn migrate(store: &Store) -> SqlResult<()> {
     }
     if current < 7 && store.count("SELECT COUNT(decision_requested_at) AS n FROM messages WHERE 0", p![]).is_err() {
         store.exec("ALTER TABLE messages ADD COLUMN decision_requested_at INTEGER NOT NULL DEFAULT 0", p![])?;
+    }
+    if current < 8 && store.count("SELECT COUNT(result) AS n FROM assistant_reviews WHERE 0", p![]).is_err() {
+        store.exec("ALTER TABLE assistant_reviews ADD COLUMN result TEXT", p![])?;
     }
     store.meta_set("schema_version", &SCHEMA_VERSION.to_string())
 }

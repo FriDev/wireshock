@@ -1,11 +1,11 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use leptos::html;
 use leptos::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
-use wireshock_types::{AssistantAction, AssistantMail, AssistantReview};
+use wireshock_types::{AssistantAction, AssistantMail, AssistantReview, McpPermission};
 
 use super::icon;
 use crate::{api, js, state::app};
@@ -58,7 +58,8 @@ pub fn AssistantPanel() -> impl IntoView {
             .is_some_and(|media| media.matches())
     };
     let fullscreen = RwSignal::new(is_fullscreen());
-    let resize = window_event_listener(leptos::ev::resize, move |_| fullscreen.set(is_fullscreen()));
+    let resize =
+        window_event_listener(leptos::ev::resize, move |_| fullscreen.set(is_fullscreen()));
     on_cleanup(move || resize.remove());
     super::overlays::restore_focus_on_cleanup();
 
@@ -121,7 +122,7 @@ pub fn AssistantPanel() -> impl IntoView {
                         None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading approvals…" /></p> }.into_any(),
                         Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
                         Some(Ok(items)) if items.is_empty() => view! {
-                            <p>"Requests to send, schedule, or delete mail will appear here for you to review."</p>
+                            <p>"Requests from connected agents will appear here for review."</p>
                         }.into_any(),
                         Some(Ok(items)) => view! {
                             <For each=move || items.clone() key=|review| review.id.clone()
@@ -196,7 +197,7 @@ pub(super) fn AgentConnections() -> impl IntoView {
     view! {
         <section class="set-card ai-settings-card ai-agent-settings" aria-labelledby="assistant-connect-title">
             <h3 id="assistant-connect-title">"Agent connections (MCP)"</h3>
-            <p>"Connected agents can read and search mail, save drafts, and archive messages."</p>
+            <p>"Choose what each agent can do with your mailbox."</p>
             <label for="assistant-client">"Agent client"</label>
             <select id="assistant-client" prop:value=move || provider.get() disabled=move || busy.get()
                 on:change=move |ev| {
@@ -207,6 +208,8 @@ pub(super) fn AgentConnections() -> impl IntoView {
                     <option value=*id>{*label}</option>
                 }).collect_view()}
             </select>
+            <For each=move || [provider.get()] key=|provider| provider.clone()
+                children=move |provider| view! { <AgentPermissions provider /> } />
             {move || match connections.get() {
                 None => view! { <p role="status"><super::ai_reply::FlowLoading label="Loading connections…" /></p> }.into_any(),
                 Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
@@ -246,6 +249,172 @@ pub(super) fn AgentConnections() -> impl IntoView {
     }
 }
 
+type PermissionMap = BTreeMap<String, McpPermission>;
+
+#[derive(Clone, Deserialize)]
+struct PermissionCatalog {
+    permissions: PermissionMap,
+    tools: Vec<PermissionTool>,
+    presets: Vec<PermissionPreset>,
+}
+
+#[derive(Clone, Deserialize)]
+struct PermissionTool {
+    name: String,
+    label: String,
+    description: String,
+    read_only: bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct PermissionPreset {
+    label: String,
+    description: String,
+    permissions: PermissionMap,
+}
+
+#[component]
+fn AgentPermissions(provider: String) -> impl IntoView {
+    let path = StoredValue::new(format!("/api/assistant/permissions/{provider}"));
+    let resource = LocalResource::new(move || async move {
+        api::get::<PermissionCatalog>(&path.get_value()).await
+    });
+    view! {
+        {move || match resource.get() {
+            None => view! { <p role="status">"Loading tool permissions…"</p> }.into_any(),
+            Some(Err(err)) => view! { <p role="alert">{err.message()}</p> }.into_any(),
+            Some(Ok(catalog)) => view! { <PermissionEditor catalog path=path.get_value() /> }.into_any(),
+        }}
+    }
+}
+
+#[component]
+fn PermissionEditor(catalog: PermissionCatalog, path: String) -> impl IntoView {
+    let saved = RwSignal::new(catalog.permissions.clone());
+    let draft = RwSignal::new(catalog.permissions);
+    let busy = RwSignal::new(false);
+    let message = RwSignal::new(None::<(bool, String)>);
+    let path = StoredValue::new(path);
+    let presets = StoredValue::new(catalog.presets);
+    let changes = move || draft.with(|draft| saved.with(|saved| draft != saved));
+    let selected_preset = move || {
+        draft.with(|draft| {
+            presets.with_value(|presets| {
+                presets.iter().position(|preset| {
+                    preset
+                        .permissions
+                        .iter()
+                        .all(|(name, value)| *value == draft.get(name).copied().unwrap_or_default())
+                })
+            })
+        })
+    };
+    let select_preset = move |event| {
+        if let Ok(index) = event_target_value(&event).parse::<usize>() {
+            if let Some(preset) = presets.with_value(|items| items.get(index).cloned()) {
+                draft.set(preset.permissions);
+                message.set(None);
+            }
+        }
+    };
+    let save = move |_| {
+        let data = draft.get_untracked();
+        let path = path.get_value();
+        busy.set(true);
+        message.set(None);
+        spawn_local(async move {
+            let result = api::post::<_, Value>(&path, &data).await;
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(_) => {
+                    saved.set(data);
+                    message.set(Some((true, "Permissions saved".into())));
+                }
+                Err(err) => message.set(Some((false, err.message()))),
+            }
+        });
+    };
+
+    view! {
+        <div class="agent-permissions">
+            <label for="agent-permission-preset">"Permission preset"</label>
+            <select id="agent-permission-preset" disabled=move || busy.get()
+                prop:value=move || selected_preset().map(|index| index.to_string()).unwrap_or_default()
+                on:change=select_preset>
+                <option value="" disabled>"Custom"</option>
+                {presets.with_value(|presets| presets.iter().enumerate().map(|(index, preset)| view! {
+                    <option value=index.to_string()>{preset.label.clone()}</option>
+                }).collect_view())}
+            </select>
+            <p>{move || selected_preset().and_then(|index| presets.with_value(|items|
+                items.get(index).map(|preset| preset.description.clone())))
+                .unwrap_or_else(|| "Custom permissions for this agent.".into())}</p>
+            <p>"Ask for permission sends each request to Pending approvals in the AI assistant panel."</p>
+            <details>
+                <summary>"Customize individual tools"</summary>
+                <div class="agent-tool-list">
+                    {[("Read and browse", true), ("Make changes", false)].into_iter().map(|(label, read_only)| {
+                        let tools = catalog.tools.iter().filter(|tool| tool.read_only == read_only).cloned().collect::<Vec<_>>();
+                        view! {
+                            <h4>{label}</h4>
+                            {tools.into_iter().map(|tool| view! { <ToolPermission tool draft busy message /> }).collect_view()}
+                        }
+                    }).collect_view()}
+                </div>
+            </details>
+            <div class="assistant-row agent-permission-actions">
+                <button type="button" class="btn primary sm" disabled=move || busy.get() || !changes()
+                    on:click=save>{move || if busy.get() { "Saving…" } else { "Save permissions" }}</button>
+                {move || message.get().map(|(ok, text)| view! {
+                    <p role=if ok { "status" } else { "alert" } class:assistant-error=!ok>{text}</p>
+                })}
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn ToolPermission(
+    tool: PermissionTool,
+    draft: RwSignal<PermissionMap>,
+    busy: RwSignal<bool>,
+    message: RwSignal<Option<(bool, String)>>,
+) -> impl IntoView {
+    let id = format!("permission-{}", tool.name);
+    let hint = format!("{id}-description");
+    let name = StoredValue::new(tool.name);
+    let has_description = tool.label != tool.description;
+    view! {
+        <div class="agent-tool">
+            <div>
+                <label for=id.clone()>{tool.label}</label>
+                {has_description.then(|| view! { <p id=hint.clone()>{tool.description}</p> })}
+            </div>
+            <select id=id aria-describedby=has_description.then_some(hint) disabled=move || busy.get()
+                prop:value=move || match draft.with(|draft| name.with_value(|name| draft.get(name).copied())).unwrap_or_default() {
+                    McpPermission::Deny => "deny",
+                    McpPermission::Ask => "ask",
+                    McpPermission::Allow => "allow",
+                }
+                on:change=move |event| {
+                    let permission = match event_target_value(&event).as_str() {
+                        "ask" => McpPermission::Ask,
+                        "allow" => McpPermission::Allow,
+                        _ => McpPermission::Deny,
+                    };
+                    draft.update(|draft| { draft.insert(name.get_value(), permission); });
+                    message.set(None);
+                }>
+                <option value="deny">"Don’t allow"</option>
+                <option value="ask">"Ask for permission"</option>
+                <option value="allow">"Allow all"</option>
+            </select>
+        </div>
+    }
+}
+
 #[component]
 fn ReviewCard(
     review: AssistantReview,
@@ -260,6 +429,57 @@ fn ReviewCard(
         .map_or("Agent", |(_, name)| *name);
     let expires = js::fmt_time(review.expires_at as f64);
     let (label, summary) = match review.action {
+        AssistantAction::Tool {
+            name,
+            arguments,
+            preview,
+        } => {
+            let title = if preview.title.is_empty() {
+                name.replace('_', " ")
+            } else {
+                preview.title
+            };
+            let mut arguments = arguments;
+            if let Some(attachments) = arguments
+                .get_mut("attachments")
+                .and_then(Value::as_array_mut)
+            {
+                for attachment in attachments {
+                    if let Some(fields) = attachment.as_object_mut() {
+                        fields.remove("data");
+                    }
+                }
+            }
+            let timed_action = arguments["send_at"]
+                .as_i64()
+                .or_else(|| arguments["until"].as_i64())
+                .map(|time| {
+                    format!(
+                        "{} at {} (local time)",
+                        js::fmt_date(time as f64, true),
+                        js::fmt_time(time as f64)
+                    )
+                });
+            let details = if arguments
+                .as_object()
+                .is_some_and(|fields| fields.is_empty())
+            {
+                None
+            } else {
+                Some(serde_json::to_string_pretty(&arguments).unwrap_or_default())
+            };
+            ("Approve request", view! {
+                <p><strong>{title}</strong></p>
+                {preview.messages.into_iter().map(|message| view! {
+                    <p><strong>{if message.subject.is_empty() { "No subject".into() } else { message.subject }}</strong>
+                        " · "{message.sender}</p>
+                }).collect_view()}
+                {preview.destination.map(|folder| view! { <p>{format!("Destination folder {folder}")}</p> })}
+                {timed_action.map(|time| view! { <p>{time}</p> })}
+                {details.map(|data| view! { <pre class="assistant-config">{data}</pre> })}
+            }.into_any())
+        }
+
         AssistantAction::Send { mail } => ("Send email", mail_preview(mail, None).into_any()),
         AssistantAction::Schedule { mail, send_at } => (
             "Schedule email",
