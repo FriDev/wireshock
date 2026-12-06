@@ -22,3 +22,5 @@ If a mail server misbehaves, a sanitized protocol transcript is the most useful 
 ## License of contributions
 
 WireShock is licensed under AGPL-3.0-only. By submitting a contribution, you agree that it is licensed under the same terms ("inbound = outbound"). Add a `Signed-off-by` line to your commits (`git commit -s`) to certify the [Developer Certificate of Origin](https://developercertificate.org/).
+
+Mailbox features must ship with their MCP tools and permission behavior in the same change. See [AGENTS.md](AGENTS.md#ship-mailbox-features-through-mcp) for the release criteria.

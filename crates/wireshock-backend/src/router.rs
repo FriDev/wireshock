@@ -200,7 +200,9 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         }
         (&Method::GET, ["assistant", "connections"])
         | (&Method::POST, ["assistant", "connections", _])
-        | (&Method::DELETE, ["assistant", "connections", _]) => {
+        | (&Method::DELETE, ["assistant", "connections", _])
+        | (&Method::POST, ["assistant", "reviews", _, "approve"])
+        | (&Method::GET, ["assistant", "permissions", _]) => {
             let mut req = req;
             req.headers.insert("x-assistant-generation", generation_header(authed.user.auth_generation)?);
             forward(tenants, req, &user_id).await
@@ -213,7 +215,7 @@ async fn route(env: &Env, tenants: &dyn Tenants, req: Request) -> ApiResult<Resp
         | (&Method::GET | &Method::PUT, ["assistant", "reply-prompt"])
         | (&Method::POST, ["assistant", "generate-reply"])
         | (&Method::GET, ["assistant", "reviews"])
-        | (&Method::POST, ["assistant", "reviews", _, "approve"])
+        | (&Method::POST, ["assistant", "permissions", _])
         | (&Method::DELETE, ["assistant", "reviews", _]) => forward(tenants, req, &user_id).await,
         (_, [first, ..]) if is_tenant_route(first) => forward(tenants, req, &user_id).await,
         _ => return Err(ApiErr::not_found("Endpoint")),
@@ -232,7 +234,7 @@ async fn mcp(env: &Env, tenants: &dyn Tenants, mut req: Request) -> ApiResult<Re
         resp.headers.insert(::http::header::ALLOW, ::http::HeaderValue::from_static("POST"));
         return Ok(resp);
     }
-    if req.body.len() > 128 * 1024 {
+    if req.body.len() > 1024 * 1024 {
         return Err(ApiErr::bad_request("AI request is too large"));
     }
     let authorization = req.header("authorization").ok_or_else(ApiErr::unauthorized)?;
