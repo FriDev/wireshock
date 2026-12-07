@@ -409,6 +409,8 @@ pub struct ServerInfo {
     pub public_url: String,
     pub push: bool,
     #[serde(default)]
+    pub open_tracking_available: bool,
+    #[serde(default)]
     pub standalone_admin: bool,
     /// An empty self-hosted instance still needs its first administrator.
     #[serde(default)]
@@ -910,6 +912,14 @@ pub struct OutgoingAttachment {
     pub data: String,
 }
 
+/// Image fetch activity for an opt-in sent message. Timestamps are Unix milliseconds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenTrackingActivity {
+    pub first_fetch_at: Option<UnixMs>,
+    pub first_automatic_at: Option<UnixMs>,
+    pub expires_at: UnixMs,
+}
+
 /// `POST /api/send`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SendRequest {
@@ -925,6 +935,9 @@ pub struct SendRequest {
     pub reply_to_id: Option<MessageId>,
     pub forward_of_id: Option<MessageId>,
     pub attachments: Vec<OutgoingAttachment>,
+    /// Override the sender’s default for this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_open: Option<bool>,
     /// Schedule for later (stored server side, sent by the tenant alarm).
     pub send_at: Option<UnixMs>,
     /// Synced server draft message to delete after sending succeeds.
@@ -1337,6 +1350,8 @@ pub struct Settings {
     pub swipe_left: SwipeAction,
     pub swipe_right: SwipeAction,
     pub load_remote_images: bool,
+    #[serde(default)]
+    pub track_sent_opens: bool,
     pub undo_send_seconds: u32,
     pub density: Density,
 }
@@ -1352,6 +1367,7 @@ impl Default for Settings {
             swipe_left: SwipeAction::Archive,
             swipe_right: SwipeAction::ToggleRead,
             load_remote_images: false,
+            track_sent_opens: false,
             undo_send_seconds: 5,
             density: Density::Comfortable,
         }

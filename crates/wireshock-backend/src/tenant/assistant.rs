@@ -242,6 +242,7 @@ pub(super) fn outgoing(
         reply_to_id: None,
         forward_of_id: None,
         attachments: vec![],
+        track_open: None,
         send_at,
         draft_message_id: None,
     }

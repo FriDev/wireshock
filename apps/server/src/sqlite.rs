@@ -488,6 +488,7 @@ mod tests {
         local.block_on(&rt, async {
             let cfg = Config {
                 app_origin: "http://localhost:8080".into(),
+                open_tracking_enabled: false,
                 rp_id: "localhost".into(),
                 android_signing_sha256: None,
                 android_push: None,

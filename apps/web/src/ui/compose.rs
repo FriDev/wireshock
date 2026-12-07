@@ -328,6 +328,11 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let attachments = RwSignal::new(init.attachments.clone());
     let attaching = RwSignal::new(0u32);
     let schedule_open = Signal::derive(move || app.location.with(|location| location.panels.contains(&Panel::ScheduleSend)));
+    let tracking = RwSignal::new(init.track_open);
+    let tracking_available = move || app.server_info.with(|info| {
+        info.as_ref().is_some_and(|info| info.open_tracking_available)
+    }) && app.role_folder(&from.get(), FolderRole::Sent).is_some();
+    let track_message = move || tracking.get().unwrap_or_else(|| app.settings.with(|s| s.track_sent_opens));
     let sig_menu_open = RwSignal::new(false);
     let link_open = RwSignal::new(false);
     let link_url = RwSignal::new(String::new());
@@ -440,6 +445,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             forward_of_id,
             draft_message_id: server_draft_id.get_untracked(),
             attachments: attachments.get_untracked(),
+            track_open: tracking.get_untracked(),
             updated_at: js::now(),
         };
         spawn_local(async move {
@@ -542,6 +548,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         reply_to_id,
         forward_of_id,
         draft_id: Some(draft_id.get_value()),
+        track_open: tracking.get_untracked(),
         draft_message_id: server_draft_id.get_untracked(),
         attachments: attachments.get_untracked(),
     };
@@ -641,6 +648,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             reply_to_id,
             forward_of_id,
             attachments: attachments.get_untracked(),
+            track_open: tracking_available().then(|| track_message()),
             send_at,
             draft_message_id: srv_draft,
         };
@@ -961,6 +969,17 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                         <Show when={move || attaching.get() > 0}><li class="chip muted">"Attaching…"</li></Show>
                         <Show when={move || total_size.get() > 20 * 1024 * 1024}><li class="chip warn">"Large message — some servers reject over 25 MB"</li></Show>
                     </ul>
+                </Show>
+                <Show when=tracking_available>
+                    <div class="compose-open-tracking">
+                        <label title="A remote image may indicate an open in Sent.">
+                            <input type="checkbox" prop:checked=track_message on:change=move |ev| {
+                                tracking.set(Some(event_target_checked(&ev)));
+                                touch();
+                            } />
+                            "Track opens"
+                        </label>
+                    </div>
                 </Show>
                 <footer class="compose-foot">
                     <div class="fmt" role="toolbar" aria-label="Formatting">

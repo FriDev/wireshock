@@ -152,6 +152,25 @@ fn swipe_key(a: SwipeAction) -> &'static str {
 }
 
 #[component]
+pub(crate) fn OpenTrackingPreference(#[prop(optional)] onboarding: bool) -> impl IntoView {
+    let app = app();
+    let available = move || app.server_info.with(|info| info.as_ref().is_some_and(|info| info.open_tracking_available));
+    view! {
+        <Show when=available fallback=move || (!onboarding && app.server_info.with(|info| info.is_some())).then(|| view! {
+            <div class="set-row"><div class="set-text">
+                <span class="set-label">"Open tracking"</span>
+                <p>"This server hasn’t enabled open tracking."</p>
+            </div></div>
+        })>
+            <Toggle label="Track opens by default"
+                hint="Adds a tiny remote image to outgoing mail. Image loads can suggest an open. Change this in the composer for mailboxes with a Sent folder."
+                value=Signal::derive(move || app.settings.with(|s| s.track_sent_opens))
+                on_change=Callback::new(move |value| sync::save_settings(app, |s| s.track_sent_opens = value)) />
+        </Show>
+    }
+}
+
+#[component]
 fn GeneralSection() -> impl IntoView {
     let app = app();
     let s = app.settings;
@@ -232,6 +251,8 @@ fn GeneralSection() -> impl IntoView {
                     </select>
                 </div>
             </div>
+            <h3>"Open tracking"</h3>
+            <div class="set-card"><OpenTrackingPreference /></div>
             <h3>"Swipe actions"</h3>
             <div class="set-card">
                 <div class="set-row"><div class="set-text"><label for="swipe-left">"Swipe left"</label><p>"On touch screens, swipe a conversation to the left."</p></div>{swipe_select(true)}</div>

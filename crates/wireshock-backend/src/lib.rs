@@ -23,6 +23,7 @@ pub mod http;
 pub mod image_proxy;
 pub mod mailer;
 pub mod net;
+pub mod open_tracking;
 pub mod platform;
 pub mod providers;
 pub mod push;
@@ -43,4 +44,5 @@ pub const GLOBAL_MIGRATIONS: &[(&str, &str)] = &[
     ("0003_plans.sql", include_str!("../migrations/global/0003_plans.sql")),
     ("0005_billing.sql", include_str!("../migrations/global/0005_billing.sql")),
     ("0006_auth_generation.sql", include_str!("../migrations/global/0006_auth_generation.sql")),
+    ("0008_open_tracking.sql", include_str!("../migrations/global/0008_open_tracking.sql")),
 ];

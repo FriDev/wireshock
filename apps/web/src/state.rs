@@ -52,6 +52,7 @@ pub struct ComposeInit {
     pub reply_to_id: Option<MessageId>,
     pub forward_of_id: Option<MessageId>,
     pub draft_id: Option<String>,
+    pub track_open: Option<bool>,
     /// Server IMAP draft message id when editing/syncing a server draft.
     pub draft_message_id: Option<MessageId>,
     pub attachments: Vec<OutgoingAttachment>,
@@ -71,6 +72,7 @@ impl ComposeInit {
             reply_to_id: None,
             forward_of_id: None,
             draft_id: None,
+            track_open: None,
             draft_message_id: None,
             attachments: vec![],
         }

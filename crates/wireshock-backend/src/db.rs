@@ -577,6 +577,7 @@ impl Db {
         self.run("DELETE FROM oauth_states WHERE expires_at < ?1", p![now]).await?;
         self.run("DELETE FROM webauthn_challenges WHERE expires_at < ?1", p![now]).await?;
         self.run("DELETE FROM rate_limits WHERE window_start < ?1", p![now - day]).await?;
+        self.run("DELETE FROM open_tracking WHERE expires_at <= ?1", p![now]).await?;
         Ok(())
     }
 }

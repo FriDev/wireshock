@@ -769,7 +769,12 @@ pub fn Onboarding() -> impl IntoView {
                         <section class="ob-card">
                             <div class="ob-success">{icon("check")}</div>
                             <h1 tabindex="-1">"You're connected"</h1>
-                            <p class="ob-lead">"We're pulling in your recent mail now. Want a heads-up when new mail arrives?"</p>
+                            <p class="ob-lead">"We’re pulling in your recent mail now. You can set these preferences before heading to your inbox."</p>
+                            <Show when=move || (first_run || (connected.get().is_some() && app.accounts.with(|accounts| accounts.len() <= 1))) && app.server_info.with(|info| info.as_ref().is_some_and(|i| i.open_tracking_available))>
+                                <div class="set-card ob-mail-preferences">
+                                    <super::settings::OpenTrackingPreference onboarding=true />
+                                </div>
+                            </Show>
                             {if ios_hint {
                                 view! {
                                     <div class="callout">{icon("share")}<div>"On iPhone and iPad, notifications work once WireShock is on your Home Screen. Tap "<b>"Share"</b>", then "<b>"Add to Home Screen"</b>", and open it from there."</div></div>

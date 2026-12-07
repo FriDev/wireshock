@@ -81,6 +81,8 @@ pub struct LocalDraft {
     pub draft_message_id: Option<MessageId>,
     #[serde(default)]
     pub attachments: Vec<OutgoingAttachment>,
+    #[serde(default)]
+    pub track_open: Option<bool>,
     pub updated_at: f64,
 }
 
@@ -148,6 +150,7 @@ impl From<LocalDraft> for ComposeInit {
         init.draft_id = Some(draft.id);
         init.draft_message_id = draft.draft_message_id;
         init.attachments = draft.attachments;
+        init.track_open = draft.track_open;
         init
     }
 }

@@ -146,6 +146,9 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             super::unsubscribe::execute(&ctx, parse_id(id)?).await?;
             json(&true)
         }
+        (Method::GET, ["messages", id, "open-tracking"]) => {
+            json(&crate::open_tracking::activity(&ctx, parse_id(id)?).await?)
+        }
         (Method::GET, ["messages", id, "invite"]) => {
             let id = parse_id(id)?;
             json(&messages::invite(&ctx, id).await?)
@@ -228,8 +231,15 @@ pub async fn handle(ctx: Rc<TenantCtx>, req: Request) -> ApiResult<Response> {
             remember(&ctx, op_id, &settings)
         }
         (Method::PUT, ["settings"]) => {
-            let mut s: Settings = req.json()?;
+            let body: serde_json::Value = req.json()?;
+            let mut s: Settings = serde_json::from_value(body.clone())?;
             let current = ctx.store.settings()?;
+            if body.get("track_sent_opens").is_none() {
+                s.track_sent_opens = current.track_sent_opens;
+            }
+            if s.track_sent_opens && !current.track_sent_opens && !crate::open_tracking::available(&ctx.env.cfg) {
+                return Err(ApiErr::not_configured("Open tracking"));
+            }
             s.inbox_grouping = current.inbox_grouping;
             s.tags = current.tags;
             if s.undo_send_seconds > 60 {

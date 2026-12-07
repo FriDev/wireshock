@@ -58,7 +58,7 @@ const ops = new Map();      // client_op_id -> result
 const icsInfo = new Map();  // message id -> event
 let folderN = 1, msgN = 1001, threadN = 0, accN = 1;
 let signedOut = SS ? SS.getItem("wsDemoSignedOut") === "1" : false;
-let settings = { theme: "system", smart_inbox: true, swipe_left: "archive", swipe_right: "toggle_read", load_remote_images: false, undo_send_seconds: 5, density: "comfortable" };
+let settings = { theme: "system", smart_inbox: true, swipe_left: "archive", swipe_right: "toggle_read", load_remote_images: false, track_sent_opens: false, undo_send_seconds: 5, density: "comfortable" };
 let passkeys = [
   { id: "pk_demo_laptop", name: "Laptop passkey", created_at: LOAD - 118 * DAY, last_used_at: LOAD - 2 * HOUR },
   { id: "pk_demo_phone", name: "Phone passkey", created_at: LOAD - 64 * DAY, last_used_at: LOAD - 3 * DAY },
@@ -66,7 +66,7 @@ let passkeys = [
 const USER = { id: "usr_demo_alex", email: "alex.rivera.demo@gmail.com", name: "Alex Rivera", avatar_url: null, created_at: LOAD - 120 * DAY, is_admin: true, plan: "free" };
 // Plan limits (mirrors the hosted free plan) and admin data.
 const LIMITS = { max_accounts: 10, cache_bytes: 150 * 1024 * 1024, background_sync_secs: 300, max_send_bytes: 25 * 1024 * 1024 };
-const INFO = { name: "WireShock", version: "demo", signups: "invite", instance_name: null, public_url: ORIGIN, push: true };
+const INFO = { name: "WireShock", version: "demo", signups: "invite", instance_name: null, public_url: ORIGIN, push: true, open_tracking_available: true };
 const otherUsers = [
   { id: "usr_demo_sam", email: "sam.delgado@kestrelworks.example", name: "Sam Delgado", is_admin: false, created_at: LOAD - 40 * DAY, last_seen_at: LOAD - 3 * HOUR, passkeys: 1, plan: "free" },
   { id: "usr_demo_elena", email: "elena.rivera@pinemail.example", name: "Elena Rivera", is_admin: false, created_at: LOAD - 12 * DAY, last_seen_at: LOAD - 2 * DAY, passkeys: 0, plan: "free" },
@@ -1217,6 +1217,10 @@ function route(method, path, rawBody) {
   }
   if ((m = p.match(/^\/api\/messages\/(\d+)$/)) && method === "GET") return ok(detail(Number(m[1])));
   if ((m = p.match(/^\/api\/messages\/(\d+)\/invite$/)) && method === "GET") return ok(demoInvite(Number(m[1])));
+  if ((m = p.match(/^\/api\/messages\/(\d+)\/open-tracking$/)) && method === "GET") {
+    const msg = msgs.get(Number(m[1])) || fail(404, "not_found", "Message not found");
+    return ok(folders.get(msg.folder_id)?.role === "sent" ? msg.open_tracking || null : null);
+  }
   if ((m = p.match(/^\/api\/messages\/(\d+)\/rsvp$/)) && method === "POST") {
     const id = Number(m[1]);
     const req = parseBody(rawBody) || {};
@@ -1658,6 +1662,7 @@ function send(req) {
   const all = [...(req.to || []), ...(req.cc || []), ...(req.bcc || [])];
   if (!all.length) fail(400, "bad_request", "Add at least one recipient");
   const mid = `<${b64u(randBytes(12)).replace(/[-_]/g, "x")}@${acc.email.split("@")[1]}>`;
+  const tracked = req.track_open ?? settings.track_sent_opens;
   const deliver = () => {
     if (!accounts.has(acc.id)) return;
     const parent = req.reply_to_id != null ? msgs.get(req.reply_to_id) : null;
@@ -1672,6 +1677,7 @@ function send(req) {
       to: (req.to || []).map(addr), cc: (req.cc || []).map(addr), subject: req.subject || "(no subject)", snippet: collapse(req.text).slice(0, 200), date: Date.now(),
       flags: { seen: true, flagged: false, answered: false, draft: false }, has_attachments: atts.length > 0, category: "people",
       size: (req.text || "").length + (req.html || "").length + 1200 + atts.reduce((s, x) => s + x.size, 0), $seq: ++seq };
+    if (tracked) m.open_tracking = { first_fetch_at: null, first_automatic_at: null, expires_at: Date.now() + 30 * DAY };
     msgs.set(id, m);
     bodies.set(id, { message_id_header: mid, in_reply_to: pb ? pb.message_id_header : (oldDraftBody?.in_reply_to || null), references: pb ? [...pb.references, pb.message_id_header].slice(-10) : (oldDraftBody?.references || []), reply_to: [], bcc: (req.bcc || []).map(addr),
       text: req.text || "", html: req.html || null, attachments: atts, list_unsubscribe: null });

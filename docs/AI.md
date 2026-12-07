@@ -29,6 +29,8 @@ Existing connected keys keep their original eight tool permissions until you cha
 
 Available workflows include advanced search, folders, threads, attachment download, compose and draft updates, replies and forwards, sending and scheduling, read state, pins, archive, Trash, delete, spam, moves, snooze, categories, tags, unsubscribe, invitations and RSVPs, syncing, mailbox profiles and signatures, mail preferences, and AI drafting with a configured provider. The server lists each tool and its input schema via `tools/list`. Files can be downloaded in 512 KiB chunks. Tool calls accept up to 1 MiB of request data, and requests that need approval accept up to 512 KiB of arguments.
 
+Open tracking is off by default. Use `read_mail_settings` and `update_mail_preferences` for the `track_sent_opens` default, or pass `track_open` to `send_email` or `schedule_email` to override it for one message. `read_open_tracking` returns message-level image fetch activity for a tracked message in Sent. Existing permissions leave this new tool disabled until enabled. The read-only and review-changes presets allow it directly, while Ask every time requires an approval for the exact message ID. Image fetches are approximate and activity expires 30 days after SMTP acceptance.
+
 For tools set to **Ask for permission**, open **AI assistant → Pending approvals**. Review the details and approve or dismiss the request. Approvals execute once and expire after 30 minutes. The agent can check its own requests using `get_request_status`. Replacing or revoking a key, or changing its permissions, clears that client's approval history and pending requests. If a scheduled send time passes before approval, ask the agent to propose a new time.
 
 ## Draft a reply from a thread

@@ -48,6 +48,9 @@ pub async fn handle(env: &Env, req: &Request) -> ApiResult<Response> {
         .ok_or_else(|| ApiErr::bad_request("Invalid image URL"))?;
 
     for _ in 0..=3 {
+        if url.path().starts_with(crate::open_tracking::PIXEL_PATH) {
+            return Err(unavailable());
+        }
         match env
             .http
             .fetch_image(HttpRequest {

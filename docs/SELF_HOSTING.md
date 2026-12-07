@@ -406,3 +406,18 @@ block for 465/587 if sending fails with timeouts.
 * `GET /api/info` → `ServerInfo` (name, version, signup policy, public URL,
   push availability) — the web app uses it to detect the self-hosted edition.
 * Logs go to stdout (`WIRESHOCK_LOG_FORMAT=json` for structured logs).
+
+
+## Email open tracking
+
+Open tracking is available when `open_tracking_enabled = true` (or
+`OPEN_TRACKING_ENABLED=true`) and `public_url` is HTTPS. Enable this only
+when recipients' mail clients and image proxies can reach that URL. The
+`/api/open-tracking/pixel/` path must be publicly accessible. Keep it out
+of reverse-proxy request logs and caching rules.
+
+Each user can opt in under **Settings → General → Open tracking**, with a
+per-message override in the composer for mailboxes with a Sent folder.
+Changing the default affects future sends. Activity expires after 30 days and records image fetches for the
+message as a whole. The server stores no recipient IP addresses or user agents
+for this feature.

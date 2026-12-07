@@ -408,7 +408,7 @@ export function sanitizeComposeHtml(html, allowSignatureImages = false) {
     if (name === "img" && inSignature) {
       try {
         const url = new URL(source.getAttribute("src"));
-        if (url.protocol === "https:" && !url.username && !url.password) {
+        if (url.protocol === "https:" && !url.username && !url.password && !isWireShockTrackingImage(url)) {
           const img = document.createElement("img");
           img.referrerPolicy = "no-referrer";
           img.alt = source.getAttribute("alt") || "";
@@ -453,6 +453,10 @@ const DROP = "script,iframe,frame,frameset,object,embed,applet,form,input,button
 const URL_ATTRS = ["href", "src", "action", "formaction", "background", "poster", "xlink:href", "srcset"];
 
 const IMAGE_PROXY = "/api/image-proxy";
+
+function isWireShockTrackingImage(url) {
+  return url.pathname.startsWith("/api/open-tracking/pixel/");
+}
 
 function rewriteImageSet(value, rewrite) {
   const candidates = [];
@@ -523,6 +527,7 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
     } catch {
       return null;
     }
+    if (isWireShockTrackingImage(url)) return null;
     if (!allowRemote) {
       remote++;
       return null;
