@@ -29,7 +29,7 @@ pub fn Overlays() -> impl IntoView {
 }
 
 fn close(app: App) {
-    app.overlay.set(Overlay::None);
+    app.close_overlay();
 }
 
 /// Restore focus after an overlay closes if its opener still exists.
@@ -150,11 +150,11 @@ fn MoveBody(ids: Vec<MessageId>) -> impl IntoView {
                     let fid = f.id;
                     view! {
                         <li><button role="option" on:click=move |_| {
-                            close(app);
                             let ids = ids.get_value();
-                            if matches!(app.route.get_untracked(), Route::Mail { open: Some(_), .. }) {
+                            if matches!(app.route.get_untracked(), Route::Mail { open: Some(id), .. } if ids.contains(&id)) {
                                 super::reader::act_on_open(app, MessageAction::Move { folder_id: fid });
                             } else {
+                                close(app);
                                 sync::act(app, ids, MessageAction::Move { folder_id: fid });
                             }
                         }>{icon(role_icon(f.role))}<span>{f.path.clone()}</span></button></li>
@@ -214,13 +214,14 @@ fn BackupBody() -> impl IntoView {
                 Ok(())
             }
             .await;
-            busy.set(false);
+            let visible = busy.try_set(false).is_none();
             match res {
                 Ok(()) => {
-                    close(app);
+                    if visible { close(app); }
                     app.toast_ok("Backup downloaded. Keep it and your passphrase somewhere safe.");
                 }
-                Err(e) => error.set(Some(e)),
+                Err(e) if visible => error.set(Some(e)),
+                Err(e) => app.toast_err(e),
             }
         });
     };
@@ -252,7 +253,7 @@ fn RestoreBody() -> impl IntoView {
         spawn_local(async move {
             if let Ok(v) = js::pick_file(".wireshock,application/json").await {
                 if let Ok(f) = v.dyn_into::<web_sys::File>() {
-                    file.set(Some(f));
+                    let _ = file.try_set(Some(f));
                 }
             }
         });
@@ -275,17 +276,18 @@ fn RestoreBody() -> impl IntoView {
                 Ok(created.len())
             }
             .await;
-            busy.set(false);
+            let visible = busy.try_set(false).is_none();
             match res {
                 Ok(n) => {
-                    close(app);
+                    if visible { close(app); }
                     app.toast_ok(format!("Restored {n} account{}", if n == 1 { "" } else { "s" }));
                     spawn_local(async move {
                         sync::refresh_accounts(app).await;
                         sync::pull(app).await;
                     });
                 }
-                Err(e) => error.set(Some(e)),
+                Err(e) if visible => error.set(Some(e)),
+                Err(e) => app.toast_err(e),
             }
         });
     };
@@ -354,7 +356,7 @@ fn Palette() -> impl IntoView {
             }) },
             Cmd { label: "Settings".into(), hint: String::new(), icon: "settings", color: None, run: go(Route::Settings(String::new())) },
             Cmd { label: "Add account".into(), hint: String::new(), icon: "plus", color: None, run: go(Route::AddAccount) },
-            Cmd { label: "Back up accounts".into(), hint: String::new(), icon: "download", color: None, run: std::sync::Arc::new(|a: App| a.overlay.set(Overlay::Backup)) },
+            Cmd { label: "Back up accounts".into(), hint: String::new(), icon: "download", color: None, run: std::sync::Arc::new(|a: App| a.open_overlay(Overlay::Backup)) },
             Cmd { label: "Toggle dark mode".into(), hint: String::new(), icon: "sun", color: None, run: std::sync::Arc::new(|a: App| {
                 let dark = a.dark.get_untracked();
                 sync::save_settings(a, |s| s.theme = if dark { Theme::Light } else { Theme::Dark });
@@ -390,7 +392,7 @@ fn Palette() -> impl IntoView {
                 }),
             },
             Cmd { label: "Sync now".into(), hint: String::new(), icon: "refresh", color: None, run: std::sync::Arc::new(sync::sync_now) },
-            Cmd { label: "Keyboard shortcuts".into(), hint: "?".into(), icon: "keyboard", color: None, run: std::sync::Arc::new(|a: App| a.overlay.set(Overlay::Help)) },
+            Cmd { label: "Keyboard shortcuts".into(), hint: "?".into(), icon: "keyboard", color: None, run: std::sync::Arc::new(|a: App| a.open_overlay(Overlay::Help)) },
         ];
         for a in app.accounts.get_untracked() {
             v.push(Cmd {
@@ -421,14 +423,14 @@ fn Palette() -> impl IntoView {
     });
     let run = move |i: usize| {
         let c = filtered.with_untracked(|f| f.get(i).cloned());
-        close(app);
+        let search = q.get_untracked();
         if let Some(c) = c {
             (c.run)(app);
-        } else {
-            let t = q.get_untracked();
-            if !t.trim().is_empty() {
-                app.navigate(Route::Mail { mailbox: Mailbox::Search(t), open: None });
-            }
+        } else if !search.trim().is_empty() {
+            app.navigate(Route::Mail { mailbox: Mailbox::Search(search), open: None });
+        }
+        if app.overlay.get_untracked() == Overlay::Palette {
+            close(app);
         }
     };
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
@@ -500,7 +502,7 @@ pub(super) fn has_snoozable(app: App, ids: &[MessageId]) -> bool {
 pub(super) fn open_snooze(app: App, mut ids: Vec<MessageId>) {
     app.messages.with_untracked(|messages| ids.retain(|id| messages.get(id).is_some_and(|m| inbox_target(app, m))));
     if !ids.is_empty() {
-        app.overlay.set(Overlay::Snooze(ids));
+        app.open_overlay(Overlay::Snooze(ids));
     }
 }
 
@@ -542,15 +544,15 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
         spawn_local(async move {
             match api::post::<_, OkResponse>("/api/messages/snooze", &request).await {
                 Ok(_) => {
-                    if app.overlay.get_untracked() == Overlay::Snooze(request.ids.clone()) {
-                        close(app);
-                    }
-                    if let Route::Mail { mailbox, open: Some(id) } = route.clone() {
-                        if app.route.get_untracked() == route && request.ids.contains(&id)
-                            && (until.is_none() || mailbox != Mailbox::Snoozed)
+                    match route {
+                        Route::Mail { ref mailbox, open: Some(id) }
+                            if app.route.get_untracked() == route && request.ids.contains(&id)
+                                && (until.is_none() || *mailbox != Mailbox::Snoozed) =>
                         {
-                            crate::router::replace(&Route::Mail { mailbox, open: None });
+                            crate::router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
                         }
+                        _ if app.overlay.get_untracked() == Overlay::Snooze(request.ids.clone()) => close(app),
+                        _ => {}
                     }
                     app.clear_selection();
                     app.toast_ok(match until {

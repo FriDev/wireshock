@@ -95,6 +95,7 @@ struct SearchPageUpdate {
 pub struct ListCtx {
     pub items: Memo<Vec<Item>>,
     pub active_bundle: RwSignal<Option<u64>>,
+    pub keyboard_item: RwSignal<Option<ItemKey>>,
     pub has_more_local: Memo<bool>,
     pub display_limit: RwSignal<usize>,
     pub mailbox: Memo<Mailbox>,
@@ -193,6 +194,24 @@ impl ListCtx {
         Some(Mailbox::Category { account, category })
     }
 
+}
+
+pub fn focus_keyboard_item(item: ItemKey) {
+    request_animation_frame(move || {
+        let selector = match item {
+            ItemKey::Row(id) => format!("[data-ws-row='{id}'], .row.keyboard-current .row-link"),
+            ItemKey::Bundle(id) => format!("[data-ws-bundle='{id}']"),
+            ItemKey::Section(_) => return,
+        };
+        let target = web_sys::window().and_then(|window| window.document())
+            .and_then(|document| document.query_selector(&selector).ok().flatten())
+            .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok());
+        if let Some(target) = target {
+            let _ = target.focus();
+        } else {
+            crate::js::focus_el(".scroller");
+        }
+    });
 }
 
 thread_local! {
@@ -349,6 +368,7 @@ pub fn new_ctx(app: App) -> ListCtx {
     let items = Memo::new(move |_| computed.with(|c| c.0.clone()));
     let has_more_local = Memo::new(move |_| computed.with(|c| c.1));
     let active_bundle = RwSignal::new(None);
+    let keyboard_item = RwSignal::new(None);
     Effect::new(move |prev: Option<(Mailbox, String)>| {
         let mb = mailbox.get();
         let q = query.get();
@@ -364,7 +384,7 @@ pub fn new_ctx(app: App) -> ListCtx {
         (mb, q)
     });
     let c = ListCtx {
-        items, active_bundle, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,
+        items, active_bundle, keyboard_item, has_more_local, display_limit, mailbox, query, search_request, search_state, retry_search,
         next_search_page, requested_search_page, loading_search_page, failed_search_page,
     };
     CTX.with(|x| x.set(Some(c)));
@@ -884,11 +904,10 @@ pub fn MailList() -> impl IntoView {
         }
     };
 
-    // Reset filter and multi-selection when changing mailbox.
+    // Reset multi-selection when changing mailbox.
     Effect::new(move |prev: Option<Mailbox>| {
         let mb = ctx.mailbox.get();
         if prev.as_ref().is_some_and(|p| p != &mb) {
-            app.list_filter.set(ListFilter::All);
             app.clear_selection();
         }
         mb
@@ -921,13 +940,13 @@ pub fn MailList() -> impl IntoView {
                             };
                             let back_href = router::to_hash(&Route::Mail { mailbox: parent, open: None });
                             view! {
-                                <a class="icon-btn list-back" href=back_href aria-label="Back to inbox" title="Back to inbox (Esc)">
+                                <a class="icon-btn list-back" href=back_href data-history-back="" aria-label="Back to inbox" title="Back to inbox (Esc)">
                                     {icon("chevron-left")}
                                 </a>
                             }.into_any()
                         }
                         None => view! {
-                            <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" aria-controls="mailbox-navigation" aria-expanded=move || app.drawer.get().to_string() on:click=move |_| app.drawer.set(true)>
+                            <button class="icon-btn only-mobile-tablet" aria-label="Open navigation" aria-controls="mailbox-navigation" aria-expanded=move || app.drawer.get().to_string() on:click=move |_| crate::router::open_panel(crate::router::Panel::Drawer)>
                                 {icon("menu")}
                             </button>
                         }.into_any(),
@@ -1034,7 +1053,7 @@ pub fn MailList() -> impl IntoView {
                                 <button type="button" role="tab" class="filter-pill"
                                     class:on=move || app.list_filter.get() == f
                                     aria-selected=move || (app.list_filter.get() == f).to_string()
-                                    on:click=move |_| app.list_filter.set(f)>
+                                    on:click=move |_| router::set_filter(f)>
                                     {label}
                                 </button>
                             }
@@ -1228,7 +1247,7 @@ fn BulkActionBar() -> impl IntoView {
                         let ids: Vec<MessageId> = selected_rows.with_untracked(|r| r.iter().flat_map(|x| x.ids.clone()).collect());
                         app.clear_selection();
                         if !ids.is_empty() {
-                            app.overlay.set(Overlay::Move(ids));
+                            app.open_overlay(Overlay::Move(ids));
                         }
                     }>{icon("move")}</button>
                 <button type="button" class="icon-btn sm" title=move || if in_trash_like.get() { "Delete forever" } else { "Trash" }
@@ -1273,20 +1292,7 @@ fn LocalDrafts() -> impl IntoView {
                         view! {
                             <div class="ld-item">
                                 <button class="ld-open" on:click=move |_| {
-                                    let d = d2.clone();
-                                    let mut c = ComposeInit::blank();
-                                    c.account_id = d.account_id;
-                                    c.to = d.to;
-                                    c.cc = d.cc;
-                                    c.bcc = d.bcc;
-                                    c.subject = d.subject;
-                                    c.html = d.html;
-                                    c.reply_to_id = d.reply_to_id;
-                                    c.forward_of_id = d.forward_of_id;
-                                    c.draft_id = Some(d.id);
-                                    c.draft_message_id = d.draft_message_id;
-                                    c.attachments = d.attachments;
-                                    app.open_compose(c);
+                                    app.open_compose(d2.clone().into());
                                 }>
                                     <span class="ld-subj">{if d.subject.trim().is_empty() { "(no subject)".to_string() } else { d.subject.clone() }}</span>
                                     <span class="ld-to">{if to.is_empty() { "No recipients yet".to_string() } else { format!("To {to}") }}" · "{short_time(d.updated_at as i64)}</span>
@@ -1604,14 +1610,12 @@ fn VirtualList() -> impl IntoView {
     Effect::new(move |_| {
         let open = open_id.get();
         ctx.mailbox.track();
-        let key = match (open, ctx.active_bundle.get()) {
-            (Some(id), _) => ItemKey::Row(id),
-            (None, Some(sec)) => ItemKey::Bundle(sec),
-            _ => return,
-        };
+        let key = open.map(ItemKey::Row).or_else(|| ctx.keyboard_item.get())
+            .or_else(|| ctx.active_bundle.get().map(ItemKey::Bundle));
+        let Some(key) = key else { return };
         let Some(el) = scroller.get() else { return };
         let idx = pos_map.with_untracked(|p| p.get(&key).copied()).or_else(|| {
-            let open = open?;
+            let ItemKey::Row(open) = key else { return None };
             ctx.items.with_untracked(|it| {
                 it.iter().position(|i| matches!(i, Item::Row(r) if r.ids.contains(&open)))
             })
@@ -1790,7 +1794,7 @@ fn EmptyState() -> impl IntoView {
                         <div class="empty-mark muted">{icon("inbox")}</div>
                         <h2>{format!("No {what}")}</h2>
                         <p>"Nothing in this view matches the active filter."</p>
-                        <button class="btn sm" on:click=move |_| app.list_filter.set(ListFilter::All)>"Show all"</button>
+                        <button class="btn sm" on:click=move |_| router::set_filter(ListFilter::All)>"Show all"</button>
                     }.into_any()
                 } else if matches!(ctx.mailbox.get(), Mailbox::Tag(_)) {
                     view! {
@@ -1812,7 +1816,7 @@ fn EmptyState() -> impl IntoView {
                         <div class="empty-mark">{icon(ic)}</div>
                         <h2>{format!("No {label}")}</h2>
                         <p>"You're all caught up in this category."</p>
-                        <a class="btn sm" href=back_href>{icon("chevron-left")}"Back to inbox"</a>
+                        <a class="btn sm" href=back_href data-history-back="">{icon("chevron-left")}"Back to inbox"</a>
                     }.into_any()
                 } else if ctx.mailbox.get() == Mailbox::Snoozed {
                     view! {
@@ -1951,7 +1955,8 @@ fn CategoryBundle(
         <div class="row-wrap category-row"
              style:transform=move || format!("translate3d(0,{}px,0)", top.get())
              role="listitem">
-            <a class="category-link" class:has-unread=has_unread
+            <a class="category-link" class:has-unread=has_unread data-ws-bundle=sec
+               class:keyboard-current=move || ctx.keyboard_item.get() == Some(ItemKey::Bundle(sec))
                aria-label=aria_label
                aria-current=move || (ctx.active_bundle.get() == Some(sec)).then_some("page")
                href=move || href.get()>
@@ -2171,7 +2176,7 @@ fn MessageRow(
             let all_ids: Vec<MessageId> = sel_rows.iter().flat_map(|x| x.ids.clone()).collect();
             let unread = sel_rows.iter().any(|x| x.unread);
             let flagged = sel_rows.iter().all(|x| x.flagged);
-            app.context_menu.set(Some(ContextMenu::Message {
+            app.open_context_menu(ContextMenu::Message {
                 x,
                 y,
                 row_id: row.id,
@@ -2185,9 +2190,9 @@ fn MessageRow(
                 category: row.category,
                 role: row.role,
                 conv_count: sel_rows.len(),
-            }));
+            });
         } else {
-            app.context_menu.set(Some(ContextMenu::Message {
+            app.open_context_menu(ContextMenu::Message {
                 x,
                 y,
                 row_id: row.id,
@@ -2201,7 +2206,7 @@ fn MessageRow(
                 category: row.category,
                 role: row.role,
                 conv_count: 1,
-            }));
+            });
         }
     };
 
@@ -2263,7 +2268,11 @@ fn MessageRow(
                 <span>{move || swipe_left.get().1}</span>{move || icon(swipe_left.get().0)}
             </div>
             <div class="row"
-               class:unread=is_unread class:open=move || is_open.get() class:selected=move || is_selected.get()
+               class:unread=is_unread class:open=move || is_open.get()
+               class:keyboard-current=move || ctx.keyboard_item.with(|item| match item {
+                   Some(ItemKey::Row(target)) => *target == id || row_sig.with(|row| row.as_ref().is_some_and(|row| row.ids.contains(target))),
+                   _ => false,
+               }) class:selected=move || is_selected.get()
                style:--wire-c=move || row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default())
                on:pointerdown=on_down on:pointermove=on_move on:pointerup=on_up on:pointercancel=on_up
                on:contextmenu=move |ev| {
@@ -2271,7 +2280,7 @@ fn MessageRow(
                    ev.stop_propagation();
                    open_actions(ev.client_x() as f64, ev.client_y() as f64);
                }>
-                <a class="row-link" href=href on:click=on_click
+                <a class="row-link" href=href on:click=on_click data-ws-row=id
                    on:keydown=move |ev| {
                        if ev.key() == "ContextMenu" || (ev.shift_key() && ev.key() == "F10") {
                            ev.prevent_default();

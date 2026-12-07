@@ -9,7 +9,7 @@ use super::settings::SettingsPage;
 use super::sidebar::Sidebar;
 use super::{icon, logo};
 use crate::js;
-use crate::router::{Mailbox, Route};
+use crate::router::{self, Mailbox, Panel, Route};
 use crate::state::*;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
@@ -84,34 +84,43 @@ fn Shell() -> impl IntoView {
     let ctx = list::new_ctx(app);
     provide_context(ctx);
     provide_context(ReaderUnsubscribe::new());
-    let assistant_open = super::assistant::AssistantOpen(RwSignal::new(false));
-    provide_context(assistant_open);
+    let assistant_open = move || app.location.with(|location| location.panels.contains(&Panel::Assistant));
     provide_context(super::ai_reply::ReplyModelChoice(RwSignal::new(None)));
     let screen = Memo::new(move |_| match app.route.get() {
-        Route::Mail { .. } | Route::Compose | Route::Signup(_) | Route::Login(_) => Screen::Mail,
+        Route::Mail { .. } | Route::Compose | Route::Signup(_) | Route::Login(_) | Route::SignInCode => Screen::Mail,
         Route::Settings(_) => Screen::Settings,
-        Route::AddAccount | Route::Connected(_) => Screen::Onboarding,
+        Route::AddAccount | Route::AddAccountStep(_) | Route::Connected(_) => Screen::Onboarding,
     });
     let has_open = Memo::new(move |_| matches!(app.route.get(), Route::Mail { open: Some(_), .. }));
 
     shortcuts(app, ctx);
 
-    // Close the drawer on route change; exit fullscreen when no message is open.
-    Effect::new(move |_| {
-        app.route.track();
-        app.drawer.set(false);
-        if screen.get() != Screen::Mail || has_open.get() {
-            ctx.active_bundle.set(None);
+    Effect::new(move |previous: Option<Route>| {
+        let current = app.route.get();
+        if previous.as_ref().is_some_and(|previous| previous != &current) {
+            if !matches!(current, Route::Mail { open: None, .. }) {
+                ctx.active_bundle.set(None);
+            }
+            ctx.keyboard_item.set(None);
+            if is_narrow() {
+                match (previous.as_ref(), &current) {
+                    (Some(Route::Mail { mailbox: old, open: Some(id) }), Route::Mail { mailbox, open: None })
+                        if old == mailbox => {
+                            ctx.keyboard_item.set(Some(ItemKey::Row(*id)));
+                            list::focus_keyboard_item(ItemKey::Row(*id));
+                        }
+                    (_, Route::Mail { open: Some(_), .. }) => focus_after_layout(".reader-scroll"),
+                    _ => {}
+                }
+            }
         }
-        if screen.get() != Screen::Mail || !has_open.get() {
-            app.reader_fullscreen.set(false);
-        }
+        current
     });
 
     view! {
         <div class="app" class:has-open=move || has_open.get() class:drawer-open=move || app.drawer.get()
              class:screen-mail=move || screen.get() == Screen::Mail
-             class:assistant-open=move || screen.get() == Screen::Mail && assistant_open.0.get()
+             class:assistant-open=move || screen.get() == Screen::Mail && assistant_open()
              class:sidebar-collapsed=move || app.sidebar_collapsed.get()
              class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
              class:resizing=move || app.resizing.get()
@@ -126,7 +135,7 @@ fn Shell() -> impl IntoView {
                 }
             }>"Skip to content"</a>
             <Sidebar />
-            <div class="scrim" aria-hidden="true" on:click=move |_| app.drawer.set(false)></div>
+            <div class="scrim" aria-hidden="true" on:click=move |_| crate::router::close_panel(&crate::router::Panel::Drawer)></div>
             {move || match screen.get() {
                 Screen::Mail => view! { <MailList /> <Reader /> }.into_any(),
                 Screen::Settings => view! { <SettingsPage /> }.into_any(),
@@ -135,7 +144,7 @@ fn Shell() -> impl IntoView {
             <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
                 <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>{icon("pencil")}</button>
             </Show>
-            <Show when=move || screen.get() == Screen::Mail && assistant_open.0.get()>
+            <Show when=move || screen.get() == Screen::Mail && assistant_open()>
                 <super::assistant::AssistantPanel />
             </Show>
             <ComposeHost />
@@ -143,6 +152,10 @@ fn Shell() -> impl IntoView {
             <ContextMenuHost />
         </div>
     }
+}
+
+fn focus_after_layout(selector: &'static str) {
+    request_animation_frame(move || js::focus_el(selector));
 }
 
 fn typing_target(ev: &web_sys::KeyboardEvent) -> bool {
@@ -159,7 +172,11 @@ fn shortcuts(app: App, ctx: ListCtx) {
         let key = ev.key();
         if (ev.meta_key() || ev.ctrl_key()) && key.eq_ignore_ascii_case("k") {
             ev.prevent_default();
-            app.overlay.set(if app.overlay.get_untracked() == Overlay::Palette { Overlay::None } else { Overlay::Palette });
+            if app.overlay.get_untracked() == Overlay::Palette {
+                app.close_overlay();
+            } else if app.overlay.get_untracked() == Overlay::None {
+                app.open_overlay(Overlay::Palette);
+            }
             return;
         }
         if ev.meta_key() || ev.ctrl_key() || ev.alt_key() || typing_target(&ev) {
@@ -170,14 +187,21 @@ fn shortcuts(app: App, ctx: ListCtx) {
         }
         if app.context_menu.get_untracked().is_some() {
             if key == "Escape" {
-                app.context_menu.set(None);
+                app.close_context_menu();
                 ev.prevent_default();
             }
             return;
         }
         if app.overlay.get_untracked() != Overlay::None {
             if key == "Escape" {
-                app.overlay.set(Overlay::None);
+                app.close_overlay();
+            }
+            return;
+        }
+        if app.drawer.get_untracked() && key != "[" {
+            if key == "Escape" {
+                router::close_panel(&Panel::Drawer);
+                ev.prevent_default();
             }
             return;
         }
@@ -191,28 +215,41 @@ fn shortcuts(app: App, ctx: ListCtx) {
             Route::Mail { mailbox, .. } => mailbox.clone(),
             _ => Mailbox::All,
         };
+        let single_pane = is_narrow() || app.reader_fullscreen.get_untracked();
         let bundle = ctx.active_bundle.get_untracked();
-        let current = bundle.map(ItemKey::Bundle).or_else(|| open.map(ItemKey::Row));
-        let go = |item: ItemKey, activate: bool| {
-            match item {
-                ItemKey::Row(id) => {
-                    ctx.active_bundle.set(None);
-                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: Some(id) });
-                }
-                ItemKey::Bundle(sec) if activate => {
-                    if let Some(mailbox) = ctx.bundle_mailbox(sec) {
-                        ctx.active_bundle.set(None);
-                        app.navigate(Route::Mail { mailbox, open: None });
+        let focused = ev.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| {
+                el.get_attribute("data-ws-row").and_then(|id| id.parse().ok()).map(ItemKey::Row)
+                    .or_else(|| el.get_attribute("data-ws-bundle").and_then(|id| id.parse().ok()).map(ItemKey::Bundle))
+            });
+        let current = if single_pane && open.is_none() {
+            focused.or_else(|| ctx.keyboard_item.get_untracked()).or_else(|| bundle.map(ItemKey::Bundle))
+        } else {
+            bundle.map(ItemKey::Bundle).or_else(|| open.map(ItemKey::Row))
+        };
+        let activate = |item: ItemKey| match item {
+            ItemKey::Row(id) => {
+                ctx.active_bundle.set(None);
+                if mailbox == Mailbox::Role(FolderRole::Drafts)
+                    && app.messages.with_untracked(|messages| messages.get(&id).is_some_and(|m| m.flags.draft))
+                {
+                    super::compose::open_compose_draft(app, id);
+                } else {
+                    let route = Route::Mail { mailbox: mailbox.clone(), open: Some(id) };
+                    if open.is_some() && single_pane {
+                        router::replace_reader(&route);
+                    } else {
+                        app.navigate(route);
                     }
                 }
-                ItemKey::Bundle(sec) => {
-                    if open.is_some() {
-                        app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
-                    }
-                    ctx.active_bundle.set(Some(sec));
-                }
-                ItemKey::Section(_) => {}
             }
+            ItemKey::Bundle(sec) => {
+                if let Some(mailbox) = ctx.bundle_mailbox(sec) {
+                    ctx.active_bundle.set(None);
+                    app.navigate(Route::Mail { mailbox, open: None });
+                }
+            }
+            ItemKey::Section(_) => {}
         };
         let selected_ids = || -> Vec<MessageId> {
             let sel = app.selected.get_untracked();
@@ -239,9 +276,30 @@ fn shortcuts(app: App, ctx: ListCtx) {
         match key.as_str() {
             "j" | "J" | "ArrowDown" | "k" | "K" | "ArrowUp" if in_mail => {
                 let delta = if matches!(key.as_str(), "j" | "J" | "ArrowDown") { 1 } else { -1 };
-                if let Some(item) = ctx.adjacent_item(current, delta) {
-                    js::focus_el(".scroller");
-                    go(item, false);
+                if single_pane && open.is_some() {
+                    // The hardware arrows scroll the visible reader on phones.
+                    // Explicit J/K shortcuts still move between conversations.
+                    if matches!(key.as_str(), "ArrowUp" | "ArrowDown") {
+                        handled = false;
+                    } else if let Some(id) = open.and_then(|id| ctx.neighbor(id, delta)) {
+                        activate(ItemKey::Row(id));
+                    }
+                } else if let Some(item) = ctx.adjacent_item(current, delta) {
+                    if single_pane {
+                        ctx.keyboard_item.set(Some(item));
+                        list::focus_keyboard_item(item);
+                    } else {
+                        js::focus_el(".scroller");
+                        match item {
+                            ItemKey::Bundle(sec) => {
+                                if open.is_some() {
+                                    router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
+                                }
+                                ctx.active_bundle.set(Some(sec));
+                            }
+                            _ => activate(item),
+                        }
+                    }
                 }
             }
             "Enter" | "o" if in_mail && (open.is_none() || bundle.is_some()) => {
@@ -250,9 +308,10 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     .is_some_and(|el| el.closest("a[href], button").ok().flatten().is_some());
                 if native_activation {
                     handled = false;
-                } else if let Some(item) = bundle.filter(|sec| ctx.bundle_mailbox(*sec).is_some())
-                    .map(ItemKey::Bundle).or_else(|| ctx.adjacent_item(None, 1)) {
-                    go(item, true);
+                } else if let Some(item) = current.or_else(|| ctx.adjacent_item(None, 1)) {
+                    activate(item);
+                } else {
+                    handled = false;
                 }
             }
             "ArrowRight" if in_mail && !ev.shift_key() => {
@@ -261,16 +320,17 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     .is_some_and(|el| el.closest("[role=\"tablist\"]").ok().flatten().is_some());
                 if in_tablist {
                     handled = false;
-                } else if let Some(sec) = bundle.filter(|sec| ctx.bundle_mailbox(*sec).is_some()) {
-                    go(ItemKey::Bundle(sec), true);
-                    js::focus_el(".scroller");
                 } else if open.is_none() {
-                    if let Some(item) = ctx.adjacent_item(None, 1) {
-                        js::focus_el(".scroller");
-                        go(item, true);
+                    if let Some(item) = current.or_else(|| ctx.adjacent_item(None, 1)) {
+                        if !single_pane {
+                            js::focus_el(".scroller");
+                        }
+                        activate(item);
                     } else {
                         handled = false;
                     }
+                } else if single_pane {
+                    handled = false;
                 } else {
                     js::focus_el(".reader-scroll");
                 }
@@ -282,16 +342,16 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 if in_tablist {
                     handled = false;
                 } else if app.reader_fullscreen.get_untracked() {
-                    app.reader_fullscreen.set(false);
+                    crate::router::close_panel(&crate::router::Panel::ReaderFullscreen);
                 } else if open.is_some() {
-                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
-                    js::focus_el(".scroller");
+                    router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
+                    if !single_pane { focus_after_layout(".scroller"); }
                 } else if let Some(parent) = mailbox.parent_inbox() {
-                    app.navigate(Route::Mail { mailbox: parent, open: None });
+                    router::close_to_route(Route::Mail { mailbox: parent, open: None });
                     js::focus_el(".scroller");
                 } else if bundle.is_some() {
                     ctx.active_bundle.set(None);
-                } else if !app.search.get_untracked().is_empty() {
+                } else if matches!(mailbox, Mailbox::Search(_)) || !app.search.get_untracked().is_empty() {
                     app.clear_search();
                 } else if mailbox != Mailbox::All {
                     app.navigate(Route::Mail { mailbox: Mailbox::All, open: None });
@@ -302,18 +362,18 @@ fn shortcuts(app: App, ctx: ListCtx) {
             }
             "Escape" => {
                 if app.reader_fullscreen.get_untracked() {
-                    app.reader_fullscreen.set(false);
+                    crate::router::close_panel(&crate::router::Panel::ReaderFullscreen);
                 } else if app.selected.with_untracked(|s| !s.is_empty()) {
                     app.clear_selection();
                 } else if app.drawer.get_untracked() {
-                    app.drawer.set(false);
+                    crate::router::close_panel(&crate::router::Panel::Drawer);
                 } else if open.is_some() {
-                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+                    router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
                 } else if bundle.is_some() {
                     ctx.active_bundle.set(None);
                 } else if let Some(parent) = mailbox.parent_inbox() {
-                    app.navigate(Route::Mail { mailbox: parent, open: None });
-                } else if !app.search.get_untracked().is_empty() {
+                    router::close_to_route(Route::Mail { mailbox: parent, open: None });
+                } else if matches!(mailbox, Mailbox::Search(_)) || !app.search.get_untracked().is_empty() {
                     app.clear_search();
                 } else {
                     handled = false;
@@ -325,7 +385,7 @@ fn shortcuts(app: App, ctx: ListCtx) {
                     .and_then(|v| v.as_f64())
                     .is_some_and(|w| w < 1100.0);
                 if narrow {
-                    app.drawer.update(|d| *d = !*d);
+                    router::toggle_panel(Panel::Drawer);
                 } else {
                     app.toggle_sidebar();
                 }
@@ -363,13 +423,13 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 let had_sel = app.selected.with_untracked(|s| !s.is_empty());
                 act_selected_or_open(MessageAction::MarkUnread);
                 if !had_sel && open.is_some() {
-                    app.navigate(Route::Mail { mailbox: mailbox.clone(), open: None });
+                    router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
                 }
             }
             "v" if in_mail && has_target => {
                 let sel_ids = selected_ids();
                 let ids = if !sel_ids.is_empty() { sel_ids } else { ctx.ids_for(open.unwrap()) };
-                app.overlay.set(Overlay::Move(ids));
+                app.open_overlay(Overlay::Move(ids));
             }
             "r" | "a" | "f" if open.is_some() => {
                 let ids = ctx.ids_for(open.unwrap());
@@ -383,13 +443,12 @@ fn shortcuts(app: App, ctx: ListCtx) {
             }
             "c" => app.open_compose(ComposeInit::blank()),
             "/" if in_mail => js::focus_el("#search"),
-            "?" => app.overlay.set(Overlay::Help),
+            "?" => app.open_overlay(Overlay::Help),
             _ => handled = false,
         }
         if handled {
             ev.prevent_default();
         }
-        let _ = is_narrow;
     });
     on_cleanup(move || handle.remove());
 }

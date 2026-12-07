@@ -58,7 +58,7 @@ pub fn SettingsPage() -> impl IntoView {
         <main class="pane settings" id="main" class:has-section=move || !section.get().is_empty()>
             <nav class="settings-nav" aria-label="Settings sections">
                 <div class="settings-nav-head">
-                    <button type="button" class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| app.drawer.set(true)>{icon("menu")}</button>
+                    <button type="button" class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| crate::router::open_panel(crate::router::Panel::Drawer)>{icon("menu")}</button>
                     <h1 tabindex="-1">"Settings"</h1>
                 </div>
                 <div class="settings-nav-items">
@@ -82,7 +82,7 @@ pub fn SettingsPage() -> impl IntoView {
             </nav>
             <div class="settings-body" node_ref=body>
                 <div class="settings-section-header">
-                    <a class="btn ghost only-mobile settings-back" href="#/settings">{icon("chevron-left")}"Settings"</a>
+                    <a class="btn ghost only-mobile settings-back" href="#/settings" data-history-back="">{icon("chevron-left")}"Settings"</a>
                 </div>
                 {move || match active.get().as_str() {
                     "accounts" => view! { <AccountsSection /> }.into_any(),
@@ -1019,11 +1019,11 @@ fn BackupSection() -> impl IntoView {
             <div class="set-card">
                 <div class="set-row">
                     <div class="set-text"><span class="set-label">"Back up accounts"</span><p>"Downloads wireshock-backup-DATE.wireshock, encrypted with AES-256-GCM."</p></div>
-                    <button class="btn primary sm" on:click=move |_| app.overlay.set(Overlay::Backup)>{icon("download")}"Back up"</button>
+                    <button class="btn primary sm" on:click=move |_| app.open_overlay(Overlay::Backup)>{icon("download")}"Back up"</button>
                 </div>
                 <div class="set-row">
                     <div class="set-text"><span class="set-label">"Restore from backup"</span><p>"Adds the accounts from a .wireshock file to this WireShock."</p></div>
-                    <button class="btn sm" on:click=move |_| app.overlay.set(Overlay::Restore)>{icon("upload")}"Restore"</button>
+                    <button class="btn sm" on:click=move |_| app.open_overlay(Overlay::Restore)>{icon("upload")}"Restore"</button>
                 </div>
             </div>
         </section>

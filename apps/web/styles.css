@@ -1341,7 +1341,8 @@ textarea:focus {
 .row:hover {
   background: var(--surface);
 }
-.row.open {
+.row.open,
+.row.keyboard-current {
   background: var(--accent-soft);
 }
 .row.open::after {
@@ -4735,7 +4736,8 @@ textarea {
 .category-link:hover {
   background: var(--accent-softer);
 }
-.category-link[aria-current="page"] {
+.category-link[aria-current="page"],
+.category-link.keyboard-current {
   background: var(--accent-soft);
 }
 .category-link[aria-current="page"]::before {

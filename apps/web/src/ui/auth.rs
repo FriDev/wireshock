@@ -73,6 +73,8 @@ pub fn AuthScreen() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let dev = RwSignal::new(None::<(Option<String>, Option<String>)>);
     let invite = RwSignal::new(String::new());
+    let from = RwSignal::new(Mode::SignIn);
+    let code_for = RwSignal::new(None::<String>);
     // Invite links (`#/signup?invite=`) and server redirects after a failed
     // link / Google sign-in (`#/login?error=`), also on in-page navigation.
     Effect::new(move |_| match app.route.get() {
@@ -85,10 +87,18 @@ pub fn AuthScreen() -> impl IntoView {
             error.set(e.map(|e| policy_message(&e, "Sign-in didn't complete. Please try again.")));
             mode.set(if setup() { Mode::SignUp } else { Mode::SignIn });
         }
-        _ => {}
+        Route::SignInCode if code_for.with_untracked(Option::is_some) => {
+            email.set(code_for.get_untracked().unwrap_or_default());
+            error.set(None);
+            mode.set(Mode::CodeSent);
+            request_animation_frame(|| js::focus_el("#auth-code"));
+        }
+        Route::SignInCode => crate::router::replace(&Route::Login(None)),
+        _ => {
+            error.set(None);
+            mode.set(if setup() { Mode::SignUp } else { Mode::SignIn });
+        }
     });
-    // Mode the code was requested from (back button target).
-    let from = RwSignal::new(Mode::SignIn);
     let methods = app.methods;
     let demo = app.demo;
     let signups = move || app.server_info.with(|i| i.as_ref().map(|i| i.signups.clone()).unwrap_or_else(|| "open".into()));
@@ -174,6 +184,7 @@ pub fn AuthScreen() -> impl IntoView {
     let send_email = move || {
         if busy.get_untracked() { return; }
         error.set(None);
+        let request_route = app.route.get_untracked();
         let em = email.get_untracked().trim().to_string();
         let requested_from = match mode.get_untracked() {
             Mode::CodeSent => from.get_untracked(),
@@ -190,15 +201,20 @@ pub fn AuthScreen() -> impl IntoView {
         }
         pending.set(Some("Sending a code…"));
         spawn_local(async move {
-            match api::post::<_, serde_json::Value>("/api/auth/magic-link", &MagicLinkRequest { email: em, invite_code: invite_code() }).await {
+            match api::post::<_, serde_json::Value>("/api/auth/magic-link", &MagicLinkRequest { email: em.clone(), invite_code: invite_code() }).await {
                 Ok(v) => {
                     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
                     let (l, c) = (s("dev_link"), s("dev_code"));
                     dev.set(if l.is_some() || c.is_some() { Some((l, c)) } else { None });
                     code.set(String::new());
                     from.set(requested_from);
-                    mode.set(Mode::CodeSent);
-                    js::focus_el("#auth-code");
+                    code_for.set(Some(em));
+                    if app.route.get_untracked() == request_route {
+                        app.navigate(Route::SignInCode);
+                    }
+                    if request_route == Route::SignInCode {
+                        request_animation_frame(|| js::focus_el("#auth-code"));
+                    }
                 }
                 Err(e) => error.set(Some(api_error(e))),
             }
@@ -255,7 +271,15 @@ pub fn AuthScreen() -> impl IntoView {
     let switch = move |to: Mode| {
         if busy.get_untracked() { return; }
         error.set(None);
-        mode.set(to);
+        let target = match to {
+            Mode::SignUp => Route::Signup(invite_code()),
+            _ => Route::Login(None),
+        };
+        if mode.get_untracked() == Mode::CodeSent {
+            crate::router::back_or_replace(target);
+        } else {
+            app.navigate(target);
+        }
     };
 
     let setup_address = move || app.server_info.with(|info| info.as_ref().map(|i| i.public_url.clone()).unwrap_or_default());

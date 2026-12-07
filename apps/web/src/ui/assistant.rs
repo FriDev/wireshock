@@ -8,7 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 use wireshock_types::{AssistantAction, AssistantMail, AssistantReview, McpPermission};
 
 use super::icon;
-use crate::{api, js, state::app};
+use crate::{api, js, router::{self, Panel}, state::app};
 
 const CLIENTS: &[(&str, &str)] = &[
     ("claude-code", "Claude Code"),
@@ -19,9 +19,6 @@ const CLIENTS: &[(&str, &str)] = &[
     ("google-adk", "Google ADK"),
 ];
 
-#[derive(Clone, Copy)]
-pub struct AssistantOpen(pub RwSignal<bool>);
-
 #[derive(Clone, Deserialize)]
 struct Credential {
     endpoint: String,
@@ -30,14 +27,14 @@ struct Credential {
 
 #[component]
 pub fn AssistantToggle() -> impl IntoView {
-    let open = expect_context::<AssistantOpen>().0;
     let app = app();
+    let open = move || app.location.with(|location| location.panels.contains(&Panel::Assistant));
     view! {
         <Show when=move || !app.demo.get()>
-            <button type="button" class="icon-btn assistant-toggle" class:on=move || open.get()
-                aria-label="AI assistant" title="AI assistant" aria-expanded=move || open.get().to_string()
-                aria-controls=move || open.get().then_some("assistant-panel")
-                on:click=move |_| open.update(|value| *value = !*value)>
+            <button type="button" class="icon-btn assistant-toggle" class:on=move || open()
+                aria-label="AI assistant" title="AI assistant" aria-expanded=move || open().to_string()
+                aria-controls=move || open().then_some("assistant-panel")
+                on:click=move |_| router::toggle_panel(Panel::Assistant)>
                 {icon("sparkles")}
             </button>
         </Show>
@@ -46,7 +43,6 @@ pub fn AssistantToggle() -> impl IntoView {
 
 #[component]
 pub fn AssistantPanel() -> impl IntoView {
-    let open = expect_context::<AssistantOpen>().0;
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let refresh = RwSignal::new(0);
@@ -96,7 +92,7 @@ pub fn AssistantPanel() -> impl IntoView {
                 ev.stop_propagation();
                 if ev.key() == "Escape" {
                     ev.prevent_default();
-                    open.set(false);
+                    router::close_panel(&Panel::Assistant);
                 } else if fullscreen.get_untracked() {
                     if let Some(panel) = panel.get_untracked() {
                         super::overlays::trap_tab(&ev, &panel);
@@ -107,7 +103,7 @@ pub fn AssistantPanel() -> impl IntoView {
                 {icon("sparkles")}
                 <h2 id="assistant-title">"AI assistant"</h2>
                 <button node_ref=close_button type="button" class="icon-btn" aria-label="Close AI assistant"
-                    on:click=move |_| open.set(false)>{icon("x")}</button>
+                    on:click=move |_| router::close_panel(&Panel::Assistant)>{icon("x")}</button>
             </header>
             <div class="assistant-body">
                 <section class="assistant-section" aria-labelledby="assistant-review-title">

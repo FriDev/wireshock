@@ -54,7 +54,7 @@ pub fn Sidebar() -> impl IntoView {
         if ev.key() == "Escape" {
             ev.prevent_default();
             ev.stop_propagation();
-            app.drawer.set(false);
+            router::close_panel(&router::Panel::Drawer);
         } else if let Some(nav) = panel.get_untracked() {
             super::overlays::trap_tab(&ev, &nav);
         }
@@ -92,19 +92,19 @@ pub fn Sidebar() -> impl IntoView {
         let href = router::to_hash(&Route::Mail { mailbox: mb, open: None });
         let on_ctx = move |ev: leptos::ev::MouseEvent| {
             ev.prevent_default();
-            app.context_menu.set(Some(ContextMenu::Sidebar {
+            app.open_context_menu(ContextMenu::Sidebar {
                 x: ev.client_x() as f64,
                 y: ev.client_y() as f64,
                 mailbox: mb_ctx.clone(),
                 account_id: None,
                 label: label.to_string(),
                 unread: if muted_count { 0 } else { count.get_untracked() },
-            }));
+            });
         };
         view! {
             <a class="nav-item" href=href class:active=active aria-current=move || active.get().then_some("page")
                data-rail-label=label
-               on:click=move |_| app.drawer.set(false) on:contextmenu=on_ctx>
+               on:contextmenu=on_ctx>
                 {icon(ic)}<span class="nav-label">{label}</span>
                 <NavCount count=count muted=muted_count />
             </a>
@@ -122,9 +122,9 @@ pub fn Sidebar() -> impl IntoView {
                     on:click=move |_| app.toggle_sidebar()>
                     {move || icon(if app.sidebar_collapsed.get() { "panel-left-open" } else { "panel-left-close" })}
                 </button>
-                <button type="button" class="icon-btn only-mobile-tablet drawer-close" aria-label="Close navigation" on:click=move |_| app.drawer.set(false)>{icon("x")}</button>
+                <button type="button" class="icon-btn only-mobile-tablet drawer-close" aria-label="Close navigation" on:click=move |_| crate::router::close_panel(&crate::router::Panel::Drawer)>{icon("x")}</button>
             </div>
-            <button class="btn primary compose-btn hide-mobile" data-rail-label="Compose (C)" aria-label="Compose" on:click=move |_| { app.open_compose(ComposeInit::blank()); app.drawer.set(false); }>
+            <button class="btn primary compose-btn hide-mobile" data-rail-label="Compose (C)" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>
                 {icon("pencil")}<span>"Compose"</span><kbd>"C"</kbd>
             </button>
             <div class="side-scroll">
@@ -136,7 +136,7 @@ pub fn Sidebar() -> impl IntoView {
                 <div class="nav-group">
                     <div class="nav-heading">
                         <span>"Accounts"</span>
-                        <a class="icon-btn sm" href="#/add-account" aria-label="Add account" data-rail-label="Add account" on:click=move |_| app.drawer.set(false)>{icon("plus")}</a>
+                        <a class="icon-btn sm" href="#/add-account" aria-label="Add account" data-rail-label="Add account">{icon("plus")}</a>
                     </div>
                     <For each=move || app.accounts.get() key=|a| format!("{}{}{}{:?}", a.id, a.color, a.display_name, a.status) let:acc>
                         <AccountNav acc current expanded />
@@ -158,7 +158,7 @@ pub fn Sidebar() -> impl IntoView {
                         <div class="nav-heading">
                             <span>"Tags"</span>
                             <a class="icon-btn sm" href="#/settings/tags" aria-label="Manage tags"
-                                data-rail-label="Manage tags" on:click=move |_| app.drawer.set(false)>{icon("plus")}</a>
+                                data-rail-label="Manage tags">{icon("plus")}</a>
                         </div>
                         <For each=move || app.settings.with(|s| s.tags.tags.clone())
                             key=|tag| (tag.id, tag.name.clone(), tag.color.clone(), tag.emoji.clone())
@@ -168,8 +168,7 @@ pub fn Sidebar() -> impl IntoView {
                                 <a class="nav-item" href=format!("#/tag/{id}")
                                     data-rail-label=tag.name.clone() aria-label=tag.name.clone()
                                     class:active=move || current.get() == Some(Mailbox::Tag(id))
-                                    aria-current=move || (current.get() == Some(Mailbox::Tag(id))).then_some("page")
-                                    on:click=move |_| app.drawer.set(false)>
+                                    aria-current=move || (current.get() == Some(Mailbox::Tag(id))).then_some("page")>
                                     <span class="mail-tag-icon" style:--mail-tag-color=tag.color aria-hidden="true">{tag.emoji}</span>
                                     <span class="nav-label">{tag.name.clone()}</span>
                                 </a>
@@ -179,7 +178,7 @@ pub fn Sidebar() -> impl IntoView {
                 </Show>
             </div>
             <div class="side-foot">
-                <a class="nav-item" href="#/settings" data-rail-label="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_)) on:click=move |_| app.drawer.set(false)>
+                <a class="nav-item" href="#/settings" data-rail-label="Settings" class:active=move || matches!(app.route.get(), Route::Settings(_))>
                     {icon("settings")}<span class="nav-label">"Settings"</span>
                 </a>
                 <div class="sync-state" role="status">
@@ -255,17 +254,16 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
         <div class="acc-nav">
             <a class="nav-item acc" href=router::to_hash(&Route::Mail { mailbox: mb, open: None }) class:active=active
                aria-current=move || active.get().then_some("page") data-rail-label=rail_label
-               on:click=move |_| app.drawer.set(false)
                on:contextmenu=move |ev| {
                    ev.prevent_default();
-                   app.context_menu.set(Some(ContextMenu::Sidebar {
+                   app.open_context_menu(ContextMenu::Sidebar {
                        x: ev.client_x() as f64,
                        y: ev.client_y() as f64,
                        mailbox: mb_ctx.clone(),
                        account_id: Some(id_ctx.clone()),
                        label: label_ctx.clone(),
                        unread: unread.get_untracked(),
-                   }));
+                   });
                }>
                 {dot(acc.color.clone())}
                 <span class="nav-label">{label}</span>
@@ -283,7 +281,7 @@ fn AccountNav(acc: Account, current: Memo<Option<Mailbox>>, expanded: RwSignal<H
                             let is_active = move || current.get() == Some(Mailbox::Folder(fid));
                             view! {
                                 <a class="nav-item folder" href=router::to_hash(&Route::Mail { mailbox: Mailbox::Folder(fid), open: None })
-                                   class:active=is_active style=format!("--depth:{}", depth.min(4)) on:click=move |_| app.drawer.set(false)>
+                                   class:active=is_active style=format!("--depth:{}", depth.min(4))>
                                     {icon(role_icon(f.role))}
                                     <span class="nav-label">{f.name.clone()}</span>
                                     <span class="nav-count muted">{move || { let n = app.visible_unread(&f); if n > 0 { n.to_string() } else { String::new() } }}</span>
