@@ -387,32 +387,6 @@ impl App {
         }
     }
 
-    pub async fn restore_compose(&self) {
-        if self.compose_snapshot.with_value(Option::is_some) {
-            return;
-        }
-        let Some(id) = self.location.with_untracked(|location| {
-            location.compose_id().filter(|id| !id.is_empty()).map(str::to_string)
-        }) else { return };
-        let draft = crate::sync::draft_get(&id).await;
-        let init = if let Some(draft) = draft {
-            Some(ComposeInit::from(draft))
-        } else {
-            let message_id = web_sys::window().and_then(|w| w.session_storage().ok().flatten())
-                .and_then(|storage| storage.get_item(&format!("ws-compose:{id}")).ok().flatten())
-                .and_then(|id| id.parse().ok());
-            match message_id {
-                Some(message_id) => crate::ui::compose::server_draft_init(*self, message_id).await,
-                None => None,
-            }
-        };
-        if let Some(init) = init {
-            if self.location.with_untracked(|location| location.compose_id() == Some(id.as_str())) {
-                self.compose.set(Some(init));
-            }
-        }
-    }
-
     pub fn apply_location(&self, location: Location) {
         let previous = self.location.get_untracked();
         let old_compose = previous.compose_id();
@@ -423,10 +397,10 @@ impl App {
                     self.compose_snapshot.set_value(Some((id.to_string(), save())));
                 }
             }
-            let init = new_compose.map(|id| {
+            let init = new_compose.and_then(|id| {
                 self.compose_snapshot.with_value(|snapshot| snapshot.as_ref()
                     .filter(|(key, _)| key == id).map(|(_, init)| init.clone()))
-                    .unwrap_or_else(ComposeInit::blank)
+                    .or_else(|| id.is_empty().then(ComposeInit::blank))
             });
             self.compose.set(init);
         }

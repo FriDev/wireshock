@@ -326,7 +326,7 @@ pub fn boot(app: App) {
                 && app.phase.get() == Phase::Ready
                 && matches!(app.route.get(), Route::Mail { .. })
                 && !app.accounts.with(|accounts| accounts.is_empty())
-                && app.compose.get().is_none()
+                && app.location.with(|location| location.compose_id().is_none())
                 && app.overlay.get() == Overlay::None
                 && app.outbox_count.get() == 0
                 && app.online.get()
@@ -413,7 +413,6 @@ async fn start(app: App) {
                 }
                 if app.user.get_untracked().is_some() {
                     // Offline (or server hiccup) with a cached session: run from cache.
-                    app.restore_compose().await;
                     app.phase.set(Phase::Ready);
                     wire_live(app);
                 } else {
@@ -472,7 +471,6 @@ pub async fn use_session(app: App, user: User) {
     load_cache(app).await;
     meta_set("user", &user).await;
     app.user.set(Some(user));
-    app.restore_compose().await;
     app.phase.set(Phase::Ready);
     after_sign_in(app).await;
 }

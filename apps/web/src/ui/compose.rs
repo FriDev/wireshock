@@ -40,39 +40,43 @@ pub fn parse_addr(s: &str) -> Option<Address> {
     valid.then_some(Address { name, email })
 }
 
-/// Open an existing server/IMAP draft directly in the Compose editor.
+/// Open the composer immediately, then load the saved draft into it.
 pub fn open_compose_draft(app: App, id: MessageId) {
-    let route = app.route.get_untracked();
-    spawn_local(async move {
-        if let Some(init) = server_draft_init(app, id).await {
-            if app.route.get_untracked() == route {
-                app.open_compose(init);
-            }
-        } else {
-            app.toast_err("Couldn't open that draft.");
-        }
-    });
+    let key = format!("draft-{id}");
+    if app.location.with_untracked(|location| location.compose_id() == Some(key.as_str())) {
+        router::set_compose_minimized(false);
+    } else {
+        router::open_compose(key);
+    }
 }
 
-pub(crate) async fn server_draft_init(app: App, id: MessageId) -> Option<ComposeInit> {
-    let detail = sync::load_body(app, id).await.ok();
-    let m = app.messages.with_untracked(|map| map.get(&id).cloned())
-        .or_else(|| detail.as_ref().map(|d| d.summary.clone()))?;
-    let mut c = ComposeInit::blank();
-    c.account_id = Some(m.account_id.clone());
-    c.to = m.to.clone();
-    c.cc = m.cc.clone();
-    c.bcc = detail.as_ref().map(|d| d.bcc.clone()).unwrap_or_default();
-    c.subject = m.subject.clone();
-    c.draft_message_id = Some(id);
-    c.html = match &detail {
-        Some(d) => match &d.html {
-            Some(h) if !h.trim().is_empty() => sanitize_rich_html(h),
-            _ => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
-        },
-        None => sync::html_escape(&m.snippet),
+async fn load_compose(app: App, key: &str) -> Result<ComposeInit, String> {
+    if let Some(draft) = sync::draft_get(key).await {
+        return Ok(draft.into());
+    }
+    // If this draft synced during an earlier edit, use its replacement ID.
+    let message = web_sys::window().and_then(|window| window.session_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(&format!("ws-compose:{key}")).ok().flatten())
+        .and_then(|id| id.parse().ok())
+        .or_else(|| key.strip_prefix("draft-").and_then(|id| id.parse().ok()));
+    let Some(id) = message else { return Ok(ComposeInit::blank()) };
+    let detail = sync::load_body(app, id).await.map_err(|error| error.message())?;
+    let m = detail.summary;
+    if !m.flags.draft && app.folder_role(m.folder_id) != FolderRole::Drafts {
+        return Err("This message is no longer a draft.".into());
+    }
+    let mut init = ComposeInit::blank();
+    init.account_id = Some(m.account_id);
+    init.to = m.to;
+    init.cc = m.cc;
+    init.bcc = detail.bcc;
+    init.subject = m.subject;
+    init.draft_message_id = Some(id);
+    init.html = match detail.html {
+        Some(html) if !html.trim().is_empty() => sanitize_rich_html(&html),
+        _ => sync::html_escape(detail.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
     };
-    Some(c)
+    Ok(init)
 }
 
 fn contacts(app: App) -> Vec<Address> {
@@ -328,6 +332,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let link_open = RwSignal::new(false);
     let link_url = RwSignal::new(String::new());
     let dragging = RwSignal::new(false);
+    let resumed = init.draft_message_id.is_some() || init.draft_id.is_some();
     let custom_when = RwSignal::new(String::new());
     let draft_id = init.draft_id.clone().or_else(|| app.location.with_untracked(|location| {
         location.compose_id().filter(|id| !id.is_empty()).map(str::to_string)
@@ -840,7 +845,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <button class="icon-btn sm" aria-label="Close and save draft" title="Close" on:click=move |_| close(true)>{icon("x")}</button>
                 </div>
             </Show>
-            <div class="compose" node_ref=panel class:fullscreen=move || fullscreen.get() class:hidden=move || minimized.get() class:dragging=move || dragging.get()
+            <div class="compose" class:draft-resumed=resumed node_ref=panel class:fullscreen=move || fullscreen.get() class:hidden=move || minimized.get() class:dragging=move || dragging.get()
                  role="dialog" aria-modal=move || modal.get().to_string() aria-label=title
                  on:dragover=on_dragover on:dragleave=on_dragleave on:drop=on_drop>
                 <Show when=move || dragging.get()>
@@ -1067,11 +1072,88 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     }
 }
 
-/// Wrapper that mounts the compose sheet when `app.compose` is set.
+#[component]
+fn OpeningDraft(compose_key: String) -> impl IntoView {
+    let app = app();
+    let retry = RwSignal::new(0u32);
+    let panel = NodeRef::<html::Div>::new();
+    let close_button = NodeRef::<html::Button>::new();
+    let key = StoredValue::new(compose_key);
+    super::overlays::restore_focus_on_cleanup();
+
+    let draft = LocalResource::new(move || {
+        let attempt = retry.get();
+        let key = key.get_value();
+        async move { (attempt, load_compose(app, &key).await) }
+    });
+    Effect::new(move |_| {
+        if let Some((_, Ok(init))) = draft.get() {
+            if app.location.with_untracked(|location| location.compose_id() == Some(key.get_value().as_str())) {
+                app.compose.set(Some(init));
+            }
+        }
+    });
+    Effect::new(move |_| {
+        if let Some(button) = close_button.get() {
+            let _ = button.focus();
+        }
+    });
+    let on_key = move |event: web_sys::KeyboardEvent| {
+        if event.key() == "Escape" {
+            event.prevent_default();
+            event.stop_propagation();
+            router::close_compose();
+        } else if super::reader::is_narrow() {
+            if let Some(panel) = panel.get_untracked() {
+                super::overlays::trap_tab(&event, &panel);
+            }
+        }
+    };
+    view! {
+        <div class="compose-layer">
+            <div class="compose draft-opening" role="dialog" aria-label="Draft"
+                 aria-modal=move || super::reader::is_narrow().then_some("true")
+                 node_ref=panel on:keydown=on_key>
+                <header class="compose-head">
+                    <div class="compose-heading"><h2>"Draft"</h2></div>
+                    <button type="button" class="icon-btn" aria-label="Close draft" node_ref=close_button
+                        on:click=move |_| router::close_compose()>{icon("x")}</button>
+                </header>
+                <div class="draft-opening-content">
+                    {move || {
+                        let current_attempt = retry.get();
+                        match draft.get() {
+                            Some((attempt, Err(message))) if attempt == current_attempt => view! {
+                                <p class="form-error" role="alert">{message}</p>
+                                <button type="button" class="btn primary" on:click=move |_| {
+                                    if let Some(button) = close_button.get_untracked() {
+                                        let _ = button.focus();
+                                    }
+                                    retry.update(|attempt| *attempt = attempt.wrapping_add(1));
+                                }>"Try again"</button>
+                            }.into_any(),
+                            _ => view! {
+                                <p role="status"><super::ai_reply::FlowLoading label="Opening draft…" /></p>
+                            }.into_any(),
+                        }
+                    }}
+                </div>
+            </div>
+        </div>
+    }
+}
+
 #[component]
 pub fn ComposeHost() -> impl IntoView {
     let app = app();
+    // Minimize and fullscreen changes leave the current load and editor mounted.
+    let pending = Memo::new(move |_| {
+        app.location.with(|location| location.compose_id().map(str::to_owned))
+    });
     view! {
-        {move || app.compose.get().map(|init| view! { <Compose init /> })}
+        {move || match app.compose.get() {
+            Some(init) => view! { <Compose init /> }.into_any(),
+            None => pending.get().map(|compose_key| view! { <OpeningDraft compose_key /> }).into_any(),
+        }}
     }
 }
