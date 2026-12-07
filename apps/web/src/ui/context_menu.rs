@@ -29,7 +29,7 @@ fn clamp_pos(x: f64, y: f64, menu_w: f64, menu_h: f64) -> (f64, f64) {
 #[component]
 pub fn ContextMenuHost() -> impl IntoView {
     let app = app();
-    let close = move || app.context_menu.set(None);
+    let close = move || app.close_context_menu();
 
     // Close on scroll or window blur.
     let blur_h = window_event_listener(leptos::ev::blur, move |_| close());
@@ -72,7 +72,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
         }
     });
 
-    let close = move || app.context_menu.set(None);
+    let close = move || app.close_context_menu();
 
     let on_key = move |ev: leptos::ev::KeyboardEvent| {
         let key = ev.key();
@@ -150,7 +150,6 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                         let in_archived = matches!(role, FolderRole::Archive | FolderRole::All | FolderRole::Trash | FolderRole::Spam);
                         let run_act = move |action: MessageAction| {
                             let target = ids_sv.get_value();
-                            close();
                             if conv_count > 1 {
                                 app.clear_selection();
                             }
@@ -168,6 +167,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                             if is_open && leaves && conv_count == 1 {
                                 super::reader::act_on_open(app, action);
                             } else {
+                                close();
                                 sync::act(app, target, action);
                             }
                         };
@@ -193,13 +193,13 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                             } else {
                                 view! {
                                     {(conv_count == 1).then(|| view! {
-                                        <button class="ctx-item" role="menuitem" on:click=move |_| { close(); open_compose_reply(app, ComposeMode::Reply, last_msg_id()); }>
+                                        <button class="ctx-item" role="menuitem" on:click=move |_| { let id = last_msg_id(); close(); open_compose_reply(app, ComposeMode::Reply, id); }>
                                             {icon("reply")}<span>"Reply"</span><kbd>"R"</kbd>
                                         </button>
-                                        <button class="ctx-item" role="menuitem" on:click=move |_| { close(); open_compose_reply(app, ComposeMode::ReplyAll, last_msg_id()); }>
+                                        <button class="ctx-item" role="menuitem" on:click=move |_| { let id = last_msg_id(); close(); open_compose_reply(app, ComposeMode::ReplyAll, id); }>
                                             {icon("reply-all")}<span>"Reply all"</span><kbd>"A"</kbd>
                                         </button>
-                                        <button class="ctx-item" role="menuitem" on:click=move |_| { close(); open_compose_reply(app, ComposeMode::Forward, last_msg_id()); }>
+                                        <button class="ctx-item" role="menuitem" on:click=move |_| { let id = last_msg_id(); close(); open_compose_reply(app, ComposeMode::Forward, id); }>
                                             {icon("forward")}<span>"Forward"</span><kbd>"F"</kbd>
                                         </button>
                                         <div class="ctx-sep" role="separator"></div>
@@ -214,7 +214,6 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                     </button>
                                     {super::overlays::has_snoozable(app, &ids_sv.get_value()).then(|| view! {
                                         <button class="ctx-item" role="menuitem" on:click=move |_| {
-                                            close();
                                             super::overlays::open_snooze(app, ids_sv.get_value());
                                         }>{icon("clock")}<span>{if matches!(app.route.get_untracked(), Route::Mail { mailbox: Mailbox::Snoozed, .. }) { "Manage snooze" } else { "Snooze" }}</span><kbd>"S"</kbd></button>
                                     })}
@@ -233,8 +232,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                                     }}
                                     <button class="ctx-item" role="menuitem" on:click=move |_| {
                                         let target = ids_sv.get_value();
-                                        close();
-                                        app.overlay.set(Overlay::Move(target));
+                                        app.open_overlay(Overlay::Move(target));
                                     }>
                                         {icon("move")}<span>"Move to folder…"</span><kbd>"V"</kbd>
                                     </button>
@@ -403,10 +401,10 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                             })}
                             {account_id.is_some().then(|| view! {
                                 <div class="ctx-sep" role="separator"></div>
-                                <button class="ctx-item" role="menuitem" on:click=move |_| { close(); app.navigate(Route::Settings("signatures".into())); }>
+                                <button class="ctx-item" role="menuitem" on:click=move |_| { app.navigate(Route::Settings("signatures".into())); }>
                                     {icon("signature")}<span>"Edit signature"</span>
                                 </button>
-                                <button class="ctx-item" role="menuitem" on:click=move |_| { close(); app.navigate(Route::Settings("accounts".into())); }>
+                                <button class="ctx-item" role="menuitem" on:click=move |_| { app.navigate(Route::Settings("accounts".into())); }>
                                     {icon("settings")}<span>"Account settings"</span>
                                 </button>
                             })}

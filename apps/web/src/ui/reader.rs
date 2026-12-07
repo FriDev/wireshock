@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use wireshock_types::*;
 
 pub fn is_narrow() -> bool {
-    web_sys::window().and_then(|w| w.inner_width().ok()).and_then(|v| v.as_f64()).map(|w| w < 768.0).unwrap_or(false)
+    web_sys::window().and_then(|w| w.match_media("(max-width: 767px)").ok().flatten()).is_some_and(|query| query.matches())
 }
 
 /// Pinned messages in the reader's conversation, including hidden folder copies.
@@ -50,14 +50,22 @@ pub fn act_on_open(app: App, action: MessageAction) {
     };
     sync::act(app, ids, action);
     if leaves {
-        crate::router::replace(&Route::Mail { mailbox, open: next });
+        let target = Route::Mail { mailbox, open: next };
+        if next.is_some() {
+            crate::router::replace_reader(&target);
+        } else {
+            crate::router::close_to_route(target);
+        }
     }
 }
 
 pub fn open_compose_reply(app: App, mode: ComposeMode, id: MessageId) {
+    let route = app.route.get_untracked();
     spawn_local(async move {
         if let Some(init) = reply_init(app, mode, id).await {
-            app.open_compose(init);
+            if app.route.get_untracked() == route {
+                app.open_compose(init);
+            }
         }
     });
 }
@@ -484,7 +492,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
             Route::Mail { mailbox, .. } => mailbox,
             _ => Mailbox::All,
         };
-        crate::router::navigate(&Route::Mail { mailbox: mb, open: None });
+        crate::router::close_to_route(Route::Mail { mailbox: mb, open: None });
     };
     let back = move |_| go_back();
 
@@ -526,7 +534,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                     <button class="icon-btn only-mobile-tablet back" aria-label="Back to list" on:click=back>{icon("chevron-left")}</button>
                     <Show when=move || app.reader_fullscreen.get()>
                         <button type="button" class="btn ghost sm hide-mobile fs-exit-btn" title="Exit fullscreen (Esc)"
-                            on:click=move |_| app.reader_fullscreen.set(false)>
+                            on:click=move |_| crate::router::close_panel(&crate::router::Panel::ReaderFullscreen)>
                             {icon("chevron-left")}<span>"Inbox"</span>
                         </button>
                     </Show>
@@ -549,7 +557,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                             on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}</button>
                         <button class="icon-btn" title="Move to… (v)" aria-label="Move" on:click=move |_| {
                             let ids = super::list::ctx().ids_for(id);
-                            app.overlay.set(Overlay::Move(ids));
+                            app.open_overlay(Overlay::Move(ids));
                         }>{icon("move")}</button>
                         {move || if in_spam.get() {
                             view! {

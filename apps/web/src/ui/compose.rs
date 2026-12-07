@@ -3,7 +3,7 @@
 //! minimize bar, undo send and scheduled send.
 use super::{dot, icon};
 use crate::js;
-use crate::router::Route;
+use crate::router::{self, Panel, Route};
 use crate::state::*;
 use crate::sync::{self, LocalDraft};
 use leptos::html;
@@ -42,32 +42,37 @@ pub fn parse_addr(s: &str) -> Option<Address> {
 
 /// Open an existing server/IMAP draft directly in the Compose editor.
 pub fn open_compose_draft(app: App, id: MessageId) {
+    let route = app.route.get_untracked();
     spawn_local(async move {
-        let detail = sync::load_body(app, id).await.ok();
-        let Some(m) = app
-            .messages
-            .with_untracked(|map| map.get(&id).cloned())
-            .or_else(|| detail.as_ref().map(|d| d.summary.clone()))
-        else {
+        if let Some(init) = server_draft_init(app, id).await {
+            if app.route.get_untracked() == route {
+                app.open_compose(init);
+            }
+        } else {
             app.toast_err("Couldn't open that draft.");
-            return;
-        };
-        let mut c = ComposeInit::blank();
-        c.account_id = Some(m.account_id.clone());
-        c.to = m.to.clone();
-        c.cc = m.cc.clone();
-        c.bcc = detail.as_ref().map(|d| d.bcc.clone()).unwrap_or_default();
-        c.subject = m.subject.clone();
-        c.draft_message_id = Some(id);
-        c.html = match &detail {
-            Some(d) => match &d.html {
-                Some(h) if !h.trim().is_empty() => sanitize_rich_html(h),
-                _ => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
-            },
-            None => sync::html_escape(&m.snippet),
-        };
-        app.open_compose(c);
+        }
     });
+}
+
+pub(crate) async fn server_draft_init(app: App, id: MessageId) -> Option<ComposeInit> {
+    let detail = sync::load_body(app, id).await.ok();
+    let m = app.messages.with_untracked(|map| map.get(&id).cloned())
+        .or_else(|| detail.as_ref().map(|d| d.summary.clone()))?;
+    let mut c = ComposeInit::blank();
+    c.account_id = Some(m.account_id.clone());
+    c.to = m.to.clone();
+    c.cc = m.cc.clone();
+    c.bcc = detail.as_ref().map(|d| d.bcc.clone()).unwrap_or_default();
+    c.subject = m.subject.clone();
+    c.draft_message_id = Some(id);
+    c.html = match &detail {
+        Some(d) => match &d.html {
+            Some(h) if !h.trim().is_empty() => sanitize_rich_html(h),
+            _ => sync::html_escape(d.text.as_deref().unwrap_or(&m.snippet)).replace('\n', "<br>"),
+        },
+        None => sync::html_escape(&m.snippet),
+    };
+    Some(c)
 }
 
 fn contacts(app: App) -> Vec<Address> {
@@ -318,13 +323,15 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let subject = RwSignal::new(init.subject.clone());
     let attachments = RwSignal::new(init.attachments.clone());
     let attaching = RwSignal::new(0u32);
-    let schedule_open = RwSignal::new(false);
+    let schedule_open = Signal::derive(move || app.location.with(|location| location.panels.contains(&Panel::ScheduleSend)));
     let sig_menu_open = RwSignal::new(false);
     let link_open = RwSignal::new(false);
     let link_url = RwSignal::new(String::new());
     let dragging = RwSignal::new(false);
     let custom_when = RwSignal::new(String::new());
-    let draft_id = init.draft_id.clone().unwrap_or_else(js::random_id);
+    let draft_id = init.draft_id.clone().or_else(|| app.location.with_untracked(|location| {
+        location.compose_id().filter(|id| !id.is_empty()).map(str::to_string)
+    })).unwrap_or_else(js::random_id);
     let draft_id = StoredValue::new(draft_id);
     let server_draft_id = RwSignal::new(init.draft_message_id);
     let syncing_draft = StoredValue::new(false);
@@ -336,7 +343,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     let status = RwSignal::new(if init.draft_message_id.is_some() { DraftStatus::Synced } else { DraftStatus::Idle });
     let ai_open = RwSignal::new(false);
     let ai_mounted = RwSignal::new(false);
-    let fullscreen = RwSignal::new(false);
+    let fullscreen = Signal::derive(move || app.location.with(|location| location.panels.contains(&Panel::ComposeFullscreen)));
     let panel = NodeRef::<html::Div>::new();
     let phone_layout = || web_sys::window()
         .and_then(|w| w.match_media("(max-width: 767px)").ok().flatten())
@@ -473,7 +480,10 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             match res {
                 Ok(msg) => {
                     server_draft_id.try_set(Some(msg.id));
-                    // Remove redundant local-only draft once synced to server Drafts.
+                    // Keep only a reference for reloading this tab after server sync.
+                    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
+                        let _ = storage.set_item(&format!("ws-compose:{local_id}"), &msg.id.to_string());
+                    }
                     sync::draft_delete(&local_id).await;
                     sync::refresh_local_drafts_count(app).await;
                     status.try_set(DraftStatus::Synced);
@@ -531,7 +541,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         attachments: attachments.get_untracked(),
     };
 
-    let close = move |keep: bool| {
+    let save_before_close = move || {
         if let Some(h) = save_timer.get_value() {
             h.clear();
         }
@@ -542,15 +552,27 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         let _ = commit_addr_text(cc_text, cc);
         let _ = commit_addr_text(bcc_text, bcc);
         let snap = snapshot();
-        let content = has_content();
-        if keep && dirty.get_value() && content {
+        if dirty.get_value() && has_content() {
             save_local();
             if app.online.get_untracked() {
                 sync_draft_remote(true);
             } else {
                 app.toast("Draft saved on this device");
             }
-        } else if !keep {
+        }
+        snap
+    };
+    app.compose_save.set_value(Some(std::rc::Rc::new(save_before_close)));
+
+    let close = move |keep: bool| {
+        if !keep {
+            if let Some(h) = save_timer.get_value() {
+                h.clear();
+            }
+            if let Some(h) = sync_timer.get_value() {
+                h.clear();
+            }
+            app.finish_compose();
             let id = draft_id.get_value();
             let srv_id = server_draft_id.get_untracked();
             spawn_local(async move {
@@ -560,16 +582,15 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             if let Some(mid) = srv_id {
                 sync::act(app, vec![mid], MessageAction::Delete);
             }
-            if content {
-                let mut restore_snap = snap.clone();
+            if has_content() {
+                let mut restore_snap = snapshot();
                 restore_snap.draft_message_id = None;
                 app.toast_action("Draft discarded", "Undo", 5000, move || {
                     app.open_compose(restore_snap.clone());
                 });
             }
         }
-        app.compose_minimized.set(false);
-        app.compose.set(None);
+        router::close_compose();
     };
 
     let do_send = move |send_at: Option<i64>| {
@@ -626,8 +647,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             h.clear();
         }
         let draft = draft_id.get_value();
-        app.compose_minimized.set(false);
-        app.compose.set(None);
+        app.finish_compose();
+        router::close_compose();
         let secs = app.settings.with_untracked(|s| s.undo_send_seconds);
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let c2 = cancelled.clone();
@@ -772,14 +793,14 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             } else if sig_menu_open.get_untracked() {
                 sig_menu_open.set(false);
             } else if schedule_open.get_untracked() {
-                schedule_open.set(false);
+                router::close_panel(&Panel::ScheduleSend);
             } else if ai_open.get_untracked() {
                 ai_open.set(false);
                 if let Some(button) = ai_toggle.get_untracked() {
                     let _ = button.focus();
                 }
             } else if fullscreen.get_untracked() && !app.compose_minimized.get_untracked() {
-                fullscreen.set(false);
+                router::close_panel(&Panel::ComposeFullscreen);
             } else {
                 close(true);
             }
@@ -798,7 +819,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         <div class="compose-layer" class:minimized=move || minimized.get() on:keydown=on_key>
             <Show when=move || minimized.get()>
                 <div class="compose-dock" role="region" aria-label="Minimized draft">
-                    <button class="compose-dock-open" on:click=move |_| minimized.set(false)>
+                    <button class="compose-dock-open" on:click=move |_| router::set_compose_minimized(false)>
                         {icon("pencil")}
                         <span class="compose-dock-title">
                             {move || {
@@ -815,7 +836,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             }}
                         </span>
                     </button>
-                    <button class="icon-btn sm" aria-label="Expand draft" title="Expand" on:click=move |_| minimized.set(false)>{icon("maximize")}</button>
+                    <button class="icon-btn sm" aria-label="Expand draft" title="Expand" on:click=move |_| router::set_compose_minimized(false)>{icon("maximize")}</button>
                     <button class="icon-btn sm" aria-label="Close and save draft" title="Close" on:click=move |_| close(true)>{icon("x")}</button>
                 </div>
             </Show>
@@ -843,10 +864,10 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     <button type="button" class="icon-btn sm hide-mobile compose-fullscreen-toggle"
                         aria-label="Fullscreen composer" title="Fullscreen composer"
                         aria-pressed=move || fullscreen.get().to_string()
-                        on:click=move |_| fullscreen.update(|value| *value = !*value)>
+                        on:click=move |_| router::toggle_panel(Panel::ComposeFullscreen)>
                         {move || icon(if fullscreen.get() { "shrink" } else { "maximize" })}
                     </button>
-                    <button class="icon-btn sm hide-mobile" aria-label="Minimize draft" title="Minimize" on:click=move |_| minimized.set(true)>{icon("minimize")}</button>
+                    <button class="icon-btn sm hide-mobile" aria-label="Minimize draft" title="Minimize" on:click=move |_| router::set_compose_minimized(true)>{icon("minimize")}</button>
                     <button class="icon-btn sm hide-mobile" aria-label="Close and keep draft" title="Close & save draft (Esc)" on:click=move |_| close(true)>{icon("x")}</button>
                     <button type="button" class="btn primary sm only-mobile" disabled={move || attaching.get() > 0} on:click=move |_| do_send(None)>{icon("send")}"Send"</button>
                 </header>
@@ -900,7 +921,6 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             <Show when=move || ai_mounted.get()>
                                 <super::ai_reply::DraftAssistant message_id=reply_to_id
                                     on_settings=Callback::new(move |()| {
-                                        close(true);
                                         app.navigate(crate::router::Route::Settings("ai".into()));
                                     })
                                     on_insert=Callback::new(move |draft: wireshock_types::GeneratedReply| {
@@ -1005,7 +1025,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                                     <div class="ctx-sep" role="separator"></div>
                                     <button type="button" role="menuitem" on:click=move |_| {
                                         sig_menu_open.set(false);
-                                        minimized.set(true);
+                                        router::set_compose_minimized(true);
                                         app.navigate(Route::Settings("signatures".into()));
                                     }>
                                         {icon("settings")}<span>"Manage signatures…"</span>
@@ -1019,7 +1039,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                         <div class="split">
                             <button class="btn primary send-btn hide-mobile" disabled={move || attaching.get() > 0} on:click=move |_| do_send(None) title="Send (Ctrl+Enter)">{icon("send")}"Send"</button>
                             <button class="btn primary split-more" disabled={move || attaching.get() > 0} aria-label="Schedule send" aria-haspopup="menu" aria-expanded=move || schedule_open.get().to_string()
-                                on:click=move |_| schedule_open.update(|s| *s = !*s)>{icon("schedule")}</button>
+                                on:click=move |_| router::toggle_panel(Panel::ScheduleSend)>{icon("schedule")}</button>
                             <Show when=move || schedule_open.get()>
                                 <div class="menu schedule-menu" role="menu">
                                     <div class="menu-title">"Schedule send"</div>

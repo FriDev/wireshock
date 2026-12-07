@@ -128,6 +128,30 @@ pub async fn drafts_all() -> Vec<LocalDraft> {
     d.sort_by(|a, b| b.updated_at.partial_cmp(&a.updated_at).unwrap_or(std::cmp::Ordering::Equal));
     d
 }
+pub async fn draft_get(id: &str) -> Option<LocalDraft> {
+    let key = serde_json::to_string(id).ok()?;
+    let value = js::idb_get("drafts", &key).await.ok()?.as_string()?;
+    serde_json::from_str(&value).ok()
+}
+
+impl From<LocalDraft> for ComposeInit {
+    fn from(draft: LocalDraft) -> Self {
+        let mut init = Self::blank();
+        init.account_id = draft.account_id;
+        init.to = draft.to;
+        init.cc = draft.cc;
+        init.bcc = draft.bcc;
+        init.subject = draft.subject;
+        init.html = draft.html;
+        init.reply_to_id = draft.reply_to_id;
+        init.forward_of_id = draft.forward_of_id;
+        init.draft_id = Some(draft.id);
+        init.draft_message_id = draft.draft_message_id;
+        init.attachments = draft.attachments;
+        init
+    }
+}
+
 pub async fn draft_put(d: &LocalDraft) {
     idb_put("drafts", std::slice::from_ref(d)).await;
 }
@@ -243,29 +267,28 @@ pub async fn sync_signature(
 // ---------------------------------------------------------------------------
 
 pub fn boot(app: App) {
-    // Route tracking.
-    let set_route = move || {
-        let mut r = router::parse(&router::current_hash());
-        if r == Route::Compose {
-            app.compose.set(Some(ComposeInit::blank()));
-            r = Route::default();
-            router::replace_entry(&r);
+    // History traversal and direct hash edits both restore the URL state.
+    app.apply_location(router::current());
+    let _ = window_event_listener(leptos::ev::hashchange, move |_| app.apply_location(router::current()));
+    let _ = window_event_listener(leptos::ev::click, move |event| {
+        if event.default_prevented() || event.button() != 0 || event.meta_key() || event.ctrl_key()
+            || event.shift_key() || event.alt_key() {
+            return;
         }
-        let mailbox_changed = app.route.with_untracked(|previous| match (previous, &r) {
-            (Route::Mail { mailbox: a, .. }, Route::Mail { mailbox: b, .. }) => a != b,
-            _ => previous != &r,
-        });
-        if mailbox_changed {
-            let query = match &r {
-                Route::Mail { mailbox: router::Mailbox::Search(q), .. } => q.clone(),
-                _ => String::new(),
-            };
-            app.search.set(query);
+        let link = event.target().and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|element| element.closest("a[href^='#/']").ok().flatten());
+        let Some(link) = link else { return };
+        if !link.has_attribute("download") && link.get_attribute("target").is_none_or(|target| target == "_self") {
+            if let Some(hash) = link.get_attribute("href") {
+                event.prevent_default();
+                if link.has_attribute("data-history-back") {
+                    router::close_to_route(router::parse(&hash));
+                } else {
+                    router::navigate_link(&hash);
+                }
+            }
         }
-        app.route.set(r);
-    };
-    set_route();
-    let _ = window_event_listener(leptos::ev::hashchange, move |_| set_route());
+    });
 
     // Connectivity.
     app.online.set(js::online_now());
@@ -286,7 +309,7 @@ pub fn boot(app: App) {
             let mut c = ComposeInit::blank();
             c.subject = v["title"].as_str().unwrap_or_default().to_string();
             c.html = html_escape(v["text"].as_str().unwrap_or_default()).replace('\n', "<br>");
-            app.compose.set(Some(c));
+            app.open_compose(c);
         }
     }
 
@@ -321,9 +344,7 @@ fn on_sw_message(app: App, s: &str) {
         Some("NAVIGATE") => {
             if let Some(url) = v["url"].as_str() {
                 let hash = url.split_once('#').map(|(_, h)| format!("#{h}")).unwrap_or_else(|| "#/".into());
-                if let Some(w) = web_sys::window() {
-                    let _ = w.location().set_hash(&hash);
-                }
+                router::navigate_link(&hash);
             }
         }
         Some("DRAIN_OUTBOX") => spawn_local(drain_outbox(app)),
@@ -341,9 +362,7 @@ fn on_sw_message(app: App, s: &str) {
                 let url = p.url.clone();
                 app.toast_action(format!("{} — {}", p.title, p.body), "Open", 6000, move || {
                     if let Some((_, h)) = url.split_once('#') {
-                        if let Some(w) = web_sys::window() {
-                            let _ = w.location().set_hash(h);
-                        }
+                        router::navigate_link(h);
                     }
                 });
                 spawn_local(pull(app));
@@ -394,6 +413,7 @@ async fn start(app: App) {
                 }
                 if app.user.get_untracked().is_some() {
                     // Offline (or server hiccup) with a cached session: run from cache.
+                    app.restore_compose().await;
                     app.phase.set(Phase::Ready);
                     wire_live(app);
                 } else {
@@ -452,12 +472,13 @@ pub async fn use_session(app: App, user: User) {
     load_cache(app).await;
     meta_set("user", &user).await;
     app.user.set(Some(user));
+    app.restore_compose().await;
     app.phase.set(Phase::Ready);
     after_sign_in(app).await;
 }
 
 pub async fn after_sign_in(app: App) {
-    if matches!(app.route.get_untracked(), Route::Signup(_) | Route::Login(_)) {
+    if matches!(app.route.get_untracked(), Route::Signup(_) | Route::Login(_) | Route::SignInCode) {
         router::replace(&Route::default());
     }
     spawn_local(refresh_usage(app));
@@ -2151,7 +2172,7 @@ pub async fn reconnect(_app: App, id: &str) -> Result<(), String> {
     let Some(u) = r.authorize_url else { return Err("password".into()) };
     if let Some(w) = web_sys::window() {
         if u.starts_with("/#") || u.starts_with('#') {
-            let _ = w.location().set_hash(u.trim_start_matches('/'));
+            router::navigate_link(u.trim_start_matches('/'));
         } else {
             let _ = w.location().set_href(&u);
         }
