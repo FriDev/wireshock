@@ -648,7 +648,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
             reply_to_id,
             forward_of_id,
             attachments: attachments.get_untracked(),
-            track_open: tracking_available().then(|| track_message()),
+            track_open: tracking_available().then(&track_message),
             send_at,
             draft_message_id: srv_draft,
         };
