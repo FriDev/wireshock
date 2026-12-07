@@ -17,6 +17,11 @@ pub const SESSION_HEADER: &str = "x-ws-session";
 
 /// Handle one `/api/*` request.
 pub async fn handle(env: &Env, tenants: &dyn Tenants, req: Request) -> Response {
+    if matches!(req.method, Method::GET | Method::HEAD) {
+        if let Some(segment) = req.path.strip_prefix(crate::open_tracking::PIXEL_PATH) {
+            return crate::open_tracking::pixel(env, &req, segment).await;
+        }
+    }
     let mut resp = match route(env, tenants, req).await {
         Ok(r) => r,
         Err(e) => {
@@ -70,6 +75,7 @@ async fn server_info(env: &Env) -> ApiResult<Response> {
         instance_name: env.cfg.instance_name.clone(),
         public_url: env.cfg.app_origin.clone(),
         push: env.cfg.vapid_private_key.is_some(),
+        open_tracking_available: crate::open_tracking::available(&env.cfg),
         standalone_admin: !env.cfg.self_hosted,
         setup_required,
         setup_code_required: setup_required && env.cfg.setup_code.is_some(),

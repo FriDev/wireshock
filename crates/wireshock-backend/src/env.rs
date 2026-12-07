@@ -157,6 +157,7 @@ impl PlanOverride {
 pub struct Config {
     /// e.g. `https://app.wireshock.com` (no trailing slash).
     pub app_origin: String,
+    pub open_tracking_enabled: bool,
     /// WebAuthn relying party id, e.g. `wireshock.com`.
     pub rp_id: String,
     /// SHA-256 fingerprint of the trusted Android APK signing certificate.

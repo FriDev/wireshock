@@ -11,9 +11,9 @@ use wireshock_types::*;
 use super::store::MsgRow;
 use super::TenantCtx;
 use crate::error::{ApiErr, ApiResult};
-use crate::providers;
+use crate::{open_tracking, providers};
 use crate::sync::{self, session, SyncError, SyncRequest};
-use crate::util::{b64, b64_decode, email_domain, is_plausible_email, now_ms};
+use crate::util::{b64, b64_decode, email_domain, is_plausible_email, now_ms, random_token};
 
 const MAX_RECIPIENTS: usize = 100;
 
@@ -27,6 +27,8 @@ struct ScheduledSend {
     reply_to_id: Option<i64>,
     #[serde(default)]
     draft_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracking_token: Option<String>,
 }
 
 fn recipients(req: &SendRequest) -> ApiResult<Vec<String>> {
@@ -201,6 +203,26 @@ fn draft_reply_headers(ctx: &TenantCtx, id: MessageId) -> (Option<String>, Vec<S
         .unwrap_or((None, vec![]))
 }
 
+fn tracked_html(html: Option<&str>, text: &str, pixel: &str) -> String {
+    let mut out = String::new();
+    if let Some(html) = html.filter(|html| !html.trim().is_empty()) {
+        out.push_str(html);
+    } else {
+        out.push_str("<div style=\"white-space:pre-wrap\">");
+        for ch in text.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push_str("</div>");
+    }
+    out.push_str(pixel);
+    out
+}
+
 pub async fn handle(ctx: &Rc<TenantCtx>, req: SendRequest) -> ApiResult<SendResponse> {
     handle_inner(ctx, req, false).await
 }
@@ -284,6 +306,27 @@ async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: b
         email: account.email.clone(),
     };
     let domain = email_domain(&account.email).unwrap_or_else(|| "wireshock.com".into());
+    let tracking_available = open_tracking::available(&ctx.env.cfg);
+    if req.track_open == Some(true) && !tracking_available {
+        return Err(ApiErr::not_configured("Open tracking"));
+    }
+    let has_sent = ctx.store.folder_by_role(&account.id, FolderRole::Sent)?.is_some();
+    if req.track_open == Some(true) && !has_sent {
+        return Err(ApiErr::bad_request("Open tracking requires a Sent folder for this mailbox"));
+    }
+    let tracking_token = (tracking_available && has_sent && match req.track_open {
+        Some(enabled) => enabled,
+        None => ctx.store.settings()?.track_sent_opens,
+    }).then(random_token);
+    let tracked = tracking_token.as_ref().map(|token| {
+        tracked_html(req.html.as_deref(), &req.text, &open_tracking::pixel_html(&ctx.env.cfg, token))
+    });
+    if let Some(tracked) = &tracked {
+        let added = tracked.len().saturating_sub(req.html.as_deref().map_or(0, str::len));
+        if total.saturating_add(added) > max_send {
+            return Err(too_big());
+        }
+    }
     let (raw, message_id) = mime::build_message(&OutgoingMessage {
         from: &from,
         to: &req.to,
@@ -291,7 +334,7 @@ async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: b
         bcc: &req.bcc,
         subject: &req.subject,
         text: &req.text,
-        html: req.html.as_deref(),
+        html: tracked.as_deref().or(req.html.as_deref()),
         in_reply_to: in_reply_to.as_deref(),
         references: &references,
         attachments: &attachments,
@@ -308,6 +351,7 @@ async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: b
             message_id: message_id.clone(),
             reply_to_id: req.reply_to_id,
             draft_message_id: req.draft_message_id,
+            tracking_token,
         };
         ctx.store
             .insert_scheduled(&account.id, &serde_json::to_string(&job).unwrap_or_default(), send_at)?;
@@ -317,9 +361,15 @@ async fn handle_inner(ctx: &Rc<TenantCtx>, req: SendRequest, require_schedule: b
         return Ok(resp);
     }
 
+    if let Some(token) = &tracking_token {
+        open_tracking::reserve(ctx, &account.id, &message_id, token).await?;
+    }
     deliver(ctx, &account, &creds, &raw, &rcpts).await?;
     let resp = SendResponse { queued: false, message_id_header: message_id };
     ctx.store.put_op(&req.client_op_id, &serde_json::to_string(&resp).unwrap_or_default())?;
+    if let Some(token) = &tracking_token {
+        open_tracking::mark_sent(&ctx.env, token).await;
+    }
     cache_sent(ctx, &account, &raw, req.reply_to_id, req.draft_message_id);
     ctx.spawn(after_send(ctx.clone(), account, creds, raw, req.reply_to_id, req.draft_message_id));
     Ok(resp)
@@ -616,9 +666,18 @@ pub async fn run_scheduled(ctx: &Rc<TenantCtx>, deadline: i64) {
             continue;
         };
         let raw = b64_decode(&s.raw).unwrap_or_default();
-        match deliver(ctx, &account, &creds, &raw, &s.recipients).await {
+        let result = async {
+            if let Some(token) = &s.tracking_token {
+                open_tracking::reserve(ctx, &account.id, &s.message_id, token).await?;
+            }
+            deliver(ctx, &account, &creds, &raw, &s.recipients).await
+        }.await;
+        match result {
             Ok(()) => {
                 let _ = ctx.store.delete_scheduled(job.id);
+                if let Some(token) = &s.tracking_token {
+                    open_tracking::mark_sent(&ctx.env, token).await;
+                }
                 cache_sent(ctx, &account, &raw, s.reply_to_id, s.draft_message_id);
                 after_send(ctx.clone(), account, creds, raw, s.reply_to_id, s.draft_message_id).await;
             }

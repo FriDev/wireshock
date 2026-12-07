@@ -464,6 +464,8 @@ pub async fn delete(ctx: &Rc<TenantCtx>, id: &str) -> ApiResult<()> {
     if ctx.store.account_row(id)?.is_none() {
         return Err(ApiErr::not_found("Account"));
     }
+    let user = ctx.tenant_id().ok_or_else(|| ApiErr::internal("tenant not bound"))?;
+    ctx.env.db.run("DELETE FROM open_tracking WHERE user_id = ?1 AND account_id = ?2", p![user, id]).await?;
     sync::idle::stop(ctx, id);
     ctx.store.delete_account(id)?;
     ctx.forget_token(id);

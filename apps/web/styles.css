@@ -6905,3 +6905,43 @@ textarea {
     font-size: 16px;
   }
 }
+
+/* Message-level open tracking */
+.ob-mail-preferences {
+  margin-block: 16px;
+  text-align: start;
+}
+.ob-mail-preferences .set-row {
+  flex-wrap: nowrap;
+  gap: 12px;
+}
+.ob-mail-preferences .setting-switch {
+  min-block-size: 44px;
+}
+
+.compose-open-tracking {
+  flex: none;
+  padding-inline: 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.compose-open-tracking label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  cursor: pointer;
+}
+@media (pointer: coarse) {
+  .compose-open-tracking label { min-height: 44px; }
+}
+.message-open-tracking {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.message-open-tracking svg { flex: none; }
+.message-open-tracking strong { color: var(--text); }

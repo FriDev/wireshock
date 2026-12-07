@@ -52,6 +52,7 @@ pub fn from_env(env: &Env) -> Config {
     };
     Config {
         app_origin,
+        open_tracking_enabled: true,
         rp_id,
         android_signing_sha256: env_str(env, "ANDROID_SIGNING_SHA256"),
         android_push: (|| wireshock_backend::android_push::AndroidPush::new(

@@ -52,7 +52,7 @@
     "PLAN_PRO": "{\"max_accounts\":5,\"cache_bytes\":5368709120,\"background_sync_secs\":60,\"max_send_bytes\":36700160}"
   },
 
-  "observability": { "enabled": true },
+  "observability": { "enabled": true, "logs": { "invocation_logs": false } },
 
   "env": {
     "production": {

@@ -56,6 +56,7 @@ impl std::fmt::Debug for GoogleLogin {
 pub struct Config {
     /// e.g. `https://mail.example.com` (no trailing slash).
     pub public_url: String,
+    pub open_tracking_enabled: bool,
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
     /// Serve the PWA from this directory instead of the embedded copy.
@@ -86,6 +87,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     public_url: Option<String>,
+    open_tracking_enabled: Option<bool>,
     bind: Option<String>,
     port: Option<u16>,
     data_dir: Option<PathBuf>,
@@ -276,6 +278,7 @@ impl Config {
         });
         Ok(Self {
             public_url,
+            open_tracking_enabled: env("OPEN_TRACKING_ENABLED").map(|v| truthy(&v)).or(f.open_tracking_enabled).unwrap_or(false),
             bind,
             data_dir,
             web_dir,
@@ -307,6 +310,7 @@ impl Config {
         sync.idle = self.idle;
         wireshock_backend::Config {
             app_origin: self.public_url.clone(),
+            open_tracking_enabled: self.open_tracking_enabled,
             rp_id: self.rp_id.clone(),
             android_signing_sha256: env("ANDROID_SIGNING_SHA256"),
             android_push: (|| wireshock_backend::android_push::AndroidPush::new(

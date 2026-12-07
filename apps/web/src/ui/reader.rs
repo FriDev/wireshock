@@ -862,6 +862,9 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
     let alive = StoredValue::new(true);
     on_cleanup(move || alive.set_value(false));
 
+    let sent = move || app.messages.with(|messages| messages.get(&id).map(|message| message.folder_id))
+        .is_some_and(|folder_id| app.folders.with(|folders| folders.get(&folder_id).is_some_and(|folder| folder.role == FolderRole::Sent)));
+
     let load = move || {
         error.set(None);
         spawn_local(async move {
@@ -878,6 +881,7 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
 
     view! {
         <div class="tmsg-body">
+            <Show when=sent><OpenTrackingStatus id /></Show>
             {move || {
                 if let Some(e) = error.get() {
                     return view! {
@@ -938,6 +942,51 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
                 }.into_any()
             }}
         </div>
+    }
+}
+
+#[component]
+fn OpenTrackingStatus(id: MessageId) -> impl IntoView {
+    let activity = RwSignal::new(None::<OpenTrackingActivity>);
+    let refresh = move || {
+        spawn_local(async move {
+            let path = format!("/api/messages/{id}/open-tracking");
+            if let Ok(current) = crate::api::get::<Option<OpenTrackingActivity>>(&path).await {
+                activity.try_set(current);
+            }
+        });
+    };
+    refresh();
+    if let Ok(timer) = leptos::leptos_dom::helpers::set_interval_with_handle(
+        move || {
+            if activity.with(|item| item.as_ref().is_some_and(|item| item.first_fetch_at.is_none() || item.expires_at <= js::now() as i64)) {
+                refresh();
+            }
+        },
+        std::time::Duration::from_secs(30),
+    ) {
+        on_cleanup(move || timer.clear());
+    }
+
+    view! {
+        {move || activity.get().map(|item| {
+            let (label, time) = if let Some(time) = item.first_fetch_at {
+                ("Possible open", Some(time))
+            } else if let Some(time) = item.first_automatic_at {
+                ("Image fetched automatically", Some(time))
+            } else {
+                ("No open activity detected", None)
+            };
+            view! {
+                <div class="message-open-tracking" role="status">
+                    {icon("eye")}
+                    <div>
+                        <div><strong>{label}</strong>{time.map(|time| format!(" · {}", short_time(time)))}</div>
+                        <span>"Based on image loads for this message. Privacy features can hide or trigger activity."</span>
+                    </div>
+                </div>
+            }
+        })}
     }
 }
 
