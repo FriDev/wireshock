@@ -183,7 +183,7 @@ fn ContextMenuPopup(menu: ContextMenu) -> impl IntoView {
                             })}
                             {if draft && conv_count == 1 {
                                 view! {
-                                    <button class="ctx-item" role="menuitem" on:click=move |_| { close(); open_compose_draft(app, row_id); }>
+                                    <button class="ctx-item" role="menuitem" on:click=move |_| { open_compose_draft(app, row_id); }>
                                         {icon("pencil")}<span>"Edit draft"</span>
                                     </button>
                                     <button class="ctx-item danger" role="menuitem" on:click=move |_| run_act(MessageAction::Delete)>

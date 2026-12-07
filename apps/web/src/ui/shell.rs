@@ -182,7 +182,7 @@ fn shortcuts(app: App, ctx: ListCtx) {
         if ev.meta_key() || ev.ctrl_key() || ev.alt_key() || typing_target(&ev) {
             return;
         }
-        if app.compose.get_untracked().is_some() && !app.compose_minimized.get_untracked() {
+        if app.location.with_untracked(|location| location.compose_id().is_some()) && !app.compose_minimized.get_untracked() {
             return;
         }
         if app.context_menu.get_untracked().is_some() {

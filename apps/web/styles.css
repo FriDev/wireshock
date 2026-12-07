@@ -2144,6 +2144,21 @@ textarea:focus {
   box-shadow: var(--shadow-lg);
   animation: rise 0.26s var(--ease);
 }
+.compose.draft-opening,
+.compose.draft-resumed {
+  animation: none;
+}
+.draft-opening-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
 .compose.fullscreen {
   inset: 0;
   width: 100%;
