@@ -420,6 +420,7 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
     };
     let role_of = |fid: FolderId| roles.get(&fid).copied().unwrap_or(FolderRole::Other);
 
+    let hidden_drafts = sync::hidden_drafts(app);
     let msgs = app.messages.read();
     // A provider can expose an inbox message again through an archive or label.
     let fingerprint = |m: &MessageSummary| (m.date, m.from.email.trim().to_ascii_lowercase(), m.size, m.subject.trim().to_string());
@@ -427,6 +428,9 @@ fn compute(app: App, mailbox: &Mailbox, query: &str, state: &SearchState, limit:
         .filter(|m| m.snoozed_until.is_some() && role_of(m.folder_id) == FolderRole::Inbox)
         .map(|m| (m.account_id.as_str(), fingerprint(m))).collect();
     let include = |m: &MessageSummary| -> bool {
+        if hidden_drafts.contains(&m.id) {
+            return false;
+        }
         let role = role_of(m.folder_id);
         if searching {
             if matches!(role, FolderRole::Trash | FolderRole::Spam) {
@@ -1119,6 +1123,13 @@ pub fn MailList() -> impl IntoView {
             <Show when=move || ctx.mailbox.get() == Mailbox::Role(FolderRole::Drafts) && ctx.query.get().is_empty()>
                 <LocalDrafts />
             </Show>
+            <Show when=move || ctx.query.get().is_empty() && match ctx.mailbox.get() {
+                Mailbox::Role(FolderRole::Sent) => true,
+                Mailbox::Folder(id) => app.folder_role(id) == FolderRole::Sent,
+                _ => false,
+            }>
+                <OutgoingRows />
+            </Show>
             <VirtualList />
             <PaneResizer />
         </section>
@@ -1263,17 +1274,65 @@ fn BulkActionBar() -> impl IntoView {
 }
 
 #[component]
+fn OutgoingRows() -> impl IntoView {
+    let app = app();
+    let ctx = ctx();
+    let outgoing = move || {
+        let folder = match ctx.mailbox.get() {
+            Mailbox::Folder(id) => Some(id),
+            _ => None,
+        };
+        app.outgoing.with(|items| items.iter().rev().filter(|s| {
+            folder.is_none_or(|id| app.role_folder(&s.request.account_id, FolderRole::Sent) == Some(id))
+        }).cloned().collect::<Vec<_>>())
+    };
+    view! {
+        <Show when=move || !outgoing().is_empty()>
+            <div class="local-drafts outgoing-list">
+                <For each=outgoing key=|s| s.request.client_op_id.clone() let:s>
+                    <OutgoingRow send=s />
+                </For>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn OutgoingRow(send: sync::Outgoing) -> impl IntoView {
+    let app = app();
+    let op = send.request.client_op_id.clone();
+    let to = send.request.to.iter().chain(&send.request.cc).chain(&send.request.bcc)
+        .map(display_name).collect::<Vec<_>>().join(", ");
+    let subject = if send.request.subject.is_empty() { "(no subject)".into() } else { send.request.subject.clone() };
+    let text = send.request.text.clone();
+    view! {
+        <details class="outgoing-row">
+            <summary>
+                <span class="ld-subj">{subject}</span>
+                <span class="send-status-slot" role="status">
+                    {move || app.outgoing.with(|items| items.iter().find(|s| s.request.client_op_id == op)
+                        .map(|s| view! { <span class="chip send-status">{s.label(app.online.get())}</span> }))}
+                </span>
+                <span class="ld-to">{format!("To {to}")}</span>
+            </summary>
+            <div class="outgoing-text">{text}</div>
+        </details>
+    }
+}
+
+#[component]
 fn LocalDrafts() -> impl IntoView {
     let app = app();
     let drafts = RwSignal::new(Vec::<sync::LocalDraft>::new());
     Effect::new(move |_| {
         app.compose.track();
         app.messages.track();
+        app.outgoing.track();
         spawn_local(async move {
             let all = sync::drafts_all().await;
             let unsynced: Vec<sync::LocalDraft> = app.messages.with_untracked(|m| {
                 all.into_iter()
-                    .filter(|d| d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
+                    .filter(|d| !sync::draft_is_sending(app, &d.id) && d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
                     .collect()
             });
             app.local_drafts_count.set(unsynced.len());
@@ -1299,11 +1358,9 @@ fn LocalDrafts() -> impl IntoView {
                                 </button>
                                 <button class="icon-btn sm" aria-label="Discard draft" title="Discard draft" on:click=move |_| {
                                     let id = id.clone();
-                                    spawn_local(async move {
-                                        sync::draft_delete(&id).await;
-                                        sync::refresh_local_drafts_count(app).await;
-                                        drafts.set(sync::drafts_all().await);
-                                    });
+                                    drafts.update(|items| items.retain(|d| d.id != id));
+                                    app.local_drafts_count.update(|n| *n = n.saturating_sub(1));
+                                    spawn_local(async move { sync::draft_delete(&id).await; });
                                 }>{icon("trash")}</button>
                             </div>
                         }
@@ -1689,7 +1746,14 @@ fn VirtualList() -> impl IntoView {
         let has_local_drafts = ctx.mailbox.get() == Mailbox::Role(FolderRole::Drafts)
             && ctx.query.get().is_empty()
             && app.local_drafts_count.get() > 0;
-        !has_local_drafts && ctx.items.with(|i| i.is_empty())
+        let has_outgoing = ctx.query.get().is_empty() && match ctx.mailbox.get() {
+            Mailbox::Role(FolderRole::Sent) => app.outgoing.with(|items| !items.is_empty()),
+            Mailbox::Folder(id) if app.folder_role(id) == FolderRole::Sent => app.outgoing.with(|items| {
+                items.iter().any(|s| app.role_folder(&s.request.account_id, FolderRole::Sent) == Some(id))
+            }),
+            _ => false,
+        };
+        !has_local_drafts && !has_outgoing && ctx.items.with(|i| i.is_empty())
     });
 
     view! {
@@ -2246,6 +2310,19 @@ fn MessageRow(
     let is_unread = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.unread));
     let is_flagged = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.flagged));
     let is_draft = move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.draft));
+    let outgoing_label = Memo::new(move |_| {
+        let online = app.online.get();
+        let row = row_sig.get()?;
+        app.messages.with(|messages| {
+            let thread = &messages.get(&row.id)?.thread_id;
+            app.outgoing.with(|items| {
+                items.iter().rev().find(|s| {
+                    s.anchor().is_some_and(|id| row.ids.contains(&id)
+                        || messages.get(&id).is_some_and(|m| m.account_id == row.account_id && &m.thread_id == thread))
+                }).map(|s| s.label(online))
+            })
+        })
+    });
     let in_trash_like = move || {
         row_sig.with(|r| r.as_ref().is_some_and(|x| matches!(x.role, FolderRole::Trash | FolderRole::Spam | FolderRole::Drafts)))
     };
@@ -2311,12 +2388,15 @@ fn MessageRow(
                         <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.count > 1))>
                             <span class="row-count">{move || row_sig.with(|r| r.as_ref().map(|x| x.count).unwrap_or(0))}</span>
                         </Show>
-                        <Show when=is_draft>
+                        <Show when=move || is_draft() && outgoing_label.get().is_none()>
                             <span class="chip draft">"Draft"</span>
                         </Show>
+                        <span class="send-status-slot" role="status">
+                            {move || outgoing_label.get().map(|label| view! { <span class="chip send-status">{label}</span> })}
+                        </span>
                         <span class="row-meta">
                             <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.pending))>
-                                <span class="queued" title="Queued — will sync when online">{icon("clock")}</span>
+                                <span class="queued" title="Awaiting sync">{icon("clock")}</span>
                             </Show>
                             <Show when=move || row_sig.with(|r| r.as_ref().is_some_and(|x| x.attach))>
                                 <span class="meta-ic" title="Has attachments">{icon("paperclip")}</span>

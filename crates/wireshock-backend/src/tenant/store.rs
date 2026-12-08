@@ -236,6 +236,7 @@ impl MsgRow {
             id: self.id,
             account_id: self.account_id.clone(),
             folder_id: self.folder_id,
+            message_id_header: self.message_id_hdr.clone(),
             thread_id: self.thread_id.clone(),
             from: self.from_addr(),
             to: self.to_addrs(),

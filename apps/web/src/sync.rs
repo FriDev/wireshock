@@ -2,13 +2,14 @@
 //! with an outbox, live events.
 use crate::api::{self, ApiErr};
 use crate::js;
-use crate::router::{self, Route};
+use crate::router::{self, Mailbox, Route};
 use crate::state::*;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use wireshock_types::*;
@@ -41,12 +42,14 @@ thread_local! {
     static PULL_AGAIN: Cell<bool> = const { Cell::new(false) };
     static DRAINING: Cell<bool> = const { Cell::new(false) };
     static DRAIN_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static SENDING_ACCOUNT: RefCell<Option<AccountId>> = const { RefCell::new(None) };
     static ACTION_BUFFER: RefCell<Vec<BufferedAction>> = const { RefCell::new(Vec::new()) };
     static NEXT_BATCH_ID: Cell<u32> = const { Cell::new(1) };
     static FLUSH_GEN: Cell<u32> = const { Cell::new(0) };
     static IDB_DIRTY_PUT: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
     static IDB_DIRTY_DEL: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
     static IDB_FLUSH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    static DIRECT_MUTATIONS: RefCell<HashSet<MessageId>> = RefCell::new(HashSet::new());
     static ACTION_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Message ID -> epoch when last locally mutated or outbox-acknowledged.
     static MUTATED_AT: RefCell<HashMap<MessageId, u64>> = RefCell::new(HashMap::new());
@@ -64,6 +67,72 @@ pub struct OutboxItem {
     pub created_at: f64,
     #[serde(default)]
     pub ids: Vec<MessageId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_draft_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    send_receipt: Option<SendResponse>,
+}
+
+#[derive(Clone)]
+pub struct Outgoing {
+    pub request: Arc<SendRequest>,
+    pub local_draft_id: Option<String>,
+    pub date: i64,
+    receipt: Option<SendResponse>,
+    queued: bool,
+}
+
+impl Outgoing {
+    pub fn new(request: SendRequest, local_draft_id: Option<String>, date: i64) -> Self {
+        Self { request: Arc::new(request), local_draft_id, date, receipt: None, queued: false }
+    }
+
+    pub fn label(&self, online: bool) -> &'static str {
+        match &self.receipt {
+            Some(receipt) if receipt.queued => "Scheduled",
+            Some(_) => "Sent",
+            None if self.queued || !online => "Queued",
+            None => "Sending…",
+        }
+    }
+
+    pub fn anchor(&self) -> Option<MessageId> {
+        self.request.reply_to_id.or(self.request.forward_of_id).or(self.request.draft_message_id)
+    }
+
+    fn from_outbox(item: &OutboxItem) -> Option<Self> {
+        let mut send = Self::new(
+            serde_json::from_str(&item.body).ok()?,
+            item.local_draft_id.clone(),
+            item.created_at as i64,
+        );
+        send.receipt = item.send_receipt.clone();
+        Some(send)
+    }
+}
+
+pub fn hidden_drafts(app: App) -> HashSet<MessageId> {
+    let mut ids = app.hidden_sent_drafts.get();
+    app.outgoing.with(|items| ids.extend(items.iter().filter_map(|s| s.request.draft_message_id)));
+    ids
+}
+
+pub fn draft_is_sending(app: App, id: &str) -> bool {
+    app.outgoing.with(|items| items.iter().any(|s| s.local_draft_id.as_deref() == Some(id)))
+}
+
+pub fn replace_outgoing(app: App, send: Outgoing) {
+    app.outgoing.update(|items| {
+        if let Some(current) = items.iter_mut().find(|s| s.request.client_op_id == send.request.client_op_id) {
+            *current = send;
+        } else {
+            items.push(send);
+        }
+    });
+}
+
+pub fn remove_outgoing(app: App, op: &str) {
+    app.outgoing.update(|items| items.retain(|s| s.request.client_op_id != op));
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -166,16 +235,21 @@ pub async fn refresh_local_drafts_count(app: App) {
     let list = drafts_all().await;
     let unsynced = app.messages.with_untracked(|m| {
         list.iter()
-            .filter(|d| d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
+            .filter(|d| !draft_is_sending(app, &d.id) && d.draft_message_id.is_none_or(|id| !m.contains_key(&id)))
             .count()
     });
     app.local_drafts_count.set(unsynced);
 }
 
-pub async fn save_server_draft(app: App, req: SaveDraftRequest) -> Result<MessageSummary, String> {
+pub async fn save_server_draft(app: App, req: SaveDraftRequest, local_id: &str) -> Result<MessageSummary, String> {
     let replace = req.replace_message_id;
     let resp: SaveDraftResponse = api::post("/api/drafts", &req).await.map_err(|e| e.message())?;
     let summary = resp.message.clone();
+    app.outgoing.update(|items| {
+        for send in items.iter_mut().filter(|s| s.local_draft_id.as_deref() == Some(local_id)) {
+            Arc::make_mut(&mut send.request).draft_message_id = Some(summary.id);
+        }
+    });
     app.messages.update(|map| {
         if let Some(old_id) = replace {
             if old_id != summary.id {
@@ -194,24 +268,161 @@ pub async fn save_server_draft(app: App, req: SaveDraftRequest) -> Result<Messag
     Ok(summary)
 }
 
+// Direct mailbox edits protect their optimistic fields from older sync responses.
+fn begin_direct_mutation(app: App, ids: &[MessageId]) -> Result<(), String> {
+    let acquired = DIRECT_MUTATIONS.with(|active| {
+        let mut active = active.borrow_mut();
+        if ids.iter().any(|id| active.contains(id)) {
+            return false;
+        }
+        active.extend(ids);
+        true
+    });
+    if !acquired {
+        return Err("Another change is being saved. Try again in a moment.".into());
+    }
+    let epoch = bump_epoch();
+    record_mutated(ids, epoch);
+    add_pending(app, ids);
+    Ok(())
+}
+
+fn end_direct_mutation(app: App, ids: &[MessageId]) {
+    let epoch = bump_epoch();
+    mark_awaiting_pull(ids, epoch);
+    DIRECT_MUTATIONS.with(|active| active.borrow_mut().retain(|id| !ids.contains(id)));
+    release_pending(app, ids);
+    mark_idb_dirty(app, ids);
+    spawn_local(pull(app));
+}
+
+fn mailbox_edit_error(err: ApiErr) -> String {
+    if err.is_offline() { "Connect to the internet and try again.".into() } else { err.message() }
+}
+
 pub async fn assign_tag(app: App, ids: Vec<MessageId>, tag_id: u32, apply: bool) -> Result<(), String> {
-    for batch in ids.chunks(500) {
-        let request = TagAssignment { ids: batch.to_vec(), tag_id, apply };
-        let rows: Vec<MessageSummary> = api::post("/api/messages/tags", &request)
-            .await.map_err(|err| if err.is_offline() { "Connect to the internet and try again.".into() } else { err.message() })?;
-        let mut updated = Vec::new();
-        app.messages.update(|messages| {
-            for row in rows {
-                let tags = row.tag_ids.clone();
-                let entry = messages.entry(row.id).or_insert(row);
-                entry.tag_ids = tags;
-                updated.push(entry.clone());
+    let (previous, targets) = app.messages.with_untracked(|messages| {
+        let key = |m: &MessageSummary| m.message_id_header.as_ref().map(|h| (m.account_id.clone(), h.clone(), m.date));
+        let mut targets = HashMap::new();
+        for id in &ids {
+            if let Some(message) = messages.get(id) {
+                if let Some(key) = key(message) {
+                    targets.entry(key).or_insert(*id);
+                }
+            }
+        }
+        let mut sources: HashMap<_, _> = ids.iter().map(|id| (*id, *id)).collect();
+        let mut previous = HashMap::new();
+        for message in messages.values() {
+            if let Some(source) = key(message).and_then(|key| targets.get(&key)) {
+                sources.insert(message.id, *source);
+            }
+            if sources.contains_key(&message.id) {
+                previous.insert(message.id, message.tag_ids.contains(&tag_id));
+            }
+        }
+        (previous, sources)
+    });
+    let protected: Vec<_> = targets.keys().copied().collect();
+    begin_direct_mutation(app, &protected)?;
+    let apply_tag = |message: &mut MessageSummary, apply| {
+        if apply {
+            if !message.tag_ids.contains(&tag_id) {
+                message.tag_ids.push(tag_id);
+            }
+        } else {
+            message.tag_ids.retain(|tag| *tag != tag_id);
+        }
+    };
+    app.messages.update(|messages| {
+        for id in &protected {
+            if let Some(message) = messages.get_mut(id) {
+                apply_tag(message, apply);
+            }
+        }
+    });
+    let mut confirmed = HashMap::new();
+    let mut error = None;
+    for ids in ids.chunks(500) {
+        let request = TagAssignment { ids: ids.to_vec(), tag_id, apply };
+        match api::post::<_, Vec<MessageSummary>>("/api/messages/tags", &request).await {
+            Ok(rows) => confirmed.extend(rows.into_iter().map(|m| (m.id, m))),
+            Err(err) => {
+                error = Some(mailbox_edit_error(err));
+                break;
+            }
+        }
+    }
+    app.messages.update(|messages| {
+        for (id, source) in targets {
+            if let Some(message) = messages.get_mut(&id) {
+                if let Some(saved) = confirmed.get(&id).or_else(|| confirmed.get(&source)) {
+                    message.tag_ids = saved.tag_ids.clone();
+                } else if let Some(was_applied) = previous.get(&id) {
+                    apply_tag(message, *was_applied);
+                }
+            }
+        }
+    });
+    end_direct_mutation(app, &protected);
+    error.map_or(Ok(()), Err)
+}
+
+pub async fn snooze(app: App, request: SnoozeRequest) -> Result<(), String> {
+    let ids = &request.ids;
+    begin_direct_mutation(app, ids)?;
+    let previous = app.messages.with_untracked(|messages| {
+        ids.iter().filter_map(|id| messages.get(id).map(|m| (*id, (m.snoozed_until, m.resurfaced_at))))
+            .collect::<HashMap<_, _>>()
+    });
+    let now = js::now() as i64;
+    update_snooze(app, ids, |i, m| {
+        if request.until.is_none() && m.snoozed_until.is_some() {
+            m.resurfaced_at = Some(now.saturating_sub(i as i64).max(m.date));
+        }
+        m.snoozed_until = request.until;
+    });
+    let result = api::post::<_, OkResponse>("/api/messages/snooze", &request).await;
+    if result.is_err() {
+        update_snooze(app, ids, |_, m| {
+            if let Some((until, resurfaced)) = previous.get(&m.id) {
+                m.snoozed_until = *until;
+                m.resurfaced_at = *resurfaced;
             }
         });
-        idb_put("messages", &updated).await;
     }
-    pull(app).await;
-    Ok(())
+    end_direct_mutation(app, ids);
+    result.map(|_| ()).map_err(mailbox_edit_error)
+}
+
+fn update_snooze(app: App, ids: &[MessageId], mutate: impl Fn(usize, &mut MessageSummary)) {
+    let touched = app.messages.with_untracked(|messages| {
+        ids.iter().filter_map(|id| messages.get(id).map(|m| (m.account_id.clone(), m.thread_id.clone())))
+            .collect::<HashSet<_>>()
+    });
+    let before_threads = snapshot_thread_buckets(app, &touched);
+    let mut unread_delta = HashMap::<FolderId, i64>::new();
+    batch(|| {
+        app.messages.update(|messages| {
+            for (i, id) in ids.iter().enumerate() {
+                if let Some(m) = messages.get_mut(id) {
+                    let was_snoozed = m.snoozed_until.is_some();
+                    mutate(i, m);
+                    if !m.flags.seen {
+                        *unread_delta.entry(m.folder_id).or_default() +=
+                            i64::from(m.snoozed_until.is_some()) - i64::from(was_snoozed);
+                    }
+                }
+            }
+        });
+        app.inbox_counts.update(|counts| {
+            for (folder, delta) in unread_delta {
+                let count = counts.snoozed_unread.entry(folder).or_default();
+                *count = (i64::from(*count) + delta).max(0) as u32;
+            }
+        });
+        apply_count_deltas(app, &[], &HashMap::new(), &touched, &before_threads);
+    });
 }
 
 pub async fn recategorize_inbox(app: App) -> Result<RecategorizeResponse, String> {
@@ -462,6 +673,8 @@ async fn load_cache(app: App) {
     app.accounts.set(accounts);
     app.folders.set(folders.into_iter().map(|f| (f.id, f)).collect());
     app.messages.set(messages.into_iter().map(|m| (m.id, m)).collect());
+    app.outgoing.set(outbox.iter().filter(|it| it.kind == "send").filter_map(Outgoing::from_outbox).collect());
+    reconcile_outgoing(app);
     set_pending(app, &outbox);
     spawn_local(refresh_local_drafts_count(app));
 }
@@ -658,13 +871,18 @@ pub async fn wipe_local(app: App) {
     IDB_DIRTY_PUT.with(|s| s.borrow_mut().clear());
     IDB_DIRTY_DEL.with(|s| s.borrow_mut().clear());
     MUTATED_AT.with(|m| m.borrow_mut().clear());
+    DIRECT_MUTATIONS.with(|m| m.borrow_mut().clear());
     AWAITING_PULL.with(|a| a.borrow_mut().clear());
+    SENDING_ACCOUNT.with(|a| a.borrow_mut().take());
     let _ = js::idb_clear(r#"["accounts","folders","messages","bodies","meta","outbox","drafts"]"#).await;
     app.accounts.set(vec![]);
     app.folders.set(HashMap::new());
     app.messages.set(HashMap::new());
     app.bodies.set(HashMap::new());
     app.pending.set(HashMap::new());
+    app.outgoing.set(Vec::new());
+    app.sent_previews.set_value(HashMap::new());
+    app.hidden_sent_drafts.set(HashSet::new());
     app.cursor.set_value(0);
     app.user.set(None);
     app.usage.set(None);
@@ -722,6 +940,11 @@ pub async fn pull(app: App) {
                     break;
                 }
                 continue;
+            }
+            if ch.messages.iter().any(|m| waiting_for_send_receipt(app, m)) {
+                // Do not advance the cursor past a Sent copy that arrived before
+                // its send response. The outbox schedules another pull at completion.
+                break;
             }
             apply_changes(app, &ch, req_epoch).await;
             app.cursor.set_value(ch.cursor);
@@ -809,6 +1032,10 @@ async fn apply_changes(app: App, ch: &Changes, req_epoch: u64) {
             }
         });
     }
+    if !del_msgs.is_empty() {
+        app.hidden_sent_drafts.update(|drafts| drafts.retain(|id| !del_msgs.contains(id)));
+    }
+    reconcile_outgoing(app);
     if let Some(s) = &ch.settings {
         app.settings.set(s.clone());
         meta_set("settings", s).await;
@@ -995,7 +1222,7 @@ pub async fn load_thread(app: App, thread_id: String) {
         let fresh: Vec<MessageSummary> = t
             .messages
             .into_iter()
-            .filter(|m| !is_stale_for_page(app, m.id, req_epoch))
+            .filter(|m| !is_stale_for_page(app, m.id, req_epoch) && !waiting_for_send_receipt(app, m))
             .collect();
         if !fresh.is_empty() {
             app.messages.update(|map| {
@@ -1003,8 +1230,15 @@ pub async fn load_thread(app: App, thread_id: String) {
                     map.entry(m.id).or_insert(m);
                 }
             });
+            reconcile_outgoing(app);
         }
     }
+}
+
+fn waiting_for_send_receipt(app: App, m: &MessageSummary) -> bool {
+    SENDING_ACCOUNT.with(|account| account.borrow().as_ref() == Some(&m.account_id))
+        && app.folder_role(m.folder_id) == FolderRole::Sent
+        && app.messages.with_untracked(|messages| !messages.contains_key(&m.id))
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,7 +1322,7 @@ fn set_pending(app: App, items: &[OutboxItem]) {
         }
     }
     app.pending.set(p);
-    app.outbox_count.set(items.len());
+    app.outbox_count.set(items.iter().filter(|it| it.send_receipt.is_none()).count());
 }
 
 fn buffered_ids() -> HashSet<MessageId> {
@@ -1218,6 +1452,8 @@ fn build_action_outbox_item(ops: Vec<ActionOp>) -> Option<OutboxItem> {
         body,
         created_at: js::now(),
         ids: all_ids,
+        local_draft_id: None,
+        send_receipt: None,
     })
 }
 
@@ -1922,16 +2158,78 @@ fn apply_count_deltas(
     }
 }
 
-pub async fn enqueue_send(app: App, req: SendRequest) {
+pub async fn enqueue_send(app: App, send: Outgoing, draft: LocalDraft) {
+    draft_put(&draft).await;
     let item = OutboxItem {
-        id: req.client_op_id.clone(),
+        id: send.request.client_op_id.clone(),
         kind: "send".into(),
         path: "/api/send".into(),
-        body: serde_json::to_string(&req).unwrap_or_default(),
-        created_at: js::now(),
+        body: serde_json::to_string(send.request.as_ref()).unwrap_or_default(),
+        created_at: send.date as f64,
         ids: vec![],
+        local_draft_id: send.local_draft_id,
+        send_receipt: None,
     };
-    push_outbox(app, item, false).await;
+    let persisted = match serde_json::to_string(std::slice::from_ref(&item)) {
+        Ok(json) => js::idb_put_many("outbox", &json).await.is_ok(),
+        Err(_) => false,
+    };
+    if !persisted {
+        remove_outgoing(app, &item.id);
+        refresh_local_drafts_count(app).await;
+        app.toast_action("Couldn't queue this message.", "Edit draft", 8000, move || {
+            if app.location.with_untracked(|location| location.compose_id().is_none()) {
+                app.open_compose(draft.clone().into());
+            }
+        });
+        return;
+    }
+    app.outbox_count.update(|count| *count += 1);
+    drain_outbox(app).await;
+}
+
+fn reconcile_outgoing(app: App) {
+    let resolved = app.outgoing.with_untracked(|items| app.messages.with_untracked(|messages| {
+        items.iter().filter_map(|s| {
+            let receipt = s.receipt.as_ref()?;
+            let actual = messages.values().find(|m| {
+                m.account_id == s.request.account_id && !m.flags.draft
+                    && m.message_id_header.as_deref() == Some(receipt.message_id_header.as_str())
+            })?;
+            Some((s.request.client_op_id.clone(), s.request.draft_message_id, actual.id, s.request.text.clone()))
+        }).collect::<Vec<_>>()
+    }));
+    if resolved.is_empty() {
+        return;
+    }
+    batch(|| {
+        for (op, draft, sent, text) in &resolved {
+            app.sent_previews.update_value(|previews| {
+                // Keep only recent previews for messages whose bodies have not been loaded.
+                if previews.len() >= 32 {
+                    if let Some(oldest) = previews.keys().min().copied() {
+                        previews.remove(&oldest);
+                    }
+                }
+                previews.insert(*sent, text.clone());
+            });
+            if let Some(draft) = draft {
+                if app.messages.with_untracked(|messages| messages.contains_key(draft)) {
+                    app.hidden_sent_drafts.update(|drafts| { drafts.insert(*draft); });
+                }
+                if let Route::Mail { open: Some(open), .. } = app.route.get_untracked() {
+                    if open == *draft {
+                        router::replace(&Route::Mail { mailbox: Mailbox::Role(FolderRole::Sent), open: Some(*sent) });
+                    }
+                }
+            }
+            remove_outgoing(app, op);
+        }
+    });
+    spawn_local(async move {
+        let ids: Vec<_> = resolved.into_iter().map(|(op, _, _, _)| op).collect();
+        idb_del("outbox", &ids).await;
+    });
 }
 
 async fn push_outbox(app: App, item: OutboxItem, already_pending: bool) {
@@ -1969,6 +2267,7 @@ pub async fn drain_outbox(app: App) {
     loop {
         DRAIN_AGAIN.with(|a| a.set(false));
         let mut items: Vec<OutboxItem> = idb_all("outbox").await;
+        items.retain(|it| it.send_receipt.is_none());
         items.sort_by(|a, b| {
             a.created_at
                 .partial_cmp(&b.created_at)
@@ -2042,9 +2341,32 @@ pub async fn drain_outbox(app: App) {
             }
 
             let it = &items[idx];
-            match api::post_raw(&it.path, it.body.clone()).await {
-                Ok(()) => {
-                    idb_del("outbox", std::slice::from_ref(&it.id)).await;
+            let mut send = (it.kind == "send").then(|| Outgoing::from_outbox(it)).flatten();
+            if let Some(send) = &send {
+                replace_outgoing(app, send.clone());
+                SENDING_ACCOUNT.with(|account| account.replace(Some(send.request.account_id.clone())));
+            }
+            let result = api::post_raw_response(&it.path, it.body.clone()).await;
+            match result {
+                Ok(text) => {
+                    if let Some(id) = &it.local_draft_id {
+                        draft_delete(id).await;
+                    }
+                    if let Some(send) = &mut send {
+                        if let Ok(receipt) = serde_json::from_str::<SendResponse>(&text) {
+                            let mut acked = it.clone();
+                            acked.send_receipt = Some(receipt.clone());
+                            idb_put("outbox", &[acked]).await;
+                            send.receipt = Some(receipt);
+                            replace_outgoing(app, send.clone());
+                            reconcile_outgoing(app);
+                        } else {
+                            idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                            remove_outgoing(app, &it.id);
+                        }
+                    } else {
+                        idb_del("outbox", std::slice::from_ref(&it.id)).await;
+                    }
                     if it.kind == "action" {
                         let ack_epoch = bump_epoch();
                         mark_awaiting_pull(&it.ids, ack_epoch);
@@ -2052,10 +2374,8 @@ pub async fn drain_outbox(app: App) {
                     release_pending(app, &it.ids);
                     app.outbox_count.update(|c| *c = c.saturating_sub(1));
                     if it.kind == "send" {
-                        let scheduled = serde_json::from_str::<SendRequest>(&it.body)
-                            .ok()
-                            .and_then(|r| r.send_at)
-                            .is_some();
+                        SENDING_ACCOUNT.with(|account| account.replace(None));
+                        let scheduled = send.as_ref().and_then(|s| s.receipt.as_ref()).is_some_and(|r| r.queued);
                         app.toast_ok(if scheduled { "Scheduled" } else { "Sent" });
                         spawn_local(pull(app));
                     } else {
@@ -2063,6 +2383,10 @@ pub async fn drain_outbox(app: App) {
                     }
                 }
                 Err(e) if e.retryable() => {
+                    if let Some(mut send) = send {
+                        send.queued = true;
+                        replace_outgoing(app, send);
+                    }
                     app.online.set(!e.is_offline());
                     let _ = js::request_bg_sync().await;
                     stopped = true;
@@ -2077,17 +2401,24 @@ pub async fn drain_outbox(app: App) {
                     release_pending(app, &it.ids);
                     app.outbox_count.update(|c| *c = c.saturating_sub(1));
                     acked_any = true;
-                    let what = if it.kind == "send" {
-                        "Couldn't send your message"
+                    if it.kind == "send" {
+                        remove_outgoing(app, &it.id);
+                        refresh_local_drafts_count(app).await;
+                        app.toast_action(format!("Couldn't send your message: {}", e.message()), "Drafts", 8000, move || {
+                            app.navigate(Route::Mail { mailbox: Mailbox::Role(FolderRole::Drafts), open: None });
+                        });
                     } else {
-                        "Couldn't apply that change"
-                    };
-                    app.toast_err(format!("{what}: {}", e.message()));
+                        app.toast_err(format!("Couldn't apply that change: {}", e.message()));
+                    }
                 }
             }
             idx += 1;
         }
-        if stopped || !DRAIN_AGAIN.with(|a| a.get()) {
+        if SENDING_ACCOUNT.with(|account| account.replace(None)).is_some() {
+            acked_any = true;
+        }
+        // An online event can arrive while the previous attempt unwinds.
+        if !DRAIN_AGAIN.with(|a| a.get()) || (stopped && !app.online.get_untracked()) {
             break;
         }
     }

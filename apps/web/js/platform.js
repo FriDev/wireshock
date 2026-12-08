@@ -380,8 +380,8 @@ export function swApplyUpdate() {
 
 export async function requestBgSync() {
   try {
-    const reg = await navigator.serviceWorker.ready;
-    if (reg.sync) await reg.sync.register("outbox");
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg?.active && reg.sync) await reg.sync.register("outbox");
   } catch (_) {}
 }
 

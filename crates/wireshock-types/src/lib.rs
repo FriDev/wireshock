@@ -657,6 +657,8 @@ pub struct MessageSummary {
     pub id: MessageId,
     pub account_id: AccountId,
     pub folder_id: FolderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id_header: Option<String>,
     /// Stable conversation key (root Message-ID hash, or Gmail X-GM-THRID).
     pub thread_id: String,
     pub from: Address,

@@ -83,7 +83,7 @@ const COLORS = ["#1D6BF3", "#06B6D4", "#10B981", "#F59E0B", "#6366F1", "#EC4899"
 
 const ACC_F = ["id", "email", "display_name", "color", "provider", "protocol", "auth_kind", "incoming", "outgoing", "username", "status", "notify", "signature", "signature_sync", "signature_source", "sort_order", "last_sync_at", "created_at"];
 const FOL_F = ["id", "account_id", "path", "name", "delimiter", "role", "unread", "total", "selectable"];
-const SUM_F = ["id", "account_id", "folder_id", "thread_id", "from", "to", "cc", "subject", "snippet", "date", "flags", "has_attachments", "category", "size", "snoozed_until", "resurfaced_at"];
+const SUM_F = ["id", "account_id", "folder_id", "thread_id", "from", "to", "cc", "subject", "snippet", "date", "flags", "has_attachments", "category", "size", "snoozed_until", "resurfaced_at", "message_id_header"];
 const pickF = (o, f) => { const r = {}; for (const k of f) r[k] = clone(o[k] === undefined ? null : o[k]); return r; };
 const accOut = (a) => pickF(a, ACC_F);
 const folOut = (f) => pickF(f, FOL_F);
@@ -1673,7 +1673,7 @@ function send(req) {
     const atts = (req.attachments || []).map((x, i) => ({ part_id: String(i + 2), filename: x.filename, mime_type: x.mime_type || "application/octet-stream", size: Math.floor(((x.data || "").length * 3) / 4), inline: false, content_id: null, data: x.data }));
     const id = msgN++;
     const pb = parent ? bodies.get(parent.id) : null;
-    const m = { id, account_id: acc.id, folder_id: sent.id, thread_id: parent ? parent.thread_id : (oldDraft ? oldDraft.thread_id : `thr_s${id.toString(36)}`), from: { name: acc.display_name, email: acc.email },
+    const m = { id, account_id: acc.id, folder_id: sent.id, message_id_header: mid, thread_id: parent ? parent.thread_id : (oldDraft ? oldDraft.thread_id : `thr_s${id.toString(36)}`), from: { name: acc.display_name, email: acc.email },
       to: (req.to || []).map(addr), cc: (req.cc || []).map(addr), subject: req.subject || "(no subject)", snippet: collapse(req.text).slice(0, 200), date: Date.now(),
       flags: { seen: true, flagged: false, answered: false, draft: false }, has_attachments: atts.length > 0, category: "people",
       size: (req.text || "").length + (req.html || "").length + 1200 + atts.reduce((s, x) => s + x.size, 0), $seq: ++seq };

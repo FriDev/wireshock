@@ -320,9 +320,11 @@ fn Conversation(id: MessageId) -> impl IntoView {
             }
         };
         let head_bad = matches!(role(h.folder_id), FolderRole::Trash | FolderRole::Spam);
+        let hidden_drafts = sync::hidden_drafts(app);
         let raw: Vec<MessageSummary> = app.messages.with(|m| {
             m.values()
                 .filter(|x| x.account_id == h.account_id && x.thread_id == h.thread_id)
+                .filter(|x| !hidden_drafts.contains(&x.id))
                 .filter(|x| head_bad || !matches!(role(x.folder_id), FolderRole::Trash | FolderRole::Spam))
                 .cloned()
                 .collect()
@@ -358,6 +360,14 @@ fn Conversation(id: MessageId) -> impl IntoView {
         v.sort_by_key(|x| x.date);
         v
     });
+    let outgoing = move || {
+        let Some(head) = head.get() else { return Vec::new() };
+        app.messages.with(|messages| app.outgoing.with(|items| {
+            items.iter().filter(|s| s.anchor().is_some_and(|anchor| anchor == id
+                || messages.get(&anchor).is_some_and(|m| m.account_id == head.account_id && m.thread_id == head.thread_id)))
+                .cloned().collect::<Vec<_>>()
+        }))
+    };
     // Track component liveness so rapid `e` / `j` / `k` navigation skips
     // redundant thread fetches and avoids touching disposed signals.
     // Load the whole thread + mark read once per open.
@@ -411,6 +421,19 @@ fn Conversation(id: MessageId) -> impl IntoView {
         s.insert(id);
         expanded.set(s);
         true
+    });
+
+    // Keep the delivered reply expanded when the server copy takes over.
+    Effect::new(move |previous: Option<Option<MessageId>>| {
+        let latest = thread.with(|messages| messages.iter().rev()
+            .find(|m| !m.flags.draft && app.folder_role(m.folder_id) == FolderRole::Sent)
+            .map(|m| m.id));
+        if let Some(latest) = latest {
+            if previous.is_some_and(|previous| previous != Some(latest)) {
+                expanded.update(|ids| { ids.insert(latest); });
+            }
+        }
+        latest
     });
 
     let flagged = Memo::new(move |_| !pinned_thread_ids(app, id).is_empty());
@@ -709,6 +732,9 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         <For each=move || thread.get() key=|m| (m.id, m.flags.seen, m.flags.flagged, m.flags.draft) let:m>
                             <ThreadMessage m=m.clone() expanded light_email multi=Signal::derive(move || thread.with(|messages| messages.len() > 1)) />
                         </For>
+                        <For each=outgoing key=|s| s.request.client_op_id.clone() let:s>
+                            <OutgoingMessage send=s />
+                        </For>
                     </ol>
                     <div class="reply-row">
                         <button class="btn" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}"Reply"</button>
@@ -725,6 +751,50 @@ fn Conversation(id: MessageId) -> impl IntoView {
                 </nav>
             </div>
         </Show>
+    }
+}
+
+#[component]
+fn OutgoingMessage(send: sync::Outgoing) -> impl IntoView {
+    let app = app();
+    let op = send.request.client_op_id.clone();
+    let from = app.account(&send.request.account_id).map(|account| Address {
+        name: Some(account.display_name),
+        email: account.email,
+    }).unwrap_or(Address { name: Some("You".into()), email: String::new() });
+    let to = send.request.to.iter().chain(&send.request.cc).chain(&send.request.bcc)
+        .map(display_name).collect::<Vec<_>>().join(", ");
+    let text = send.request.text.clone();
+    let attachments = send.request.attachments.iter().map(|a| a.filename.clone()).collect::<Vec<_>>();
+    let expanded = RwSignal::new(true);
+    view! {
+        <li class="tmsg outgoing-message" class:expanded=move || expanded.get()>
+            <div class="tmsg-head-wrap">
+                <button type="button" class="tmsg-head" aria-expanded=move || expanded.get().to_string()
+                    on:click=move |_| expanded.update(|open| *open = !*open)>
+                    <Avatar addr=from.clone() size=36 />
+                    <span class="tmsg-who">
+                        <span class="tmsg-name">
+                            {display_name(&from)}
+                            <span class="send-status-slot" role="status">
+                                {move || app.outgoing.with(|items| items.iter().find(|s| s.request.client_op_id == op)
+                                    .map(|s| view! { <span class="chip send-status">{s.label(app.online.get())}</span> }))}
+                            </span>
+                        </span>
+                        <span class="tmsg-sub">{format!("to {to}")}</span>
+                    </span>
+                    <time class="tmsg-date">{short_time(send.date)}</time>
+                </button>
+            </div>
+            <Show when=move || expanded.get()>
+                <div class="tmsg-body">
+                    <PlainBody text=text.clone() />
+                    {(!attachments.is_empty()).then(|| view! {
+                        <div class="outgoing-attachments">{icon("paperclip")}<span>{attachments.join(", ")}</span></div>
+                    })}
+                </div>
+            </Show>
+        </li>
     }
 }
 
@@ -755,7 +825,8 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     let from_addr = m.from.clone();
     let to_list = m.to.clone();
     let cc_list = m.cc.clone();
-    let is_draft = m.flags.draft || app.folder_role(m.folder_id) == FolderRole::Drafts;
+    let role = app.folder_role(m.folder_id);
+    let is_draft = m.flags.draft || role == FolderRole::Drafts;
     let is_flagged = m.flags.flagged;
     view! {
         <li class="tmsg" class:expanded=move || is_exp.get() class:is-draft=is_draft>
@@ -767,6 +838,7 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                             {from_name}
                             <span class="tmsg-email">{format!(" <{email}>")}</span>
                             {is_draft.then(|| view! { <span class="chip draft">"Draft"</span> })}
+                            {(role == FolderRole::Sent && !is_draft).then(|| view! { <span class="chip send-status">"Sent"</span> })}
                         </span>
                         <span class="tmsg-sub">
                             {move || if is_exp.get() { to_line.clone() } else { snippet.clone() }}
@@ -856,6 +928,7 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
     // Synchronous RAM hit: zero skeleton flash when cached or prefetched from IDB.
     let initial = app.bodies.with_untracked(|b| b.get(&id).cloned());
     let needs_load = initial.is_none();
+    let preview = app.sent_previews.with_value(|previews| previews.get(&id).cloned());
     let detail = RwSignal::new(initial);
     let error = RwSignal::new(None::<String>);
     let allow_once = RwSignal::new(false);
@@ -869,7 +942,10 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
         error.set(None);
         spawn_local(async move {
             match sync::load_body(app, id).await {
-                Ok(d) if alive.try_get_value() == Some(true) => detail.set(Some(d)),
+                Ok(d) if alive.try_get_value() == Some(true) => {
+                    app.sent_previews.update_value(|previews| { previews.remove(&id); });
+                    detail.set(Some(d));
+                },
                 Err(e) if alive.try_get_value() == Some(true) => error.set(Some(e.message())),
                 _ => {}
             }
@@ -892,6 +968,9 @@ fn MessageBody(id: MessageId, light_email: RwSignal<bool>) -> impl IntoView {
                     }.into_any();
                 }
                 let Some(d) = detail.get() else {
+                    if let Some(text) = &preview {
+                        return view! { <PlainBody text=text.clone() /> }.into_any();
+                    }
                     return view! { <div class="skeleton-lines" role="status"><span class="sr-only">"Loading message…"</span><span aria-hidden="true"></span><span aria-hidden="true"></span><span aria-hidden="true"></span><span class="short" aria-hidden="true"></span></div> }.into_any();
                 };
                 let atts: Vec<Attachment> = d.attachments.iter().filter(|a| !a.inline || a.content_id.is_none()).cloned().collect();
@@ -1346,23 +1425,23 @@ fn CalendarInviteCard(
                                 <span class="invite-prompt">{status_prompt}</span>
                                 <div class="invite-rsvp" role="group" aria-label="Respond to invitation">
                                     <button type="button" class="rsvp-btn accept"
-                                        class:active=current_status == RsvpStatus::Accepted
-                                        aria-pressed=(current_status == RsvpStatus::Accepted).to_string()
+                                        class:active=move || sending.get().unwrap_or(current_status) == RsvpStatus::Accepted
+                                        aria-pressed=move || (sending.get().unwrap_or(current_status) == RsvpStatus::Accepted).to_string()
                                         disabled=move || sending.get().is_some()
                                         on:click=move |_| r_acc(RsvpStatus::Accepted)>
                                         {icon("check")}
                                         <span>{move || if sending.get() == Some(RsvpStatus::Accepted) { "Sending…" } else { "Accept" }}</span>
                                     </button>
                                     <button type="button" class="rsvp-btn maybe"
-                                        class:active=current_status == RsvpStatus::Tentative
-                                        aria-pressed=(current_status == RsvpStatus::Tentative).to_string()
+                                        class:active=move || sending.get().unwrap_or(current_status) == RsvpStatus::Tentative
+                                        aria-pressed=move || (sending.get().unwrap_or(current_status) == RsvpStatus::Tentative).to_string()
                                         disabled=move || sending.get().is_some()
                                         on:click=move |_| r_may(RsvpStatus::Tentative)>
                                         <span>{move || if sending.get() == Some(RsvpStatus::Tentative) { "Sending…" } else { "Maybe" }}</span>
                                     </button>
                                     <button type="button" class="rsvp-btn decline"
-                                        class:active=current_status == RsvpStatus::Declined
-                                        aria-pressed=(current_status == RsvpStatus::Declined).to_string()
+                                        class:active=move || sending.get().unwrap_or(current_status) == RsvpStatus::Declined
+                                        aria-pressed=move || (sending.get().unwrap_or(current_status) == RsvpStatus::Declined).to_string()
                                         disabled=move || sending.get().is_some()
                                         on:click=move |_| r_dec(RsvpStatus::Declined)>
                                         {icon("x")}

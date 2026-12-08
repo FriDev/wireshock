@@ -2,6 +2,7 @@
 use super::{dot, icon, logo};
 use crate::router::{self, Mailbox, Route};
 use crate::state::*;
+use crate::sync;
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -147,7 +148,11 @@ pub fn Sidebar() -> impl IntoView {
                     {item(Mailbox::Role(FolderRole::Sent), "Sent", "send", Signal::derive(|| 0), true)}
                     {item(Mailbox::Role(FolderRole::Drafts), "Drafts", "pencil", Signal::derive(move || {
                         let srv: u32 = app.folders.with(|f| f.values().filter(|x| x.role == FolderRole::Drafts).map(|x| x.total).sum());
-                        srv.saturating_add(app.local_drafts_count.get() as u32)
+                        let hidden = sync::hidden_drafts(app);
+                        let sending = app.messages.with(|m| hidden.iter()
+                            .filter(|id| m.get(id).is_some_and(|m| app.folder_role(m.folder_id) == FolderRole::Drafts))
+                            .count() as u32);
+                        srv.saturating_sub(sending).saturating_add(app.local_drafts_count.get() as u32)
                     }), true)}
                     {item(Mailbox::Role(FolderRole::Archive), "Archive", "archive", Signal::derive(|| 0), true)}
                     {item(Mailbox::Role(FolderRole::Spam), "Spam", "shield", Signal::derive(move || role_unread(FolderRole::Spam)), true)}
