@@ -444,6 +444,7 @@ async function drainOutbox() {
     items.sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
 
     for (const item of items) {
+      if (item?.send_receipt) continue;
       if (!item || typeof item.path !== "string" || !item.path.startsWith("/api/")) {
         await deleteItem(db, item && item.id);
         continue;
@@ -461,8 +462,18 @@ async function drainOutbox() {
         throw new Error("outbox: retry later (" + res.status + ")");
       }
       if (res.status >= 500) throw new Error("outbox: server error " + res.status);
-      // 2xx done; other 4xx are permanent (bad request / duplicate) → drop.
-      await deleteItem(db, item.id);
+      // Keep the receipt so the next window can reconcile the outgoing
+      // message with the server copy. A failed send leaves its draft intact.
+      if (res.ok && item.kind === "send") {
+        const receipt = await res.json();
+        const stores = item.local_draft_id ? ["outbox", "drafts"] : ["outbox"];
+        const tx = db.transaction(stores, "readwrite");
+        tx.objectStore("outbox").put({ ...item, send_receipt: receipt });
+        if (item.local_draft_id) tx.objectStore("drafts").delete(item.local_draft_id);
+        await idbDone(tx);
+      } else {
+        await deleteItem(db, item.id);
+      }
     }
   } finally {
     db.close();

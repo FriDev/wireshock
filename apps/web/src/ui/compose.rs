@@ -42,6 +42,9 @@ pub fn parse_addr(s: &str) -> Option<Address> {
 
 /// Open the composer immediately, then load the saved draft into it.
 pub fn open_compose_draft(app: App, id: MessageId) {
+    if sync::hidden_drafts(app).contains(&id) {
+        return;
+    }
     let key = format!("draft-{id}");
     if app.location.with_untracked(|location| location.compose_id() == Some(key.as_str())) {
         router::set_compose_minimized(false);
@@ -52,6 +55,9 @@ pub fn open_compose_draft(app: App, id: MessageId) {
 
 async fn load_compose(app: App, key: &str) -> Result<ComposeInit, String> {
     if let Some(draft) = sync::draft_get(key).await {
+        if sync::draft_is_sending(app, &draft.id) {
+            return Err("This message is already being sent.".into());
+        }
         return Ok(draft.into());
     }
     // If this draft synced during an earlier edit, use its replacement ID.
@@ -60,6 +66,12 @@ async fn load_compose(app: App, key: &str) -> Result<ComposeInit, String> {
         .and_then(|id| id.parse().ok())
         .or_else(|| key.strip_prefix("draft-").and_then(|id| id.parse().ok()));
     let Some(id) = message else { return Ok(ComposeInit::blank()) };
+    if sync::hidden_drafts(app).contains(&id) {
+        return Err("This message is already being sent.".into());
+    }
+    if let Some(draft) = sync::drafts_all().await.into_iter().find(|draft| draft.draft_message_id == Some(id)) {
+        return Ok(draft.into());
+    }
     let detail = sync::load_body(app, id).await.map_err(|error| error.message())?;
     let m = detail.summary;
     if !m.flags.draft && app.folder_role(m.folder_id) != FolderRole::Drafts {
@@ -344,7 +356,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     })).unwrap_or_else(js::random_id);
     let draft_id = StoredValue::new(draft_id);
     let server_draft_id = RwSignal::new(init.draft_message_id);
-    let syncing_draft = StoredValue::new(false);
+    let syncing_draft = StoredValue::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let submitting = StoredValue::new(false);
     let editor = NodeRef::<html::Div>::new();
     let book = StoredValue::new(contacts(app));
     let dirty = StoredValue::new(false);
@@ -458,7 +471,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     };
 
     let sync_draft_remote = move |toast_on_done: bool| {
-        if !app.online.get_untracked() || !has_content() || syncing_draft.get_value() {
+        if !app.online.get_untracked() || !has_content() || syncing_draft.with_value(|saving| saving.load(std::sync::atomic::Ordering::Relaxed)) {
             return;
         }
         let acc_id = from.get_untracked();
@@ -468,7 +481,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         if app.account(&acc_id).is_some_and(|a| a.protocol != Protocol::Imap) {
             return;
         }
-        syncing_draft.set_value(true);
+        let saving = syncing_draft.get_value();
+        saving.store(true, std::sync::atomic::Ordering::Relaxed);
         status.set(DraftStatus::Saving);
         let req = SaveDraftRequest {
             client_op_id: js::random_id(),
@@ -486,8 +500,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         };
         let local_id = draft_id.get_value();
         spawn_local(async move {
-            let res = sync::save_server_draft(app, req).await;
-            syncing_draft.try_set_value(false);
+            let res = sync::save_server_draft(app, req, &local_id).await;
             match res {
                 Ok(msg) => {
                     server_draft_id.try_set(Some(msg.id));
@@ -495,7 +508,9 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
                         let _ = storage.set_item(&format!("ws-compose:{local_id}"), &msg.id.to_string());
                     }
-                    sync::draft_delete(&local_id).await;
+                    if !sync::draft_is_sending(app, &local_id) {
+                        sync::draft_delete(&local_id).await;
+                    }
                     sync::refresh_local_drafts_count(app).await;
                     status.try_set(DraftStatus::Synced);
                     if toast_on_done {
@@ -509,6 +524,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                     }
                 }
             }
+            saving.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     };
 
@@ -606,6 +622,9 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
     };
 
     let do_send = move |send_at: Option<i64>| {
+        if submitting.get_value() {
+            return;
+        }
         if let Some(bad) = commit_addr_text(to_text, to) {
             app.toast_err(format!("Check the recipient address: “{bad}”"));
             js::focus_el("#addr-to");
@@ -659,37 +678,84 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
         if let Some(h) = sync_timer.get_value() {
             h.clear();
         }
-        let draft = draft_id.get_value();
-        app.finish_compose();
-        router::close_compose();
+        submitting.set_value(true);
+        let draft = LocalDraft {
+            id: draft_id.get_value(),
+            account_id: snap.account_id.clone(),
+            to: snap.to.clone(),
+            cc: snap.cc.clone(),
+            bcc: snap.bcc.clone(),
+            subject: snap.subject.clone(),
+            html: snap.html.clone(),
+            reply_to_id: snap.reply_to_id,
+            forward_of_id: snap.forward_of_id,
+            draft_message_id: srv_draft,
+            attachments: snap.attachments.clone(),
+            track_open: snap.track_open,
+            updated_at: js::now(),
+        };
+        let send = sync::Outgoing::new(req, Some(draft.id.clone()), draft.updated_at as i64);
+        let op = send.request.client_op_id.clone();
+        let saving = syncing_draft.get_value();
+        let owner = app.user.with_untracked(|u| u.as_ref().map(|u| u.id.clone()));
+        batch(|| {
+            sync::replace_outgoing(app, send);
+            app.finish_compose();
+            router::close_compose();
+        });
+
         let secs = app.settings.with_untracked(|s| s.undo_send_seconds);
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let c2 = cancelled.clone();
-        let go = move || {
-            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        let undo = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if secs == 0 && reply_to_id.is_none() && forward_of_id.is_none() {
+            app.toast(match send_at {
+                Some(_) => "Scheduling…",
+                None if !app.online.get_untracked() => "Queued",
+                None => "Sending…",
+            });
+        }
+        if secs > 0 {
+            let undo = undo.clone();
+            let label = match send_at {
+                Some(t) => format!("Scheduling for {}", js::fmt_full(t as f64)),
+                None => "Sending…".into(),
+            };
+            app.toast_action(label, "Undo", secs * 1000, move || {
+                undo.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+        spawn_local(async move {
+            // Persist the current text even if the tab closes during the undo window.
+            sync::draft_put(&draft).await;
+            sync::refresh_local_drafts_count(app).await;
+            let deadline = draft.updated_at + f64::from(secs) * 1000.0;
+            while (js::now() < deadline && !undo.load(std::sync::atomic::Ordering::Relaxed))
+                || saving.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                sync::sleep(50).await;
+            }
+            if app.user.with_untracked(|u| u.as_ref().map(|u| u.id.clone())) != owner {
                 return;
             }
-            let req = req.clone();
-            let draft = draft.clone();
-            spawn_local(async move {
-                sync::draft_delete(&draft).await;
+            let Some(send) = app.outgoing.with_untracked(|items| {
+                items.iter().find(|send| send.request.client_op_id == op).cloned()
+            }) else { return };
+            let mut draft = draft;
+            draft.draft_message_id = send.request.draft_message_id;
+            if undo.load(std::sync::atomic::Ordering::Relaxed) {
+                sync::remove_outgoing(app, &op);
+                let mut snap = snap;
+                snap.draft_message_id = draft.draft_message_id;
+                sync::draft_put(&draft).await;
+                if app.location.with_untracked(|location| location.compose_id().is_none()) {
+                    app.open_compose(snap);
+                } else {
+                    app.toast("Message saved to Drafts");
+                }
                 sync::refresh_local_drafts_count(app).await;
-                sync::enqueue_send(app, req).await;
-            });
-        };
-        let label = match send_at {
-            Some(t) => format!("Scheduled for {}", js::fmt_full(t as f64)),
-            None => "Sending…".into(),
-        };
-        if secs == 0 {
-            go();
-            return;
-        }
-        app.toast_action(label, "Undo", secs * 1000, move || {
-            c2.store(true, std::sync::atomic::Ordering::Relaxed);
-            app.open_compose(snap.clone());
+            } else {
+                sync::enqueue_send(app, send, draft).await;
+            }
         });
-        set_timeout(go, Duration::from_millis(secs as u64 * 1000));
     };
 
     let attach_files = move |files: web_sys::FileList| {

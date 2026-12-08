@@ -6945,3 +6945,33 @@ textarea {
 }
 .message-open-tracking svg { flex: none; }
 .message-open-tracking strong { color: var(--text); }
+
+.send-status-slot { flex-shrink: 0; }
+.send-status-slot:empty { display: none; }
+.chip.send-status {
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+.tmsg-name .send-status-slot { margin-inline-start: 0.4rem; }
+.outgoing-text {
+  padding: 0.65rem 1rem 1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.outgoing-attachments {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block-start: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.outgoing-list { max-block-size: 35%; overflow: auto; }
+.outgoing-row summary {
+  min-block-size: 44px;
+  padding: 0.45rem 0.75rem;
+  cursor: pointer;
+}
+.outgoing-row .ld-to { display: block; }
+.outgoing-row .send-status-slot { margin-inline-start: 0.5rem; }

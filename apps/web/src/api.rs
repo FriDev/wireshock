@@ -89,6 +89,10 @@ pub async fn delete<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr> {
 
 /// POST with a pre-serialized JSON body (outbox replay).
 pub async fn post_raw(path: &str, body: String) -> Result<(), ApiErr> {
+    post_raw_response(path, body).await.map(|_| ())
+}
+
+pub async fn post_raw_response(path: &str, body: String) -> Result<String, ApiErr> {
     let (status, text) = raw("POST", path, Some(body)).await?;
     if status == 401 {
         return Err(ApiErr::Unauthorized);
@@ -99,7 +103,7 @@ pub async fn post_raw(path: &str, body: String) -> Result<(), ApiErr> {
             .unwrap_or_default();
         return Err(ApiErr::Http { status, code, message });
     }
-    Ok(())
+    Ok(text)
 }
 
 pub fn enc(s: &str) -> String {

@@ -516,7 +516,6 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
     let current = current.filter(|_| ids.len() == 1);
     let ids = StoredValue::new(ids);
     let custom = RwSignal::new(String::new());
-    let pending = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let parsed = Memo::new(move |_| {
         let now = js::now();
@@ -530,47 +529,41 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
         error.set(None);
     };
     let submit = move |until: Option<i64>| {
-        if pending.get_untracked() {
-            return;
-        }
         if until.is_some_and(|at| at <= js::now() as i64) {
             error.set(Some("Choose a date and time in the future.".into()));
             return;
         }
-        error.set(None);
-        pending.set(true);
-        let request = SnoozeRequest { ids: ids.get_value(), until };
+        let mut ids = ids.get_value();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > 500 {
+            error.set(Some("Select up to 500 messages at a time.".into()));
+            return;
+        }
         let route = app.route.get_untracked();
+        let next = match &route {
+            Route::Mail { mailbox, open: Some(id) } if ids.contains(id)
+                && (until.is_none() || *mailbox != Mailbox::Snoozed) =>
+                Some(Route::Mail { mailbox: mailbox.clone(), open: None }),
+            _ => None,
+        };
+        app.clear_selection();
+        if let Some(next) = &next {
+            crate::router::close_to_route(next.clone());
+        } else {
+            close(app);
+        }
         spawn_local(async move {
-            match api::post::<_, OkResponse>("/api/messages/snooze", &request).await {
-                Ok(_) => {
-                    match route {
-                        Route::Mail { ref mailbox, open: Some(id) }
-                            if app.route.get_untracked() == route && request.ids.contains(&id)
-                                && (until.is_none() || *mailbox != Mailbox::Snoozed) =>
-                        {
-                            crate::router::close_to_route(Route::Mail { mailbox: mailbox.clone(), open: None });
-                        }
-                        _ if app.overlay.get_untracked() == Overlay::Snooze(request.ids.clone()) => close(app),
-                        _ => {}
-                    }
-                    app.clear_selection();
-                    app.toast_ok(match until {
-                        Some(at) => format!("Snoozed until {}", js::fmt_full(at as f64)),
-                        None => "Returned to inbox".into(),
-                    });
-                    sync::pull(app).await;
-                }
+            match sync::snooze(app, SnoozeRequest { ids, until }).await {
+                Ok(()) => app.toast_ok(match until {
+                    Some(at) => format!("Snoozed until {}", js::fmt_full(at as f64)),
+                    None => "Returned to inbox".into(),
+                }),
                 Err(err) => {
-                    let message = if err.is_offline() {
-                        "Connect to the internet and try again.".into()
-                    } else {
-                        err.message()
-                    };
-                    if error.try_set(Some(message.clone())).is_some() {
-                        app.toast_err(message);
+                    if next.as_ref() == Some(&app.route.get_untracked()) {
+                        crate::router::replace(&route);
                     }
-                    let _ = pending.try_set(false);
+                    app.toast_err(format!("Couldn't change snooze: {err}"));
                 }
             }
         });
@@ -590,31 +583,31 @@ fn SnoozeBody(ids: Vec<MessageId>) -> impl IntoView {
             <label for="snooze-time">"When should this return?"</label>
             <input id="snooze-time" type="text" data-initial-focus="" autocomplete="off"
                 enterkeyhint="go" aria-describedby="snooze-preview"
-                placeholder="e.g. tomorrow at noon" disabled=move || pending.get()
+                placeholder="e.g. tomorrow at noon"
                 prop:value=move || custom.get()
                 on:input=move |ev| set_custom(event_target_value(&ev)) />
             <details class="snooze-picker">
                 <summary>"Use a date picker"</summary>
                 <input type="datetime-local" aria-label="Choose a local date and time"
-                    disabled=move || pending.get() on:input=move |ev| set_custom(event_target_value(&ev)) />
+                    on:input=move |ev| set_custom(event_target_value(&ev)) />
             </details>
             <p id="snooze-preview" class="snooze-preview" role="status">
                 {move || parsed.get().map(|at| format!("Returns {}", js::fmt_full(at as f64)))}
             </p>
-            <button class="btn primary" type="submit" disabled=move || pending.get()>"Snooze"</button>
+            <button class="btn primary" type="submit">"Snooze"</button>
         </form>
         <ul class="pick-list snooze-presets" aria-label="Quick snooze times">
-            <li><button type="button" disabled=move || pending.get()
+            <li><button type="button"
                 on:click=move |_| submit(Some(js::now() as i64 + 3_600_000))>{icon("clock")}"In one hour"</button></li>
-            <li><button type="button" disabled=move || pending.get()
+            <li><button type="button"
                 on:click=move |_| submit(Some(js::local_at(1, 8, 0) as i64))>{icon("sun")}"Tomorrow at 8:00 AM"</button></li>
-            <li><button type="button" disabled=move || pending.get()
+            <li><button type="button"
                 on:click=move |_| submit(Some(js::local_at(7, 8, 0) as i64))>{icon("schedule")}"In one week at 8:00 AM"</button></li>
         </ul>
         {already_snoozed.then(|| view! {
-            <button class="btn ghost block" type="button" disabled=move || pending.get()
+            <button class="btn ghost block" type="button"
                 on:click=move |_| submit(None)>{icon("inbox")}"Return to inbox now"</button>
         })}
-        <p class="snooze-status" role="status">{move || if pending.get() { Some("Saving…".into()) } else { error.get() }}</p>
+        <p class="snooze-status" role="status">{move || error.get()}</p>
     }
 }
