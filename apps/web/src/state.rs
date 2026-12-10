@@ -577,10 +577,17 @@ pub fn avatar_hue(email: &str) -> u32 {
     HUES[(h % HUES.len() as u32) as usize]
 }
 
+pub fn distinct_address_name(a: &Address) -> Option<&str> {
+    a.name.as_deref()
+        .map(|name| name.trim().trim_matches('"').trim())
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&a.email))
+}
+
 pub fn fmt_addr(a: &Address) -> String {
-    match &a.name {
-        Some(n) if !n.is_empty() => format!("{n} <{}>", a.email),
-        _ => a.email.clone(),
+    match distinct_address_name(a) {
+        Some(name) if a.email.is_empty() => name.to_string(),
+        Some(name) => format!("{name} <{}>", a.email),
+        None => a.email.clone(),
     }
 }
 
