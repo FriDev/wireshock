@@ -5186,7 +5186,7 @@ textarea {
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: 11px;
-  background: color-mix(in srgb, var(--raised), var(--bg));
+  background: linear-gradient(var(--raised), var(--raised)), var(--bg);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-md);
   gap: 5px;
