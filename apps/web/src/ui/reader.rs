@@ -817,7 +817,6 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
             }
         })
     };
-    let from_name = display_name(&m.from);
     let to_line = {
         let v: Vec<String> = m.to.iter().chain(&m.cc).map(fmt_addr).collect();
         if v.is_empty() { String::new() } else { format!("to {}", v.join(", ")) }
@@ -830,9 +829,9 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     let snippet = m.snippet.clone();
     let email = m.from.email.clone();
     let from_addr = m.from.clone();
-    let sender_has_name = from_addr.name.as_ref().is_some_and(|name| !name.trim().is_empty());
-    let sender_label = if sender_has_name { from_name } else { email.clone() };
-    let show_sender_email = sender_has_name && !email.is_empty();
+    let sender_name = distinct_address_name(&from_addr);
+    let sender_label = sender_name.unwrap_or(&email).to_string();
+    let show_sender_email = sender_name.is_some() && !email.is_empty();
     let to_list = m.to.clone();
     let cc_list = m.cc.clone();
     let role = app.folder_role(m.folder_id);
