@@ -541,7 +541,7 @@ export function bindMessageDetails(panel) {
     }
   };
   const preview = (event) => {
-    if (event.pointerType === "mouse") show();
+    if (event.pointerType === "mouse" && matchMedia("(any-hover: hover)").matches) show();
   };
   sender.onpointerenter = preview;
   trigger.addEventListener("pointerenter", preview);
