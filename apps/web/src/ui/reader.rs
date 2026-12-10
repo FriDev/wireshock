@@ -640,7 +640,8 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         </button>
                     </div>
                 </div>
-                <div class="reader-scroll" tabindex="-1">
+                <div class="reader-scroll" tabindex="-1"
+                    on:scroll=move |_| { js::close_message_details(false); }>
                     <header class="reader-head">
                         <h2 class="reader-subject">{move || head.get().map(|h| if h.subject.trim().is_empty() { "(no subject)".to_string() } else { h.subject }).unwrap_or_default()}</h2>
                         <div class="reader-tags">
@@ -803,11 +804,13 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     let app = app();
     let id = m.id;
     let is_exp = Memo::new(move |_| expanded.with(|e| e.contains(&id)));
-    let details_open = RwSignal::new(false);
-    let preview_dismissed = RwSignal::new(false);
-    let details_trigger: NodeRef<leptos::html::Button> = NodeRef::new();
+    let details_panel: NodeRef<html::Dl> = NodeRef::new();
+    Effect::new(move |_| {
+        if let Some(panel) = details_panel.get() {
+            js::bind_message_details(&panel);
+        }
+    });
     let toggle = move |_| {
-        details_open.set(false);
         expanded.update(|e| {
             if !e.remove(&id) {
                 e.insert(id);
@@ -836,20 +839,7 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     let is_draft = m.flags.draft || role == FolderRole::Drafts;
     let is_flagged = m.flags.flagged;
     view! {
-        <li class="tmsg" class:expanded=move || is_exp.get() class:is-draft=is_draft
-            class:details-open=move || details_open.get()
-            class:preview-dismissed=move || preview_dismissed.get()
-            on:mouseleave=move |_| preview_dismissed.set(false)
-            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                if ev.key() == "Escape" && details_open.get_untracked() {
-                    ev.stop_propagation();
-                    details_open.set(false);
-                    preview_dismissed.set(true);
-                    if let Some(trigger) = details_trigger.get_untracked() {
-                        let _ = trigger.focus();
-                    }
-                }
-            }>
+        <li class="tmsg" class:expanded=move || is_exp.get() class:is-draft=is_draft>
             <div class="tmsg-head-wrap">
                 <button type="button" class="tmsg-head" on:click=toggle aria-expanded=move || is_exp.get().to_string()>
                     <Avatar addr=m.from.clone() size=36 />
@@ -867,15 +857,9 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                     <time class="tmsg-date" title=date_full.clone()>{date_short}</time>
                 </button>
                 <Show when=move || is_exp.get()>
-                    <button type="button" class="icon-btn sm tmsg-details-toggle" node_ref=details_trigger class:active=move || details_open.get()
-                        aria-label="Message details" aria-controls=details_controls.clone()
-                        aria-expanded=move || details_open.get().to_string()
-                        on:click=move |_| {
-                            let open = details_open.get_untracked();
-                            preview_dismissed.set(open);
-                            details_open.set(!open);
-                        }>
-                        {move || icon(if details_open.get() { "chevron-up" } else { "chevron-down" })}
+                    <button type="button" class="icon-btn sm tmsg-details-toggle"
+                        aria-label="Message details" aria-controls=details_controls.clone() aria-expanded="false">
+                        {icon("chevron-down")}
                     </button>
                     <div class="tmsg-actions hide-mobile">
                         {if is_draft {
@@ -905,7 +889,7 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                 </Show>
             </div>
             <Show when=move || is_exp.get()>
-                <dl class="tmsg-details" id=details_id.clone()>
+                <dl class="tmsg-details" id=details_id.clone() node_ref=details_panel>
                     <div>
                         <dt>"From"</dt>
                         <dd>

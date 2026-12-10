@@ -361,6 +361,10 @@ fn shortcuts(app: App, ctx: ListCtx) {
                 }
             }
             "Escape" => {
+                if js::close_message_details(true) {
+                    ev.prevent_default();
+                    return;
+                }
                 if app.reader_fullscreen.get_untracked() {
                     crate::router::close_panel(&crate::router::Panel::ReaderFullscreen);
                 } else if app.selected.with_untracked(|s| !s.is_empty()) {
