@@ -804,7 +804,10 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     let id = m.id;
     let is_exp = Memo::new(move |_| expanded.with(|e| e.contains(&id)));
     let details_open = RwSignal::new(false);
+    let preview_dismissed = RwSignal::new(false);
+    let details_trigger: NodeRef<leptos::html::Button> = NodeRef::new();
     let toggle = move |_| {
+        details_open.set(false);
         expanded.update(|e| {
             if !e.remove(&id) {
                 e.insert(id);
@@ -819,24 +822,42 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     };
     let date_short = short_time(m.date);
     let date_full = js::fmt_full(m.date as f64);
-    let date_full2 = date_full.clone();
+    let details_id = format!("message-details-{id}");
+    let details_controls = details_id.clone();
+    let details_date = date_full.clone();
     let snippet = m.snippet.clone();
     let email = m.from.email.clone();
     let from_addr = m.from.clone();
+    let sender_has_name = from_addr.name.as_ref().is_some_and(|name| !name.trim().is_empty());
+    let sender_label = if sender_has_name { from_name } else { email.clone() };
+    let show_sender_email = sender_has_name && !email.is_empty();
     let to_list = m.to.clone();
     let cc_list = m.cc.clone();
     let role = app.folder_role(m.folder_id);
     let is_draft = m.flags.draft || role == FolderRole::Drafts;
     let is_flagged = m.flags.flagged;
     view! {
-        <li class="tmsg" class:expanded=move || is_exp.get() class:is-draft=is_draft>
+        <li class="tmsg" class:expanded=move || is_exp.get() class:is-draft=is_draft
+            class:details-open=move || details_open.get()
+            class:preview-dismissed=move || preview_dismissed.get()
+            on:mouseleave=move |_| preview_dismissed.set(false)
+            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                if ev.key() == "Escape" && details_open.get_untracked() {
+                    ev.stop_propagation();
+                    details_open.set(false);
+                    preview_dismissed.set(true);
+                    if let Some(trigger) = details_trigger.get_untracked() {
+                        let _ = trigger.focus();
+                    }
+                }
+            }>
             <div class="tmsg-head-wrap">
-                <button class="tmsg-head" on:click=toggle aria-expanded=move || is_exp.get().to_string()>
+                <button type="button" class="tmsg-head" on:click=toggle aria-expanded=move || is_exp.get().to_string()>
                     <Avatar addr=m.from.clone() size=36 />
                     <span class="tmsg-who">
                         <span class="tmsg-name">
-                            {from_name}
-                            <span class="tmsg-email">{format!(" <{email}>")}</span>
+                            {sender_label}
+                            {show_sender_email.then(|| view! { <span class="tmsg-email">{format!(" <{email}>")}</span> })}
                             {is_draft.then(|| view! { <span class="chip draft">"Draft"</span> })}
                             {(role == FolderRole::Sent && !is_draft).then(|| view! { <span class="chip send-status">"Sent"</span> })}
                         </span>
@@ -847,12 +868,17 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                     <time class="tmsg-date" title=date_full.clone()>{date_short}</time>
                 </button>
                 <Show when=move || is_exp.get()>
+                    <button type="button" class="icon-btn sm tmsg-details-toggle" node_ref=details_trigger class:active=move || details_open.get()
+                        aria-label="Message details" aria-controls=details_controls.clone()
+                        aria-expanded=move || details_open.get().to_string()
+                        on:click=move |_| {
+                            let open = details_open.get_untracked();
+                            preview_dismissed.set(open);
+                            details_open.set(!open);
+                        }>
+                        {move || icon(if details_open.get() { "chevron-up" } else { "chevron-down" })}
+                    </button>
                     <div class="tmsg-actions hide-mobile">
-                        <button type="button" class="icon-btn sm" class:active=move || details_open.get()
-                            title="Show message details" aria-label="Message details"
-                            on:click=move |ev| { ev.stop_propagation(); details_open.update(|d| *d = !*d); }>
-                            {icon("chevron-down")}
-                        </button>
                         {if is_draft {
                             view! {
                                 <button type="button" class="btn primary sm" on:click=move |ev| { ev.stop_propagation(); open_compose_draft(app, id); }>
@@ -879,21 +905,8 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                     </div>
                 </Show>
             </div>
-            <Show when=move || is_exp.get() && multi.get() && !app.demo.get()>
-                <div class="thread-mail-tags">
-                    <super::tags::TagPicker ids=Signal::derive(move || vec![id]) show_chips=true />
-                </div>
-            </Show>
-            <Show when=move || is_exp.get() && is_draft>
-                <div class="draft-banner">
-                    {icon("pencil")}
-                    <span>"This is an unsent draft."</span>
-                    <button type="button" class="btn primary sm" on:click=move |_| open_compose_draft(app, id)>"Resume editing"</button>
-                    <button type="button" class="btn ghost sm" on:click=move |_| sync::act(app, vec![id], MessageAction::Delete)>"Discard"</button>
-                </div>
-            </Show>
-            <Show when=move || is_exp.get() && details_open.get()>
-                <dl class="tmsg-details">
+            <Show when=move || is_exp.get()>
+                <dl class="tmsg-details" id=details_id.clone()>
                     <div>
                         <dt>"From"</dt>
                         <dd>
@@ -912,8 +925,21 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
                     {(!cc_list.is_empty()).then(|| view! {
                         <div><dt>"Cc"</dt><dd>{cc_list.iter().map(fmt_addr).collect::<Vec<_>>().join(", ")}</dd></div>
                     })}
-                    <div><dt>"Date"</dt><dd>{date_full2.clone()}</dd></div>
+                    <div><dt>"Date"</dt><dd>{details_date.clone()}</dd></div>
                 </dl>
+            </Show>
+            <Show when=move || is_exp.get() && multi.get() && !app.demo.get()>
+                <div class="thread-mail-tags">
+                    <super::tags::TagPicker ids=Signal::derive(move || vec![id]) show_chips=true />
+                </div>
+            </Show>
+            <Show when=move || is_exp.get() && is_draft>
+                <div class="draft-banner">
+                    {icon("pencil")}
+                    <span>"This is an unsent draft."</span>
+                    <button type="button" class="btn primary sm" on:click=move |_| open_compose_draft(app, id)>"Resume editing"</button>
+                    <button type="button" class="btn ghost sm" on:click=move |_| sync::act(app, vec![id], MessageAction::Delete)>"Discard"</button>
+                </div>
             </Show>
             <Show when=move || is_exp.get()>
                 <MessageBody id light_email />
