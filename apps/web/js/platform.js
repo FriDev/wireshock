@@ -491,6 +491,84 @@ function rewriteCssImages(css, rewrite) {
     });
 }
 
+export function closeMessageDetails(restoreFocus) {
+  if (!HTMLElement.prototype.hidePopover) return false;
+  const panel = document.querySelector(".tmsg-details:popover-open");
+  if (!panel) return false;
+  const focusInside = panel.contains(document.activeElement);
+  panel.hidePopover();
+  if (restoreFocus && focusInside) {
+    panel.parentElement.querySelector(".tmsg-details-toggle")?.focus();
+  }
+  return true;
+}
+
+export function bindMessageDetails(panel) {
+  const header = panel.parentElement.querySelector(".tmsg-head-wrap");
+  const sender = header.querySelector(".tmsg-head");
+  const trigger = header.querySelector(".tmsg-details-toggle");
+  if (!trigger || !panel.showPopover) return;
+  panel.popover = "auto";
+  trigger.setAttribute("popovertarget", panel.id);
+  let pinned = false;
+  let hideTimer;
+  const isOpen = () => panel.matches(":popover-open");
+  const cancelHide = () => clearTimeout(hideTimer);
+  const show = () => {
+    cancelHide();
+    if (!panel.isConnected || isOpen()) return;
+    const bounds = header.getBoundingClientRect();
+    const viewport = document.documentElement;
+    const width = Math.min(560, bounds.width - 24, viewport.clientWidth - 16);
+    const left = Math.max(8, Math.min(bounds.left + 12, viewport.clientWidth - width - 8));
+    panel.style.width = `${width}px`;
+    panel.style.left = `${left}px`;
+    panel.style.maxHeight = "22rem";
+    panel.showPopover();
+    const below = viewport.clientHeight - bounds.bottom - 8;
+    const above = bounds.top - 8;
+    const placeAbove = panel.offsetHeight > below && above > below;
+    panel.style.maxHeight = `min(22rem, ${Math.max(0, placeAbove ? above : below)}px)`;
+    panel.style.top = `${placeAbove ? bounds.top - panel.offsetHeight : bounds.bottom}px`;
+  };
+  const scheduleHide = () => {
+    cancelHide();
+    if (!pinned) {
+      hideTimer = setTimeout(() => {
+        if (isOpen() && !panel.matches(":hover, :focus-within") && !header.matches(":hover")) {
+          panel.hidePopover();
+        }
+      }, 140);
+    }
+  };
+  const preview = (event) => {
+    if (event.pointerType === "mouse" && matchMedia("(any-hover: hover)").matches) show();
+  };
+  sender.onpointerenter = preview;
+  trigger.addEventListener("pointerenter", preview);
+  header.onpointerleave = scheduleHide;
+  panel.addEventListener("pointerenter", cancelHide);
+  panel.addEventListener("pointerleave", scheduleHide);
+  panel.addEventListener("focusout", scheduleHide);
+  trigger.addEventListener("click", (event) => {
+    event.preventDefault();
+    if (pinned && isOpen()) {
+      panel.hidePopover();
+    } else {
+      pinned = true;
+      show();
+    }
+  });
+  panel.addEventListener("beforetoggle", (event) => {
+    const opening = event.newState === "open";
+    trigger.setAttribute("aria-expanded", String(opening));
+    if (!opening) {
+      pinned = false;
+      cancelHide();
+    }
+  });
+}
+
 const SRCDOC_CACHE = new Map();
 const SRCDOC_CACHE_MAX = 40;
 
@@ -562,6 +640,14 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
   const designed = /bgcolor\s*=|background(-color)?\s*:|<table/i.test(raw);
   const adapt = dark && !designed;
 
+  if (adapt) {
+    // Simple messages use the reader's background, so sender ink cannot assume a white canvas.
+    // Clear inline declarations because they outrank even important stylesheet rules.
+    doc.querySelectorAll("[style]").forEach(({ style }) => {
+      style?.removeProperty("color");
+      style?.removeProperty("-webkit-text-fill-color");
+    });
+  }
   doc.querySelectorAll("style").forEach((s) => {
     const css = s.textContent.replace(/@import[^;]+;/gi, "");
     s.textContent = rewriteCssImages(css, rewriteImage);
@@ -595,6 +681,13 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
     table{max-width:100%}
     pre{white-space:pre-wrap}
     blockquote{margin:0 0 0 .4em;padding-left:.9em;border-left:2px solid ${adapt ? "#3A4050" : "#D9DCE6"};color:${adapt ? "#B5BBCC" : "#4A5065"}}
+    ${adapt ? `@layer ws-dark-ink {
+      body { color:#ECEEF5 !important; }
+      body :where(:not(svg, svg *)) { color:inherit !important; }
+      blockquote { color:#B5BBCC !important; }
+      a:any-link { color:#A79DFF !important; }
+      body, body :where(:not(svg, svg *)) { -webkit-text-fill-color:currentColor !important; }
+    }` : ""}
   `;
   const body = doc.body ? doc.body.innerHTML : "";
   const headStyles = Array.from(doc.head ? doc.head.querySelectorAll("style") : []).map((s) => s.outerHTML).join("");

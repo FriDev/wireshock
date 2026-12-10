@@ -130,6 +130,10 @@ extern "C" {
     pub async fn request_bg_sync() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = sanitizeComposeHtml)]
     pub fn sanitize_compose_html(html: &str, allow_signature_images: bool) -> String;
+    #[wasm_bindgen(js_name = bindMessageDetails)]
+    pub fn bind_message_details(panel: &web_sys::HtmlElement);
+    #[wasm_bindgen(js_name = closeMessageDetails)]
+    pub fn close_message_details(restore_focus: bool) -> bool;
     #[wasm_bindgen(js_name = buildSrcdoc)]
     pub fn build_srcdoc(html: &str, allow_remote: bool, message_id: f64, dark: bool, cid_map: &str) -> JsValue;
     #[wasm_bindgen(js_name = autoHeight)]
