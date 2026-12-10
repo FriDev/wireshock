@@ -492,6 +492,7 @@ function rewriteCssImages(css, rewrite) {
 }
 
 export function closeMessageDetails(restoreFocus) {
+  if (!HTMLElement.prototype.hidePopover) return false;
   const panel = document.querySelector(".tmsg-details:popover-open");
   if (!panel) return false;
   const focusInside = panel.contains(document.activeElement);
