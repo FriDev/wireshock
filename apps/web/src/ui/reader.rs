@@ -763,7 +763,7 @@ fn OutgoingMessage(send: sync::Outgoing) -> impl IntoView {
         email: account.email,
     }).unwrap_or(Address { name: Some("You".into()), email: String::new() });
     let to = send.request.to.iter().chain(&send.request.cc).chain(&send.request.bcc)
-        .map(display_name).collect::<Vec<_>>().join(", ");
+        .map(fmt_addr).collect::<Vec<_>>().join(", ");
     let text = send.request.text.clone();
     let attachments = send.request.attachments.iter().map(|a| a.filename.clone()).collect::<Vec<_>>();
     let expanded = RwSignal::new(true);
@@ -816,8 +816,7 @@ fn ThreadMessage(m: MessageSummary, expanded: RwSignal<HashSet<MessageId>>, ligh
     };
     let from_name = display_name(&m.from);
     let to_line = {
-        let mut v: Vec<String> = m.to.iter().map(display_name).collect();
-        v.extend(m.cc.iter().map(display_name));
+        let v: Vec<String> = m.to.iter().chain(&m.cc).map(fmt_addr).collect();
         if v.is_empty() { String::new() } else { format!("to {}", v.join(", ")) }
     };
     let date_short = short_time(m.date);
