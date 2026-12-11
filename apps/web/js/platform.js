@@ -569,6 +569,47 @@ export function bindMessageDetails(panel) {
   });
 }
 
+// Fold recognized mail-client quote containers while preserving inline responses
+// and ordinary blockquotes. Outlook puts its reply header before the quoted tail.
+function collapseQuotedReplies(doc) {
+  const quoteSelector = ".ws-quote,.gmail_quote,.yahoo_quoted,.protonmail_quote,blockquote,[id='divRplyFwdMsg' i]";
+  for (const quote of doc.body.querySelectorAll(quoteSelector)) {
+    if (quote.closest("[data-ws-quoted-replies]")) continue;
+
+    const previous = quote.previousElementSibling;
+    const attribution = quote.localName === "blockquote" && previous
+      && (previous.matches(".moz-cite-prefix,.gmail_attr") || /^On [\s\S]+ wrote:$/i.test(previous.textContent.trim()));
+    if (quote.localName === "blockquote" && !attribution && !quote.matches('blockquote[type="cite" i], .gmail_quote')) continue;
+
+    const details = doc.createElement("details");
+    details.setAttribute("data-ws-quoted-replies", "");
+    const summary = doc.createElement("summary");
+    const dots = doc.createElement("span");
+    dots.className = "ws-quote-dots";
+    dots.setAttribute("aria-hidden", "true");
+    dots.textContent = "⋯";
+    summary.append(dots);
+    for (const label of ["Show quoted replies", "Hide quoted replies"]) {
+      const span = doc.createElement("span");
+      span.className = "ws-quote-label";
+      span.textContent = label;
+      summary.append(span);
+    }
+    details.append(summary);
+
+    if (quote.id.toLowerCase() === "divrplyfwdmsg") {
+      // Keep the quoted siblings within the sender's wrapper.
+      quote.before(details);
+      while (details.nextSibling) details.append(details.nextSibling);
+    } else {
+      const start = attribution ? previous : quote;
+      start.before(details);
+      if (attribution) details.append(previous);
+      details.append(quote);
+    }
+  }
+}
+
 const SRCDOC_CACHE = new Map();
 const SRCDOC_CACHE_MAX = 40;
 
@@ -680,6 +721,21 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
     img:not([src]):not([srcset]){visibility:hidden}
     table{max-width:100%}
     pre{white-space:pre-wrap}
+    details[data-ws-quoted-replies]{margin:4px 0;color:inherit}
+    details[data-ws-quoted-replies]>summary{display:flex;align-items:center;width:fit-content;min-height:22px;
+      border-radius:999px;cursor:pointer;touch-action:manipulation}
+    details[data-ws-quoted-replies]>summary::-webkit-details-marker{display:none}
+    details[data-ws-quoted-replies]>summary>.ws-quote-dots{display:grid;place-items:center;box-sizing:border-box;
+      width:30px;height:22px;border:1px solid color-mix(in srgb,currentColor 24%,transparent);border-radius:999px;
+      font:600 16px/1 system-ui,sans-serif;color:${adapt ? "#B5BBCC" : "#4A5065"}}
+    details[data-ws-quoted-replies]>summary:hover>.ws-quote-dots{background:color-mix(in srgb,currentColor 8%,transparent)}
+    details[data-ws-quoted-replies]>summary>.ws-quote-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+    details[data-ws-quoted-replies]:not([open])>summary>.ws-quote-label:last-child,
+    details[data-ws-quoted-replies][open]>summary>.ws-quote-label:nth-child(2){display:none}
+    details[data-ws-quoted-replies][open]>summary{margin-bottom:8px}
+    @media(max-width:767px),(pointer:coarse){
+      details[data-ws-quoted-replies]>summary{min-width:44px;min-height:44px}
+    }
     blockquote{margin:0 0 0 .4em;padding-left:.9em;border-left:2px solid ${adapt ? "#3A4050" : "#D9DCE6"};color:${adapt ? "#B5BBCC" : "#4A5065"}}
     ${adapt ? `@layer ws-dark-ink {
       body { color:#ECEEF5 !important; }
@@ -689,7 +745,8 @@ export function buildSrcdoc(html, allowRemote, messageId, dark, cidMapJson) {
       body, body :where(:not(svg, svg *)) { -webkit-text-fill-color:currentColor !important; }
     }` : ""}
   `;
-  const body = doc.body ? doc.body.innerHTML : "";
+  collapseQuotedReplies(doc);
+  const body = doc.body.innerHTML;
   const headStyles = Array.from(doc.head ? doc.head.querySelectorAll("style") : []).map((s) => s.outerHTML).join("");
   const copyAttrs = (element, names) => Array.from(element.attributes)
     .filter((attr) => names.includes(attr.name))
