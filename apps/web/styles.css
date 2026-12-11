@@ -1808,20 +1808,37 @@ textarea:focus {
   border-left: 2px solid var(--border-strong);
 }
 .quote-toggle {
-  margin-top: 10px;
-  height: 22px;
-  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 22px;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
   border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  background: transparent;
   color: var(--muted);
   cursor: pointer;
-  display: inline-grid;
+  touch-action: manipulation;
+}
+.quote-toggle > span {
+  display: grid;
   place-items: center;
+  width: 30px;
+  height: 22px;
+  border: 1px solid var(--border);
+  border-radius: inherit;
+  background: var(--surface);
+}
+.quote-toggle:hover > span {
+  background: var(--accent-soft);
 }
 .quote-toggle .i {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
+}
+@media (max-width: 767px), (pointer: coarse) {
+  .quote-toggle { min-width: 44px; min-height: 44px; }
 }
 .html-wrap {
   margin-left: -48px;

@@ -1095,7 +1095,11 @@ fn PlainBody(text: String) -> impl IntoView {
     view! {
         <div class="plain">{main}</div>
         {has_quote.then(|| view! {
-            <button class="quote-toggle" aria-label="Show quoted text" aria-expanded=move || show.get().to_string() on:click=move |_| show.update(|s| *s = !*s)>{icon("more")}</button>
+            <button type="button" class="quote-toggle" aria-expanded=move || show.get().to_string()
+                aria-label=move || if show.get() { "Hide quoted replies" } else { "Show quoted replies" }
+                on:click=move |_| show.update(|s| *s = !*s)>
+                <span aria-hidden="true">{icon("more")}</span>
+            </button>
             <Show when=move || show.get()>
                 <div class="plain quoted">{quoted.clone()}</div>
             </Show>
