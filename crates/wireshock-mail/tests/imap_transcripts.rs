@@ -404,7 +404,7 @@ async fn legacy_server_sync_literals_and_move_fallback() {
         // CONDSTORE not advertised -> Unsupported without a round trip.
         assert!(matches!(c.fetch_flags_changed_since(1).await, Err(MailError::Unsupported(_))));
         let err = c.fetch_raw(77).await.unwrap_err();
-        assert!(matches!(err, MailError::Server(_)));
+        assert!(matches!(err, MailError::MessageMissing(77)));
         c.noop().await.unwrap();
         c.logout().await.unwrap();
     };
