@@ -265,6 +265,10 @@ pub async fn save_server_draft(app: App, req: SaveDraftRequest, local_id: &str) 
         }
     }
     idb_put("messages", std::slice::from_ref(&summary)).await;
+    if replace.is_some() {
+        // Apply tombstones for any other cached folder copies of the old draft.
+        leptos::task::spawn_local(pull(app));
+    }
     Ok(summary)
 }
 
@@ -1119,7 +1123,11 @@ pub async fn load_body(app: App, id: MessageId) -> Result<MessageDetail, ApiErr>
             return Ok(d);
         }
     }
-    let d = api::get::<MessageDetail>(&format!("/api/messages/{id}")).await?;
+    let d = api::get::<MessageDetail>(&format!("/api/messages/{id}")).await.inspect_err(|err| {
+        if err.code() == "message_missing" || err.code() == "not_found" {
+            leptos::task::spawn_local(pull(app));
+        }
+    })?;
     if let Ok(s) = serde_json::to_string(&d) {
         let _ = js::idb_body_put(id as f64, &s, BODY_CACHE_MAX).await;
     }

@@ -337,6 +337,73 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_draft_removes_its_cached_label_copies() {
+        use std::rc::Rc;
+        use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};
+        use wireshock_types::*;
+
+        let store = Store::new(Rc::new(TenantDb(Connection::open_in_memory().unwrap())));
+        schema::migrate(&store).unwrap();
+        let drafts = store
+            .upsert_folder("acc_1", "Drafts", "Drafts", "Drafts", Some("/"), FolderRole::Drafts, true)
+            .unwrap();
+        let all_mail = store
+            .upsert_folder("acc_1", "All", "All", "All", Some("/"), FolderRole::All, true)
+            .unwrap();
+        let other_account = store
+            .upsert_folder("acc_2", "All", "All", "All", Some("/"), FolderRole::All, true)
+            .unwrap();
+        let original = NewMsg {
+            account_id: "acc_1".into(),
+            folder_id: drafts,
+            uid: 7,
+            pop_uidl: None,
+            thread_id: "gm:1".into(),
+            message_id_hdr: Some("draft@example.com".into()),
+            from: Address { name: None, email: "sender@example.com".into() },
+            to: vec![],
+            cc: vec![],
+            subject: "Re: Hello".into(),
+            snippet: "My reply".into(),
+            date: 1_234,
+            flags: Flags { draft: true, ..Flags::default() },
+            has_attachments: false,
+            category: Category::People,
+            size: 200,
+            modseq: None,
+            on_demand: false,
+        };
+        let (old_id, _) = store.insert_message(&original).unwrap();
+        let (label_id, _) = store.insert_message(&NewMsg {
+            folder_id: all_mail,
+            uid: 19,
+            date: 1_000,
+            flags: Flags::default(),
+            ..original.clone()
+        }).unwrap();
+        let (other_account_id, _) = store.insert_message(&NewMsg {
+            account_id: "acc_2".into(),
+            folder_id: other_account,
+            ..original.clone()
+        }).unwrap();
+        let (replacement_id, _) = store.insert_message(&NewMsg {
+            uid: 8,
+            message_id_hdr: Some("replacement@example.com".into()),
+            ..original
+        }).unwrap();
+
+        let before = store.current_seq().unwrap();
+        store.delete_replaced_draft(&store.message(old_id).unwrap().unwrap()).unwrap();
+        assert!(store.message(old_id).unwrap().is_none());
+        assert!(store.message(label_id).unwrap().is_none());
+        assert!(store.message(replacement_id).unwrap().is_some());
+        assert!(store.message(other_account_id).unwrap().is_some());
+        let changes = store.changes(before, 100).unwrap();
+        assert!(changes.deleted_messages.contains(&old_id));
+        assert!(changes.deleted_messages.contains(&label_id));
+    }
+
+    #[test]
     fn store_sender_category_recategorize_and_settings_sync() {
         use std::rc::Rc;
         use wireshock_backend::tenant::{schema, store::{NewMsg, Store}};

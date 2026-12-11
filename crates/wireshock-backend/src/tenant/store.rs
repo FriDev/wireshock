@@ -1140,6 +1140,19 @@ impl Store {
         Ok(())
     }
 
+    /// A draft can be cached under several UIDs on label-based providers.
+    pub fn delete_replaced_draft(&self, old: &MsgRow) -> SqlResult<()> {
+        self.delete_messages_where(
+            "account_id = ? AND (id = ? OR message_id_hdr = ?)",
+            p![
+                &old.account_id,
+                old.id,
+                old.message_id_hdr.as_deref().filter(|mid| !mid.trim().is_empty())
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_messages(&self, ids: &[i64]) -> SqlResult<()> {
         if ids.is_empty() {
             return Ok(());

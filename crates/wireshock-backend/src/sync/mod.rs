@@ -33,11 +33,13 @@ pub enum SyncError {
     /// Account needs user action before it can sync (e.g. pending OAuth).
     NotReady(String),
     Internal(String),
+    MessageMissing(u32),
 }
 
 impl std::fmt::Display for SyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SyncError::MessageMissing(uid) => write!(f, "message UID {uid} not found"),
             SyncError::Auth(m) | SyncError::Net(m) | SyncError::NotReady(m) | SyncError::Internal(m) => f.write_str(m),
         }
     }
@@ -47,6 +49,7 @@ impl From<MailError> for SyncError {
     fn from(e: MailError) -> Self {
         match e {
             MailError::Auth(m) => SyncError::Auth(m),
+            MailError::MessageMissing(uid) => SyncError::MessageMissing(uid),
             other => SyncError::Net(other.to_string()),
         }
     }
@@ -69,6 +72,7 @@ impl From<SyncError> for ApiErr {
         match e {
             SyncError::Auth(m) => ApiErr::auth_failed(m),
             SyncError::Net(m) => ApiErr::connection_failed(m),
+            SyncError::MessageMissing(_) => ApiErr::new(404, "message_missing", "Message no longer exists on the mail server"),
             SyncError::NotReady(m) => ApiErr::bad_request(m),
             SyncError::Internal(m) => {
                 log::error!("sync internal error: {m}");

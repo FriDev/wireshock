@@ -465,7 +465,7 @@ pub async fn save_draft(ctx: &Rc<TenantCtx>, req: SaveDraftRequest) -> ApiResult
     };
 
     if let Some(old) = &old_draft {
-        ctx.store.delete_messages(&[old.id])?;
+        ctx.store.delete_replaced_draft(old)?;
     }
 
     let parsed = mime::parse_message(&raw);

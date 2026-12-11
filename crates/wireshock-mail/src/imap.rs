@@ -1007,12 +1007,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         let fetched = self
             .uid_fetch(&UidSet(vec![uid]), &format!("(UID BODY.PEEK[{section}])"), "")
             .await?;
-        fetched
+        let message = fetched
             .into_iter()
             .find(|f| f.uid == Some(uid))
-            .and_then(|f| f.bodies.into_iter().find(|(k, _)| section_key_matches(k, section)))
+            .ok_or(MailError::MessageMissing(uid))?;
+        message
+            .bodies
+            .into_iter()
+            .find(|(k, _)| section_key_matches(k, section))
             .map(|(_, v)| v)
-            .ok_or_else(|| MailError::Server(format!("message UID {uid} not found")))
+            .ok_or_else(|| MailError::Server(format!("body section unavailable for message UID {uid}")))
     }
 
     /// Full RFC 822 message (BODY.PEEK[]).

@@ -75,6 +75,18 @@ pub async fn fetch_raw(ctx: &TenantCtx, row: &MsgRow) -> ApiResult<Vec<u8>> {
         .with_timeout(FETCH_TIMEOUT_MS, provider.fetch_raw(ctx, &account, &creds, row))
         .await
     {
+        Some(Err(e @ sync::SyncError::MessageMissing(uid))) => {
+            // A concurrent move or sync may already have changed this cache row.
+            if let Some(current) = ctx.store.message(row.id)? {
+                if current.folder_id == row.folder_id && current.uid == i64::from(uid) {
+                    ctx.store.delete_messages(&[row.id])?;
+                    ctx.broadcast_changed();
+                } else {
+                    return Err(ApiErr::conflict("The message moved. Try again."));
+                }
+            }
+            Err(e.into())
+        }
         Some(r) => r.map_err(ApiErr::from),
         None => Err(ApiErr::connection_failed("Mail server timed out")),
     }

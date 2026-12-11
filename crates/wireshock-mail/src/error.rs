@@ -11,6 +11,8 @@ pub enum MailError {
     /// Server answered NO/BAD/-ERR/4xx/5xx to a command.
     #[error("server error: {0}")]
     Server(String),
+    #[error("message UID {0} not found")]
+    MessageMissing(u32),
     /// Could not parse a server response.
     #[error("protocol error: {0}")]
     Protocol(String),
