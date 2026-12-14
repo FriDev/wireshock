@@ -32,7 +32,16 @@
 
 .auth-card {
   flex: 0 0 auto;
-  border-radius: 16px;
+  border-radius: 18px;
+}
+
+.auth-card :is(.btn, input),
+.ob-card :is(.btn, input, select, textarea) {
+  border-radius: 10px;
+}
+
+.auth-foot {
+  color: var(--muted);
 }
 
 .auth-logo,
@@ -77,6 +86,8 @@
 }
 
 .onboard-top {
+  max-inline-size: 520px;
+  margin-inline: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -87,13 +98,23 @@
 }
 
 .ob-card {
-  border-radius: 16px;
+  border-radius: 18px;
+}
+
+.ob-card .choice {
+  border-radius: var(--r-lg);
 }
 
 .ob-card .btn,
-.auth .btn,
-.settings .set-card .btn {
+.auth .btn {
   white-space: normal;
+  line-height: 1.25;
+}
+
+/* Keep inline Settings action buttons crisp on a single line instead of breaking words mid-button */
+.settings .set-card .btn {
+  flex: none;
+  white-space: nowrap;
   line-height: 1.25;
 }
 
@@ -129,17 +150,22 @@
 
 .settings .set-section > h3,
 .settings .set-head-row > h3 {
-  font-size: 15px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--muted);
   margin-block-start: 26px;
 }
 
 .settings .set-head-row {
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
 }
 
 .settings .set-row select {
+  flex: none;
   max-inline-size: 100%;
+  height: 36px;
+  font-size: 13.5px;
 }
 
 .settings .set-row:has(> .setting-switch) {
@@ -163,6 +189,64 @@
 .setting-switch:focus-within .switch:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
+}
+
+/* Visually separate reorder controls from expand toggle on Account cards */
+.settings .acc-card-head .reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  padding-inline-end: 6px;
+  margin-inline-end: 2px;
+  border-inline-end: 1px solid var(--border);
+  opacity: 0.7;
+  transition: opacity 0.14s var(--ease);
+}
+
+.settings .acc-card-head:hover .reorder,
+.settings .acc-card-head .reorder:focus-within {
+  opacity: 1;
+}
+
+.settings .acc-card-head .acc-expand-btn {
+  color: var(--text-2);
+}
+
+/* Signatures: calmer nested surface hierarchy & clearer disabled button */
+.settings .sig-toolbar {
+  border-radius: var(--r);
+  background: var(--glass-subtle);
+}
+
+.settings .sig-editor {
+  border-radius: var(--r);
+  background: var(--solid-bg);
+}
+
+.settings .sig-preview-mail {
+  border-radius: var(--r);
+  background: var(--glass-subtle);
+  border: 1px solid var(--border);
+}
+
+.settings .sig-card-foot .btn.primary:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 0.85;
+}
+
+/* Administration polish */
+.admin-directory .admin-search {
+  border-radius: var(--r);
+  background-color: var(--glass-subtle);
+}
+
+.admin-users .plan-select {
+  height: 34px;
+  min-width: 96px;
+  font-size: 13px;
 }
 
 .settings .invite-form {
@@ -318,7 +402,7 @@
     inset-block-start: calc(-10px - var(--sat));
     margin: calc(-10px - var(--sat)) -16px 14px;
     padding: calc(4px + var(--sat)) 16px 4px;
-    background: var(--surface);
+    background: var(--solid-bg);
     border-block-end: 1px solid var(--border);
   }
 
@@ -333,6 +417,10 @@
   .settings .set-row {
     gap: 8px 12px;
     padding: 12px 14px;
+  }
+
+  .settings .set-card .btn {
+    white-space: normal;
   }
 
   .settings .set-row:has(> select):not(.user-row) > :is(select, .set-text) {
@@ -385,7 +473,7 @@
     inset: 0;
     width: auto;
     padding: var(--sat) var(--sar) var(--sab) var(--sal);
-    background: var(--surface);
+    background: var(--solid-bg);
   }
 
   .assistant-panel .assistant-head {

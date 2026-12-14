@@ -16,7 +16,7 @@ const SECTIONS: [(&str, &str, &str); 12] = [
     ("accounts", "Accounts", "users"),
     ("signatures", "Signatures", "signature"),
     ("ai", "AI", "sparkles"),
-    ("categories", "Inbox categories", "tag"),
+    ("categories", "Inbox categories", "layers"),
     ("tags", "Tags", "tag"),
     ("plan", "Plan & usage", "gauge"),
     ("notifications", "Notifications", "bell"),
@@ -379,7 +379,7 @@ fn AccountCard(acc_id: AccountId) -> impl IntoView {
                             <button class="icon-btn sm" aria-label="Move up" disabled=index == 0 on:click=move |_| move_by(-1)>{icon("chevron-up")}</button>
                             <button class="icon-btn sm" aria-label="Move down" disabled={index + 1 >= count} on:click=move |_| move_by(1)>{icon("chevron-down")}</button>
                         </div>
-                        <button class="icon-btn sm" aria-label="Edit account" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
+                        <button class="icon-btn sm acc-expand-btn" aria-label="Edit account" aria-expanded=move || open.get().to_string() on:click=move |_| open.update(|o| *o = !*o)>
                             <span class="chev" class:open=move || open.get()>{icon("chevron-down")}</span>
                         </button>
                     </div>

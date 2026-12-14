@@ -1034,7 +1034,8 @@ pub fn MailList() -> impl IntoView {
                 </div>
                 <div class="search" class:open=move || search_open.get() || !app.search.get().is_empty() role="search">
                     {icon("search")}
-                    <input node_ref=search_ref id="search" type="search" placeholder="Search mail   from: is:unread has:attachment"
+                    <input node_ref=search_ref id="search" type="search" placeholder="Search mail…"
+                        title="Search mail (try from:, is:unread, has:attachment)"
                         aria-label="Search mail" enterkeyhint="search" autocomplete="off" spellcheck="false"
                         prop:value=move || app.search.get()
                         on:input=on_search_input on:keydown=on_search_key
@@ -2406,7 +2407,7 @@ fn MessageRow(
                                     on:click=move |ev| quick_act(ev, MessageAction::Unpin)>{icon("pin")}</button>
                             </Show>
                             <Show when=move || multi_account.get()>
-                                <span title=account_title>{move || dot(row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default()))}</span>
+                                <span class="row-acc-dot" title=account_title>{move || dot(row_sig.with(|r| r.as_ref().map(|x| x.color.clone()).unwrap_or_default()))}</span>
                             </Show>
                             <time title=move || row_sig.with(|r| r.as_ref().and_then(|x| x.snoozed_until)
                                 .map(|until| format!("Returns {}", crate::js::fmt_full(until as f64))))>

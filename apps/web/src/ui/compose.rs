@@ -1043,7 +1043,8 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                                 tracking.set(Some(event_target_checked(&ev)));
                                 touch();
                             } />
-                            "Track opens"
+                            {icon("eye")}
+                            <span>"Track opens"</span>
                         </label>
                     </div>
                 </Show>
@@ -1071,7 +1072,7 @@ pub fn Compose(init: ComposeInit) -> impl IntoView {
                             <input type="file" multiple class="sr-only" aria-label="Attach files" on:change=on_files />
                         </label>
                         <div class="pop-anchor">
-                            <button type="button" class="icon-btn sm" class:active=move || active_sig_acc.get().is_some()
+                            <button type="button" class="icon-btn sm" class:active=move || sig_menu_open.get()
                                 aria-label="Signature" title="Insert or switch signature" aria-haspopup="menu"
                                 aria-expanded=move || sig_menu_open.get().to_string()
                                 on:click=move |_| sig_menu_open.update(|o| *o = !*o)>{icon("signature")}</button>

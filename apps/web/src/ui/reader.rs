@@ -620,9 +620,9 @@ fn Conversation(id: MessageId) -> impl IntoView {
                         <button class="icon-btn" title="Print" aria-label="Print conversation" on:click=move |_| {
                             if let Some(w) = web_sys::window() { let _ = w.print(); }
                         }>{icon("printer")}</button>
-                        <button class="icon-btn" title="Reply (r)" aria-label="Reply" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}</button>
-                        <button class="icon-btn" title="Reply all (a)" aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}</button>
-                        <button class="icon-btn" title="Forward (f)" aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}</button>
+                        <button class="icon-btn hide-narrow-reader" title="Reply (r)" aria-label="Reply" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}</button>
+                        <button class="icon-btn hide-narrow-reader" title="Reply all (a)" aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}</button>
+                        <button class="icon-btn hide-narrow-reader" title="Forward (f)" aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}</button>
                     </div>
                     <div class="bar-group hide-mobile">
                         <button type="button" class="icon-btn" title="Newer conversation (k)" aria-label="Newer conversation"
@@ -649,7 +649,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                                 <super::tags::TagPicker ids=Signal::derive(move || thread.with(|messages| messages.iter().map(|message| message.id).collect()))
                                     show_chips=true expanded=tags_open close_on_open=cat_open />
                             </Show>
-                            {move || account.get().map(|a| view! { <span class="tag">{dot(a.color.clone())}{a.email.clone()}</span> })}
+                            {move || account.get().map(|a| view! { <span class="tag tag-meta">{dot(a.color.clone())}{a.email.clone()}</span> })}
                             {move || head.get().map(|h| {
                                 let (cur_cat, l) = app.settings.with(|settings| {
                                     let grouping = &settings.inbox_grouping;
@@ -708,7 +708,7 @@ fn Conversation(id: MessageId) -> impl IntoView {
                             {move || {
                                 let n = thread.with(|t| t.len());
                                 (n > 1).then(|| view! {
-                                    <span class="tag">{format!("{n} messages")}</span>
+                                    <span class="tag tag-meta">{format!("{n} messages")}</span>
                                     {(n > 2).then(|| view! {
                                         <button type="button" class="tag tag-btn" on:click=move |_| {
                                             if all_expanded.get_untracked() {
@@ -745,8 +745,8 @@ fn Conversation(id: MessageId) -> impl IntoView {
                 </div>
                 <nav class="mobile-actions only-mobile" aria-label="Quick actions">
                     <button aria-label=move || if in_trash.get() { "Delete forever" } else { "Trash" } on:click=move |_| act_on_open(app, if in_trash.get_untracked() { MessageAction::Delete } else { MessageAction::Trash })>{icon("trash")}<span>{move || if in_trash.get() { "Delete" } else { "Trash" }}</span></button>
-                    <button aria-label="Reply" class="primary" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}<span>"Reply"</span></button>
-                    <button aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}<span>"All"</span></button>
+                    <button aria-label="Reply" class="reply-action" on:click=move |_| open_compose_reply(app, ComposeMode::Reply, last_id.get_untracked())>{icon("reply")}<span>"Reply"</span></button>
+                    <button aria-label="Reply all" on:click=move |_| open_compose_reply(app, ComposeMode::ReplyAll, last_id.get_untracked())>{icon("reply-all")}<span>"Reply all"</span></button>
                     <button aria-label="Forward" on:click=move |_| open_compose_reply(app, ComposeMode::Forward, last_id.get_untracked())>{icon("forward")}<span>"Forward"</span></button>
                     <button aria-label=move || if in_archived.get() { "Move to Inbox" } else { "Archive" } on:click=move |_| act_on_open(app, if in_archived.get_untracked() { MessageAction::NotSpam } else { MessageAction::Archive })>{move || icon(if in_archived.get() { "inbox" } else { "archive" })}<span>{move || if in_archived.get() { "Inbox" } else { "Archive" }}</span></button>
                 </nav>
@@ -1077,6 +1077,53 @@ fn OpenTrackingStatus(id: MessageId) -> impl IntoView {
     }
 }
 
+fn split_plain_links(text: &str) -> Vec<(String, bool)> {
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next = rest.find("https://").into_iter().chain(rest.find("http://")).min();
+        let Some(offset) = next else {
+            parts.push((rest.to_string(), false));
+            break;
+        };
+        if offset > 0 {
+            parts.push((rest[..offset].to_string(), false));
+        }
+        let after = &rest[offset..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+            .unwrap_or(after.len());
+        let raw = &after[..end];
+        let trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+        let trailing = &raw[trimmed.len()..];
+        if trimmed.len() > "https://".len() {
+            parts.push((trimmed.to_string(), true));
+            if !trailing.is_empty() {
+                parts.push((trailing.to_string(), false));
+            }
+        } else {
+            parts.push((raw.to_string(), false));
+        }
+        cursor += offset + end;
+    }
+    parts
+}
+
+fn render_plain_runs(text: &str) -> impl IntoView {
+    split_plain_links(text)
+        .into_iter()
+        .map(|(segment, is_url)| {
+            if is_url {
+                let href = segment.clone();
+                view! { <a class="plain-link" href=href target="_blank" rel="noopener noreferrer">{segment}</a> }.into_any()
+            } else {
+                view! { {segment} }.into_any()
+            }
+        })
+        .collect_view()
+}
+
 #[component]
 fn PlainBody(text: String) -> impl IntoView {
     // Split off the quoted tail ("On … wrote:" / "> " lines) behind a toggle.
@@ -1093,7 +1140,7 @@ fn PlainBody(text: String) -> impl IntoView {
     let show = RwSignal::new(false);
     let has_quote = !quoted.trim().is_empty();
     view! {
-        <div class="plain">{main}</div>
+        <div class="plain">{render_plain_runs(&main)}</div>
         {has_quote.then(|| view! {
             <button type="button" class="quote-toggle" aria-expanded=move || show.get().to_string()
                 aria-label=move || if show.get() { "Hide quoted replies" } else { "Show quoted replies" }
@@ -1101,7 +1148,7 @@ fn PlainBody(text: String) -> impl IntoView {
                 <span aria-hidden="true">{icon("more")}</span>
             </button>
             <Show when=move || show.get()>
-                <div class="plain quoted">{quoted.clone()}</div>
+                <div class="plain quoted">{render_plain_runs(&quoted)}</div>
             </Show>
         })}
     }
