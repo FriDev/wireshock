@@ -460,7 +460,13 @@ fn Palette() -> impl IntoView {
         }
     };
     view! {
-        <div class="overlay top" on:click=move |ev| if ev.target() == ev.current_target() { close(app) }>
+        <div class="overlay top" on:click=move |ev| if ev.target() == ev.current_target() { close(app) }
+             on:keydown=move |ev| {
+                 if ev.key() == "Escape" {
+                     ev.stop_propagation();
+                     close(app);
+                 }
+             }>
             <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
                 <div class="palette-input">
                     {icon("command")}
