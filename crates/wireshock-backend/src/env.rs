@@ -107,8 +107,8 @@ impl Plans {
     /// Hosted edition defaults.
     pub fn hosted() -> Self {
         Self {
-            free: PlanLimits { max_accounts: 10, cache_bytes: 500 * MB, background_sync_secs: 300, max_send_bytes: 25 * MB },
-            pro: PlanLimits { max_accounts: 50, cache_bytes: 5 * 1024 * MB, background_sync_secs: 60, max_send_bytes: 35 * MB },
+            free: PlanLimits { max_accounts: 2, cache_bytes: 500 * MB, background_sync_secs: 300, max_send_bytes: 25 * MB },
+            pro: PlanLimits { max_accounts: 5, cache_bytes: 5 * 1024 * MB, background_sync_secs: 60, max_send_bytes: 35 * MB },
         }
     }
 

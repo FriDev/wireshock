@@ -117,39 +117,63 @@ fn Shell() -> impl IntoView {
         current
     });
 
+    let demo_dismissed = RwSignal::new(false);
+    let show_demo_banner = Memo::new(move |_| app.demo.get() && !demo_dismissed.get());
+
     view! {
-        <div class="app" class:has-open=move || has_open.get() class:drawer-open=move || app.drawer.get()
-             class:screen-mail=move || screen.get() == Screen::Mail
-             class:assistant-open=move || screen.get() == Screen::Mail && assistant_open()
-             class:sidebar-collapsed=move || app.sidebar_collapsed.get()
-             class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
-             class:resizing=move || app.resizing.get()
-             style=move || app.list_width.get().map(|w| format!("--list-w:{w}px;")).unwrap_or_default()>
-            <a class="skip-link" href="#main" on:click=move |ev| {
-                ev.prevent_default();
-                let target = if screen.get_untracked() == Screen::Mail && !has_open.get_untracked() { "mail-list" } else { "main" };
-                if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(target))
-                    .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
-                    el.set_tab_index(-1);
-                    let _ = el.focus();
-                }
-            }>"Skip to content"</a>
-            <Sidebar />
-            <div class="scrim" aria-hidden="true" on:click=move |_| crate::router::close_panel(&crate::router::Panel::Drawer)></div>
-            {move || match screen.get() {
-                Screen::Mail => view! { <MailList /> <Reader /> }.into_any(),
-                Screen::Settings => view! { <SettingsPage /> }.into_any(),
-                Screen::Onboarding => view! { <Onboarding /> }.into_any(),
-            }}
-            <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
-                <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>{icon("pencil")}</button>
+        <div class="app-shell" class:has-demo-banner=move || show_demo_banner.get()>
+            <Show when=move || show_demo_banner.get()>
+                <div class="demo-banner" role="region" aria-label="Interactive demo">
+                    <span class="demo-banner-copy">
+                        {icon("sparkles")}
+                        <strong>"Interactive Demo"</strong>
+                        <span class="demo-banner-sep">" — "</span>
+                        <span class="demo-banner-desc">"Connect your real inboxes free in 30 seconds"</span>
+                    </span>
+                    <div class="demo-banner-actions">
+                        <button type="button" class="demo-banner-cta" on:click=move |_| super::admin::exit_demo_to_signup()>
+                            "Create Free Account"
+                            <span aria-hidden="true">" →"</span>
+                        </button>
+                        <button type="button" class="icon-btn sm demo-banner-close" aria-label="Dismiss demo banner" on:click=move |_| demo_dismissed.set(true)>
+                            {icon("x")}
+                        </button>
+                    </div>
+                </div>
             </Show>
-            <Show when=move || screen.get() == Screen::Mail && assistant_open()>
-                <super::assistant::AssistantPanel />
-            </Show>
-            <ComposeHost />
-            <Overlays />
-            <ContextMenuHost />
+            <div class="app" class:has-open=move || has_open.get() class:drawer-open=move || app.drawer.get()
+                 class:screen-mail=move || screen.get() == Screen::Mail
+                 class:assistant-open=move || screen.get() == Screen::Mail && assistant_open()
+                 class:sidebar-collapsed=move || app.sidebar_collapsed.get()
+                 class:reader-fullscreen=move || app.reader_fullscreen.get() && screen.get() == Screen::Mail && has_open.get()
+                 class:resizing=move || app.resizing.get()
+                 style=move || app.list_width.get().map(|w| format!("--list-w:{w}px;")).unwrap_or_default()>
+                <a class="skip-link" href="#main" on:click=move |ev| {
+                    ev.prevent_default();
+                    let target = if screen.get_untracked() == Screen::Mail && !has_open.get_untracked() { "mail-list" } else { "main" };
+                    if let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(target))
+                        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+                        el.set_tab_index(-1);
+                        let _ = el.focus();
+                    }
+                }>"Skip to content"</a>
+                <Sidebar />
+                <div class="scrim" aria-hidden="true" on:click=move |_| crate::router::close_panel(&crate::router::Panel::Drawer)></div>
+                {move || match screen.get() {
+                    Screen::Mail => view! { <MailList /> <Reader /> }.into_any(),
+                    Screen::Settings => view! { <SettingsPage /> }.into_any(),
+                    Screen::Onboarding => view! { <Onboarding /> }.into_any(),
+                }}
+                <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
+                    <button class="fab only-mobile-tablet" aria-label="Compose" on:click=move |_| app.open_compose(ComposeInit::blank())>{icon("pencil")}</button>
+                </Show>
+                <Show when=move || screen.get() == Screen::Mail && assistant_open()>
+                    <super::assistant::AssistantPanel />
+                </Show>
+                <ComposeHost />
+                <Overlays />
+                <ContextMenuHost />
+            </div>
         </div>
     }
 }

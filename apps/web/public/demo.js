@@ -65,7 +65,7 @@ let passkeys = [
 ];
 const USER = { id: "usr_demo_alex", email: "alex.rivera.demo@gmail.com", name: "Alex Rivera", avatar_url: null, created_at: LOAD - 120 * DAY, is_admin: true, plan: "free" };
 // Plan limits (mirrors the hosted free plan) and admin data.
-const LIMITS = { max_accounts: 10, cache_bytes: 150 * 1024 * 1024, background_sync_secs: 300, max_send_bytes: 25 * 1024 * 1024 };
+const LIMITS = { max_accounts: 2, cache_bytes: 500 * 1024 * 1024, background_sync_secs: 300, max_send_bytes: 25 * 1024 * 1024 };
 const INFO = { name: "WireShock", version: "demo", signups: "invite", instance_name: null, public_url: ORIGIN, push: true, open_tracking_available: true };
 const otherUsers = [
   { id: "usr_demo_sam", email: "sam.delgado@kestrelworks.example", name: "Sam Delgado", is_admin: false, created_at: LOAD - 40 * DAY, last_seen_at: LOAD - 3 * HOUR, passkeys: 1, plan: "free" },
@@ -1084,6 +1084,7 @@ function route(method, path, rawBody) {
   if (!p.startsWith("/api/")) fail(404, "not_found", `No route for ${method} ${p}`);
   requireAuth();
   if (key === "GET /api/me/usage") return ok(usage());
+  if (key === "GET /api/billing") return ok({ manageable: false, accounts: 0 });
   if (p.startsWith("/api/admin/")) return admin(method, p, rawBody);
 
   switch (key) {
@@ -1101,7 +1102,7 @@ function route(method, path, rawBody) {
     case "POST /api/accounts/test": return ok(testAccount(parseBody(rawBody)));
     case "POST /api/accounts": {
       const b = parseBody(rawBody); validateNew(b);
-      if (accounts.size >= LIMITS.max_accounts) fail(403, "limit_reached", `Your plan includes up to ${LIMITS.max_accounts} accounts.`);
+      if (accounts.size >= LIMITS.max_accounts) fail(403, "limit_reached", `Your Free plan includes up to ${LIMITS.max_accounts} connected accounts. Upgrade to WireShock Pro ($5/mo for 5 accounts, 5 GB cache, 1-min sync) or remove an account to add another.`);
       const acc = createAccount(b, true);
       changed();
       return ok({ account: accOut(acc), authorize_url: acc.auth_kind !== "password" ? `/#/accounts/${acc.id}?connected=1` : null });

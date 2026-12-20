@@ -236,11 +236,21 @@ fn insert(ctx: &TenantCtx, na: &NewAccount) -> ApiResult<(Account, AccountCreden
     na.credentials = resolve_saved_oauth_creds(ctx, &na.credentials)?;
     validate(&na)?;
     let existing = ctx.store.account_rows()?;
-    let max = ctx.plan().1.max_accounts as usize;
+    let (plan, limits) = ctx.plan();
+    let max = limits.max_accounts as usize;
     if existing.len() >= max {
-        return Err(ApiErr::limit_reached(format!(
-            "Your plan allows up to {max} connected accounts. Remove one to add another."
-        )));
+        let msg = if ctx.env.cfg.self_hosted {
+            format!("Your plan allows up to {max} connected accounts. Remove one to add another.")
+        } else if plan == Plan::Free {
+            format!(
+                "Your Free plan includes up to {max} connected accounts. Upgrade to WireShock Pro ($5/mo for 5 accounts, 5 GB cache, 1-min sync) or remove an account to add another."
+            )
+        } else {
+            format!(
+                "Your Pro plan includes up to {max} connected accounts. Add seats in Plan & usage or remove an account to add another."
+            )
+        };
+        return Err(ApiErr::limit_reached(msg));
     }
     let id = new_id("acc");
     let color = na
