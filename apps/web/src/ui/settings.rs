@@ -274,12 +274,27 @@ fn GeneralSection() -> impl IntoView {
 #[component]
 fn AccountsSection() -> impl IntoView {
     let app = app();
+    spawn_local(sync::refresh_usage(app));
+    let at_limit = Memo::new(move |_| {
+        let count = app.accounts.with(|a| a.len() as u32);
+        app.usage.with(|u| {
+            u.as_ref().is_some_and(|u| {
+                u.limits.max_accounts > 0
+                    && u.limits.max_accounts < 1000
+                    && count >= u.limits.max_accounts
+            })
+        })
+    });
     view! {
         <section class="set-section">
             <div class="set-head-row">
                 <h2 tabindex="-1">"Accounts"</h2>
                 <a class="btn primary sm" href="#/add-account">{icon("plus")}"Add account"</a>
             </div>
+
+            <Show when=move || at_limit.get()>
+                <super::admin::UpgradePaywallCard compact=true />
+            </Show>
 
             <Show when=move || app.accounts.with(|a| a.is_empty())>
                 <div class="set-card empty-card"><p>"No accounts yet."</p></div>

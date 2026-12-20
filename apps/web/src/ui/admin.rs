@@ -77,6 +77,179 @@ struct BillingStatus {
     accounts: u32,
 }
 
+pub(crate) fn exit_demo_to_signup() {
+    js::set_demo(false);
+    if let Some(w) = web_sys::window() {
+        let _ = w.location().set_href("/#/signup");
+    }
+}
+
+/// Reusable Free → Pro upgrade card shown when a user hits the account limit
+/// (in onboarding `#/add-account` or Settings → Accounts).
+#[component]
+pub(crate) fn UpgradePaywallCard(
+    #[prop(optional)] compact: bool,
+) -> impl IntoView {
+    let app = app();
+    let status = RwSignal::new(None::<Result<BillingStatus, api::ApiErr>>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let demo_notice = RwSignal::new(false);
+
+    spawn_local(async move {
+        status.set(Some(api::get("/api/billing").await));
+        sync::refresh_usage(app).await;
+    });
+
+    let hosted = web_sys::window()
+        .and_then(|w| w.location().hostname().ok())
+        .is_some_and(|host| host == "app.wireshock.com");
+
+    let start_checkout = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        error.set(None);
+        if app.demo.get_untracked() {
+            demo_notice.set(true);
+            return;
+        }
+        busy.set(true);
+        let manageable = matches!(status.get_untracked(), Some(Ok(ref b)) if b.manageable);
+        spawn_local(async move {
+            #[derive(serde::Deserialize)]
+            struct BillingLink {
+                url: String,
+            }
+            let path = if manageable {
+                "/api/billing/portal"
+            } else {
+                "/api/billing/checkout"
+            };
+            match api::post::<_, BillingLink>(path, &serde_json::json!({})).await {
+                Ok(link)
+                    if web_sys::window()
+                        .is_some_and(|w| w.location().set_href(&link.url).is_ok()) =>
+                {
+                    return;
+                }
+                Ok(_) => error.set(Some("Could not open Stripe. Please try again.".into())),
+                Err(err) => error.set(Some(err.message())),
+            }
+            busy.set(false);
+        });
+    };
+
+    let plan_info = Memo::new(move |_| {
+        let count = app.accounts.with(|a| a.len() as u32);
+        let (plan, max) = app.usage.with(|u| match u {
+            Some(u) => (u.plan, u.limits.max_accounts),
+            None => (Plan::Free, 2),
+        });
+        (plan, count, max)
+    });
+
+    let billing_available = Memo::new(move |_| {
+        app.demo.get() || hosted || matches!(status.get(), Some(Ok(_)))
+    });
+
+    let is_manageable = Memo::new(move |_| {
+        matches!(status.get(), Some(Ok(ref b)) if b.manageable)
+    });
+
+    let card_class = if compact {
+        "set-card upgrade-card compact"
+    } else {
+        "ob-card upgrade-card"
+    };
+
+    view! {
+        <section class=card_class aria-labelledby="upgrade-paywall-title">
+            <div class="upgrade-head">
+                <span class="badge upgrade-badge">
+                    {icon("sparkles")}
+                    {move || if plan_info.get().0 == Plan::Pro { "Pro account limit" } else { "Free plan limit reached" }}
+                </span>
+                <h1 id="upgrade-paywall-title" tabindex="-1">
+                    {move || {
+                        let (plan, count, max) = plan_info.get();
+                        if plan == Plan::Pro {
+                            format!("You've connected {count} of {max} accounts on Pro")
+                        } else {
+                            format!("You've reached the {max}-account Free limit")
+                        }
+                    }}
+                </h1>
+                <p class="ob-lead">
+                    {move || if billing_available.get() {
+                        if is_manageable.get() {
+                            "Add extra account seats for $1/month each in Stripe, or remove an existing account."
+                        } else {
+                            "Bring all your inboxes into one fast workspace with 10× more cache and 1-minute background sync."
+                        }
+                    } else {
+                        "This server caps connected accounts per user. Remove an existing account in Settings to add another."
+                    }}
+                </p>
+            </div>
+
+            <Show when=move || billing_available.get()>
+                <ul class="upgrade-perks" aria-label="WireShock Pro features">
+                    <li>{icon("check")}<span><strong>"5 mail accounts included"</strong>" · +$1/mo per extra account"</span></li>
+                    <li>{icon("check")}<span><strong>"5 GB mail cache"</strong>" · 10× the Free plan"</span></li>
+                    <li>{icon("check")}<span><strong>"1-minute background sync"</strong>" · 5× faster new mail delivery"</span></li>
+                    <li>{icon("check")}<span><strong>"35 MB sends & attachments"</strong>" · full MCP & AI workflows"</span></li>
+                </ul>
+
+                <div class="upgrade-cta-wrap">
+                    <button
+                        type="button"
+                        class="btn primary lg block upgrade-cta"
+                        disabled=move || busy.get()
+                        on:click=start_checkout
+                    >
+                        {icon("zap")}
+                        {move || if busy.get() {
+                            "Opening Stripe…"
+                        } else if is_manageable.get() {
+                            "Add account seats in Stripe ($1/mo each)"
+                        } else {
+                            "Upgrade to Pro ($5/mo · 5 accounts · 5 GB cache · 1-min sync)"
+                        }}
+                    </button>
+                </div>
+            </Show>
+
+            <Show when=move || demo_notice.get()>
+                <div class="callout upgrade-demo-note" role="status">
+                    {icon("sparkles")}
+                    <div>
+                        <strong>"You're in interactive demo mode."</strong>
+                        " Create a free WireShock account to connect your real inboxes and upgrade to Pro anytime."
+                        <div class="upgrade-demo-actions">
+                            <button type="button" class="btn primary sm" on:click=move |_| exit_demo_to_signup()>
+                                "Create Free Account"
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </Show>
+
+            {move || error.get().map(|msg| view! {
+                <p class="form-error" role="alert">{icon("alert")}{msg}</p>
+            })}
+
+            <div class="upgrade-secondary">
+                <a class="link sm" href="https://wireshock.com/self-hosting" target="_blank" rel="noopener">
+                    "Self-host WireShock free (unlimited accounts)"{icon("external")}
+                </a>
+                <span class="upgrade-sep" aria-hidden="true">"·"</span>
+                <a class="link sm" href="#/settings/accounts">"Manage connected accounts"</a>
+            </div>
+        </section>
+    }
+}
+
 #[component]
 fn HostedBilling() -> impl IntoView {
     let status = RwSignal::new(None::<Result<BillingStatus, api::ApiErr>>);
@@ -92,6 +265,10 @@ fn HostedBilling() -> impl IntoView {
     let open = move |_| {
         let Some(Ok(billing)) = status.get_untracked() else { return };
         if busy.get_untracked() { return; }
+        if app.demo.get_untracked() {
+            app.toast("Demo mode — create a free WireShock account to start a Pro subscription.");
+            return;
+        }
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -117,19 +294,19 @@ fn HostedBilling() -> impl IntoView {
                     <div class="set-row">
                         <div class="set-text">
                             <h3 class="set-label">"WireShock Pro"</h3>
-                            <p>"$5/month for five mail accounts. Each additional account is $1/month."</p>
+                            <p>"$5/month for 5 mail accounts, 5 GB cache, 1-min background sync, and 35 MB sends. Each additional account is $1/month."</p>
                             { (billing.accounts > 0).then(|| view! {
                                 <p>{format!("Your subscription includes {} mail accounts.", billing.accounts)}</p>
                             }) }
                         </div>
                         <button type="button" class="btn primary" disabled=move || busy.get() on:click=open>
-                            {move || if busy.get() { "Opening Stripe…" } else if billing.manageable { "Manage subscription" } else { "Upgrade to Pro" }}
+                            {move || if busy.get() { "Opening Stripe…" } else if billing.manageable { "Manage subscription" } else { "Upgrade to Pro ($5/mo)" }}
                         </button>
                     </div>
                     <div class="set-row">
                         <div class="set-text">
                             <p>"Your subscription helps pay for hosting and ongoing WireShock development."</p>
-                            <p><a href="https://wireshock.com/self-hosting">"Self-host WireShock for free"</a>" on hardware you own."</p>
+                            <p><a href="https://wireshock.com/self-hosting" target="_blank" rel="noopener">"Self-host WireShock for free"</a>" on hardware you own."</p>
                         </div>
                     </div>
                     {move || error.get().map(|message| view! {

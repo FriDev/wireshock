@@ -125,12 +125,35 @@ pub fn Onboarding() -> impl IntoView {
     let use_saved_microsoft = RwSignal::new(true);
     let new_account = RwSignal::new(None::<AccountId>);
     let notify_state = RwSignal::new(js::notif_permission());
+    let limit_hit = RwSignal::new(false);
+    let show_manual_email = RwSignal::new(false);
 
-    // Load any previously saved bring-your-own OAuth clients for 1-click reuse.
+    // Load saved bring-your-own OAuth clients and latest plan usage.
     spawn_local(async move {
         if let Ok(clients) = api::get::<SavedOauthClients>("/api/accounts/oauth-clients").await {
             saved_oauth.set(clients);
         }
+        sync::refresh_usage(app).await;
+    });
+
+    let at_account_limit = Memo::new(move |_| {
+        if matches!(step.get(), Step::Notify) {
+            return false;
+        }
+        if limit_hit.get() {
+            return true;
+        }
+        if first_run {
+            return false;
+        }
+        let count = app.accounts.with(|a| a.len() as u32);
+        app.usage.with(|u| {
+            u.as_ref().is_some_and(|u| {
+                u.limits.max_accounts > 0
+                    && u.limits.max_accounts < 1000
+                    && count >= u.limits.max_accounts
+            })
+        })
     });
 
     Effect::new(move |_| {
@@ -286,10 +309,60 @@ pub fn Onboarding() -> impl IntoView {
         test.set(None);
     });
 
+    let start_gmail_app_password = move || {
+        let em = email.get_untracked().trim().to_string();
+        show_manual_email.set(em.is_empty());
+        let imap = ServerConfig { host: "imap.gmail.com".into(), port: 993, security: Security::Tls };
+        let smtp = ServerConfig { host: "smtp.gmail.com".into(), port: 465, security: Security::Tls };
+        incoming.set(&imap);
+        outgoing.set(&smtp);
+        protocol.set(Protocol::Imap);
+        if !em.is_empty() {
+            username.set(em.clone());
+        }
+        auto.set(Some(AutoConfig {
+            provider: Provider::Gmail,
+            imap: Some(imap),
+            pop3: Some(ServerConfig { host: "pop.gmail.com".into(), port: 995, security: Security::Tls }),
+            smtp: Some(smtp),
+            username: em,
+            oauth_available: true,
+            note: Some("Requires 2-Step Verification on your Google account. Create a 16-character App Password and paste it below — no Google Cloud setup needed.".into()),
+        }));
+        advanced.set(false);
+        go(Step::Manual);
+    };
+
+    let start_standard_imap = move || {
+        let em = email.get_untracked().trim().to_string();
+        show_manual_email.set(em.is_empty());
+        let domain = em.split('@').nth(1).unwrap_or("");
+        if incoming.host.get_untracked().trim().is_empty() {
+            let host = if domain.is_empty() { String::new() } else { format!("imap.{domain}") };
+            incoming.set(&ServerConfig { host, port: 993, security: Security::Tls });
+        }
+        if outgoing.host.get_untracked().trim().is_empty() {
+            let host = if domain.is_empty() { String::new() } else { format!("smtp.{domain}") };
+            outgoing.set(&ServerConfig { host, port: 465, security: Security::Tls });
+        }
+        if !em.is_empty() && username.get_untracked().trim().is_empty() {
+            username.set(em);
+        }
+        protocol.set(Protocol::Imap);
+        auto.set(None);
+        advanced.set(true);
+        go(Step::Manual);
+    };
+
     let run_test = move || {
         if busy.get_untracked() { return; }
         error.set(None);
         test.set(None);
+        let em = email.get_untracked().trim().to_string();
+        if !em.contains('@') || em.ends_with('@') {
+            error.set(Some("Enter a full email address, like you@example.com.".into()));
+            return;
+        }
         if password.get_untracked().is_empty() {
             error.set(Some("Enter your password or app password.".into()));
             return;
@@ -339,11 +412,16 @@ pub fn Onboarding() -> impl IntoView {
                         router::replace(&Route::Connected(r.account.id));
                     }
                 }
-                Err(e) if still_here => error.set(Some(match &e {
-                    api::ApiErr::Http { code, message, .. } if code == "auth_failed" => format!("Sign-in was rejected: {message}"),
-                    api::ApiErr::Http { code, message, .. } if code == "limit_reached" => limit_message(app, message),
-                    _ => e.message(),
-                })),
+                Err(e) if still_here => match &e {
+                    api::ApiErr::Http { code, .. } if code == "limit_reached" => {
+                        limit_hit.set(true);
+                        spawn_local(sync::refresh_usage(app));
+                    }
+                    api::ApiErr::Http { code, message, .. } if code == "auth_failed" => {
+                        error.set(Some(format!("Sign-in was rejected: {message}")));
+                    }
+                    _ => error.set(Some(e.message())),
+                },
                 Err(_) => {}
             }
         });
@@ -386,13 +464,15 @@ pub fn Onboarding() -> impl IntoView {
                 <div class="onboard-progress" role="status">
                     {move || pending.get().map(|label| view! { <super::ai_reply::FlowLoading label /> })}
                 </div>
-                {move || match step.get() {
+                {move || if at_account_limit.get() {
+                    view! { <super::admin::UpgradePaywallCard /> }.into_any()
+                } else { match step.get() {
                     Step::Email => view! {
                         <section class="ob-card">
                             {logo("ob-logo")}
                             <h1 tabindex="-1">{if first_run { "Let's bring in your mail" } else { "Add an account" }}</h1>
                             <p class="ob-lead">"Gmail, Outlook, iCloud, Fastmail, or any IMAP or POP3 mailbox. We'll find the settings for you."</p>
-                            <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); lookup(); } novalidate>
+                            <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); show_manual_email.set(false); lookup(); } novalidate>
                                 <label class="field">
                                     <span>"Email address"</span>
                                     <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus readonly=move || busy.get()
@@ -407,13 +487,29 @@ pub fn Onboarding() -> impl IntoView {
                                     {move || if busy.get() { "Looking up settings…" } else { "Continue" }}
                                 </button>
                             </form>
-                            <div class="divider"><span>"or connect with your provider"</span></div>
+                            <div class="divider"><span>"or pick a fast setup"</span></div>
                             <div class="choice-list compact">
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| start_gmail_app_password()>
+                                    <span class="choice-ic">{icon("key")}</span>
+                                    <span class="choice-text">
+                                        <strong>"Gmail App Password "<span class="badge">"Fast · 2 min"</span></strong>
+                                        <span>"Skip Google Cloud Console. Paste a 16-character app password and sync right away."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
+                                <button class="choice" disabled=move || busy.get() on:click=move |_| start_standard_imap()>
+                                    <span class="choice-ic">{icon("server")}</span>
+                                    <span class="choice-text">
+                                        <strong>"Standard IMAP / POP3"</strong>
+                                        <span>"iCloud, Fastmail, Yahoo, Zoho, Proton Bridge, or any custom domain."</span>
+                                    </span>
+                                    {icon("chevron-right")}
+                                </button>
                                 <button class="choice" disabled=move || busy.get() on:click=move |_| go(Step::GoogleGuide)>
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
                                     <span class="choice-text">
-                                        <strong>"Gmail or Google Workspace"</strong>
-                                        <span>{move || if saved_oauth.get().gmail.is_some() { "Use your saved Google OAuth client — no setup needed." } else { "Google sign-in with your own OAuth client." }}</span>
+                                        <strong>"Gmail or Google Workspace (Own OAuth)"</strong>
+                                        <span>{move || if saved_oauth.get().gmail.is_some() { "Use your saved Google OAuth client — 1-click sign-in." } else { "Bring your own Google Cloud OAuth client (5–10 min, once)." }}</span>
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
@@ -421,7 +517,7 @@ pub fn Onboarding() -> impl IntoView {
                                     <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-microsoft"></use></svg></span>
                                     <span class="choice-text">
                                         <strong>"Outlook or Microsoft 365"</strong>
-                                        <span>{move || if saved_oauth.get().microsoft.is_some() { "Use your saved Microsoft app — no setup needed." } else { "Microsoft sign-in with your own app registration." }}</span>
+                                        <span>{move || if saved_oauth.get().microsoft.is_some() { "Use your saved Microsoft app — 1-click sign-in." } else { "Microsoft sign-in with your own app registration." }}</span>
                                     </span>
                                     {icon("chevron-right")}
                                 </button>
@@ -435,26 +531,45 @@ pub fn Onboarding() -> impl IntoView {
                             <h1 tabindex="-1">"Connect Gmail"</h1>
                             <p class="ob-lead">{move || email.get()}</p>
                             <div class="choice-list">
-                                <button class="choice" disabled=move || busy.get() on:click=move |_| go(Step::GoogleGuide)>
-                                    <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
-                                    <span class="choice-text">
-                                        <strong>"Google sign-in "<span class="badge">"Recommended"</span></strong>
-                                        <span>{move || if saved_oauth.get().gmail.is_some() {
-                                            "Uses your saved Google OAuth client — sign in right away."
-                                        } else {
-                                            "Use your own Google OAuth client. About 5 minutes, once. Your mail never touches anyone else's app."
-                                        }}</span>
-                                    </span>
-                                    {icon("chevron-right")}
-                                </button>
-                                <button class="choice" disabled=move || busy.get() on:click=move |_| { advanced.set(false); go(Step::Manual); }>
-                                    <span class="choice-ic">{icon("lock")}</span>
-                                    <span class="choice-text">
-                                        <strong>"App password"</strong>
-                                        <span>"Quicker if you already use 2-Step Verification. Create one at myaccount.google.com/apppasswords."</span>
-                                    </span>
-                                    {icon("chevron-right")}
-                                </button>
+                                {move || if saved_oauth.get().gmail.is_some() {
+                                    view! {
+                                        <button class="choice" disabled=move || busy.get() on:click=move |_| go(Step::GoogleGuide)>
+                                            <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
+                                            <span class="choice-text">
+                                                <strong>"Google sign-in "<span class="badge">"Saved · 1 click"</span></strong>
+                                                <span>"Uses your saved Google OAuth client — sign in right away."</span>
+                                            </span>
+                                            {icon("chevron-right")}
+                                        </button>
+                                        <button class="choice" disabled=move || busy.get() on:click=move |_| { advanced.set(false); go(Step::Manual); }>
+                                            <span class="choice-ic">{icon("key")}</span>
+                                            <span class="choice-text">
+                                                <strong>"App password "<span class="badge">"Fast · 2 min"</span></strong>
+                                                <span>"Use a 16-character Google App Password (requires 2-Step Verification)."</span>
+                                            </span>
+                                            {icon("chevron-right")}
+                                        </button>
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <button class="choice" disabled=move || busy.get() on:click=move |_| { advanced.set(false); go(Step::Manual); }>
+                                            <span class="choice-ic">{icon("key")}</span>
+                                            <span class="choice-text">
+                                                <strong>"Gmail App Password "<span class="badge">"Fastest · 2 min"</span></strong>
+                                                <span>"Skip Google Cloud Console. Turn on 2-Step Verification, generate a 16-character app password, and connect right away."</span>
+                                            </span>
+                                            {icon("chevron-right")}
+                                        </button>
+                                        <button class="choice" disabled=move || busy.get() on:click=move |_| go(Step::GoogleGuide)>
+                                            <span class="choice-ic brand"><svg class="i-raw" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-google"></use></svg></span>
+                                            <span class="choice-text">
+                                                <strong>"Google OAuth (Own client)"</strong>
+                                                <span>"About 5–10 minutes in Google Cloud Console, once. Reuse it across all your Gmail and Workspace accounts."</span>
+                                            </span>
+                                            {icon("chevron-right")}
+                                        </button>
+                                    }.into_any()
+                                }}
                             </div>
                         </section>
                     }.into_any(),
@@ -705,13 +820,36 @@ pub fn Onboarding() -> impl IntoView {
 
                     Step::Manual => view! {
                         <section class="ob-card">
-                            <h1 tabindex="-1">{move || auto.get().map(|a| format!("Connect {}", provider_label(a.provider))).unwrap_or_else(|| "Connect your mailbox".into())}</h1>
-                            <p class="ob-lead">{move || email.get()}</p>
-                            {move || auto.get().and_then(|a| a.note).map(|n| view! { <div class="callout">{icon("key")}<div>{n}</div></div> })}
+                            <h1 tabindex="-1">{move || auto.get().map(|a| format!("Connect {}", provider_label(a.provider))).unwrap_or_else(|| "Connect via IMAP / POP3".into())}</h1>
+                            <Show when=move || !email.with(|e| e.trim().is_empty()) && !show_manual_email.get()>
+                                <p class="ob-lead">{move || email.get()}</p>
+                            </Show>
+                            {move || {
+                                let is_gmail = auto.get().is_some_and(|a| a.provider == Provider::Gmail);
+                                let note = auto.get().and_then(|a| a.note);
+                                if is_gmail {
+                                    Some(view! {
+                                        <div class="callout gmail-app-pw-callout">
+                                            {icon("key")}
+                                            <div>
+                                                <strong>"Fast 2-minute Gmail setup: "</strong>
+                                                {note.unwrap_or_else(|| "Turn on 2-Step Verification on your Google account, create a 16-character App Password, and paste it below.".into())}
+                                                <div class="callout-actions">
+                                                    <a class="btn sm" href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">
+                                                        "Open Google App Passwords"{icon("external")}
+                                                    </a>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    }.into_any())
+                                } else {
+                                    note.map(|n| view! { <div class="callout">{icon("key")}<div>{n}</div></div> }.into_any())
+                                }
+                            }}
                             <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); run_test(); } novalidate>
                                 <fieldset class="ob-connection-fields" disabled=move || busy.get()>
-                                <Show when=move || email.with(|email| email.is_empty())>
-                                    <a class="link sm" href="#/add-account" data-history-back="">"Enter your email address"</a>
+                                <Show when=move || show_manual_email.get() || email.with(|email| email.trim().is_empty())>
+                                    <EmailField email />
                                 </Show>
                                 <label class="field"><span>"Password or app password"</span>
                                     <input type="password" autocomplete="current-password" prop:value=move || password.get()
@@ -807,7 +945,7 @@ pub fn Onboarding() -> impl IntoView {
                             }}
                         </section>
                     }.into_any()},
-                }}
+                }}}
                 <Show when=move || error.get().is_some()>
                     <p id="onboard-error" class="form-error" role="alert" tabindex="-1">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
                 </Show>
@@ -846,20 +984,6 @@ fn EmailField(email: RwSignal<String>) -> impl IntoView {
         <label class="field"><span>"Email address"</span>
             <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com"
                 prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) /></label>
-    }
-}
-
-/// `limit_reached` (e.g. adding an 11th account on the free plan).
-fn limit_message(app: App, server: &str) -> String {
-    spawn_local(sync::refresh_usage(app));
-    let max = app.usage.with_untracked(|u| u.as_ref().map(|u| u.limits.max_accounts)).filter(|m| *m > 0 && *m < 1000);
-    match max {
-        Some(n) => format!(
-            "Your plan includes up to {n} account{}, and you've reached that. Remove an account in Settings to add another.",
-            if n == 1 { "" } else { "s" }
-        ),
-        None if !server.is_empty() => format!("{server} Remove an account in Settings to add another."),
-        None => "You've reached your plan's account limit. Remove an account in Settings to add another.".into(),
     }
 }
 

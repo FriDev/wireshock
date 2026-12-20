@@ -5,11 +5,12 @@
 <h1 align="center">WireShock</h1>
 
 <p align="center"><strong>Every inbox. One fast place.</strong><br>
-A calm, fast, multi-account email client written in Rust. Use the hosted version, or run your own.</p>
+A calm, fast, multi-account email client &amp; AI-safe MCP server written in Rust. Use the hosted version, or self-host unlimited forever.</p>
 
 <p align="center">
   <a href="https://app.wireshock.com">Hosted app</a> ·
   <a href="https://app.wireshock.com/?demo">Live demo</a> ·
+  <a href="https://wireshock.com/mcp">MCP &amp; AI agents</a> ·
   <a href="docs/SELF_HOSTING.md">Self-hosting</a> ·
   <a href="https://wireshock.com">Website</a>
 </p>
@@ -18,24 +19,28 @@ A calm, fast, multi-account email client written in Rust. Use the hosted version
 
 ## Features
 
-- **Smart inbox.** Unified inbox across all your accounts, grouped into People, Notifications and Newsletters, with Pinned at the top.
-- **Real multi-account support.** Per-account colours, signatures and notification rules, a From picker when composing, and unified or per-account views.
-- **Fast and offline-first.** An installable PWA with a Rust/WebAssembly UI. The message list is virtualized and the app opens instantly from its local cache. Changes you make offline are queued and sent when you reconnect.
-- **AI assistant.** Connect an agent to search mail, draft replies, and archive messages. Review requests to send, schedule, or delete from the mailbox. See [AI setup](docs/AI.md).
-- **Notifications** on desktop and mobile. Smart mode notifies you only about mail from people.
-- **Keyboard-first** on desktop (`j`/`k`, `e`, `r`, `c`, `/`, `⌘K`). Swipe actions and pull-to-refresh on mobile.
-- **One-click encrypted backup** of your account logins, to move to another browser or device.
+- **Smart inbox & Jev auto-categorization.** Unified inbox across Gmail, Outlook, iCloud, Fastmail, and any IMAP/POP3 account. Describe custom categories in plain English and let a BYOK decision model like **Jev** sort incoming mail automatically while manual sender rules always win.
+- **The safest AI-agent MCP server (`/api/mcp`).** Connect Claude Code, Codex, Cursor, Antigravity, TurnPanel, or Google ADK with per-client granular permissions (**Don't allow / Ask for permission / Allow all**). Every send, schedule, or delete waits for your one-time human approval in the signed-in UI. See [AI & MCP setup](docs/AI.md) and [wireshock.com/mcp](https://wireshock.com/mcp).
+- **BYOK AI reply drafts.** 100% opt-in drafting with your own API key (OpenRouter, OpenCode Go, OpenAI-compatible providers) and one-click revisions.
+- **Fast and offline-first.** An installable PWA with a Rust/WebAssembly UI. The message list is virtualized and opens instantly from IndexedDB. Changes made offline queue locally and sync on reconnect.
+- **Real multi-account support.** Fast 2-minute Gmail App Password / standard IMAP setup alongside Bring-Your-Own OAuth for Gmail & Outlook/M365. Per-account colors, signatures, and people-only notifications.
+- **Keyboard-first & Inbox Zero.** Desktop shortcuts (`j`/`k`, `e`, `s`, `r`, `c`, `/`, `⌘K` command palette), natural-language snooze, DKIM-verified one-click unsubscribe, inline `.ics` calendar RSVPs, and opt-in open tracking.
+- **Dedicated Android APK + mobile PWA.** Actionable push notifications (choose two actions from Reply, Mark as read, Archive) on Android plus Web Push on desktop and iOS 16.4+.
+- **One-click encrypted backup** of your account logins to move between browsers or servers.
 
-## Editions
+## Editions & Pricing
 
-| | **Hosted** ([app.wireshock.com](https://app.wireshock.com)) | **Self-hosted** |
-|---|---|---|
-| Who runs it | Us, on Cloudflare | You (single binary or Docker) |
-| Sign-in | Passkey, emailed code, or Google | Same, using your own SMTP and Google client |
-| Providers | IMAP, POP3, SMTP, plus Gmail and Outlook via your own OAuth app | Same |
-| Price | Free with generous limits; a Pro plan is coming | Free, unlimited |
+| | **Hosted Free** ([app.wireshock.com](https://app.wireshock.com)) | **Hosted Pro** | **Self-hosted** |
+|---|---|---|---|
+| Price | **$0 forever** | **$5/month** (+$1/extra account) | **$0 forever** (AGPL-3.0) |
+| Mail accounts | Up to **2 accounts** | **5 accounts** (+$1/mo each extra) | **Unlimited** |
+| Mail cache | **500 MB** | **5 GB** (10× Free) | **Unlimited** |
+| Background sync | Every **5 minutes** | Every **1 minute** | **Real-time IMAP IDLE** |
+| Max send size | **25 MB** | **35 MB** | Server-configurable |
+| Built-in MCP & BYOK AI | Included | Included | Included (`/api/mcp`) |
+| Isolation | Separate SQLite DB per user | Separate SQLite DB per user | Separate SQLite DB per user |
 
-Both editions run the same open-source code: one PWA and one backend core, with a thin platform adapter for each. See [docs/EDITIONS.md](docs/EDITIONS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Both editions run the exact same open-source code: one PWA and one Rust backend core, with a thin platform adapter for each. See [docs/EDITIONS.md](docs/EDITIONS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Self-hosting
 
@@ -47,25 +52,22 @@ On Linux with Docker and the Docker Compose v2 plugin, paste this into your term
 
 Enter a domain for automatic HTTPS or press Enter for a localhost install. Open the address the installer prints, enter the setup code, and create your administrator passkey. See the [self-hosting guide](docs/SELF_HOSTING.md) for manual installs and configuration.
 
-## Android
+## Android APK
 
-The Android APK opens the live WireShock app in a Trusted Web Activity and
-uses its Web Push notifications. Choose two actions from Reply, Mark as read,
-and Archive. It supports hosted and
-self-hosted connections. See the [Android build and server setup](apps/android/README.md).
+The dedicated Android APK opens the live WireShock app in a Trusted Web Activity and delivers native actionable Web Push notifications — choose two actions from **Reply**, **Mark as read**, and **Archive**. It works with both `app.wireshock.com` and self-hosted instances. See [Android build and server setup](apps/android/README.md).
 
 ## Repository layout
 
 | Path | |
 |---|---|
 | `apps/web` | The PWA (Leptos 0.8, Trunk, service worker, IndexedDB offline cache) |
-| `crates/wireshock-backend` | Backend core: API, auth (passkeys, email codes, Google), sync engine, push, search. Platform-agnostic. |
-| `apps/android` | Android APK wrapper and notification actions |
+| `crates/wireshock-backend` | Backend core: API, auth (passkeys, email codes, Google), sync engine, push, search, MCP server with per-client permissions & human approvals. Platform-agnostic. |
+| `apps/android` | Dedicated Android APK wrapper and actionable notification replies |
 | `apps/server` | Self-hosted adapter (axum, SQLite per user, IMAP IDLE) |
-| `apps/api` | Hosted adapter (Cloudflare Worker, Durable Objects, D1) |
+| `apps/api` | Hosted adapter (Cloudflare Worker, Durable Objects, D1, Stripe billing) |
 | `crates/wireshock-mail` | IMAP / POP3 / SMTP clients, MIME, threading, smart-inbox classifier, autoconfig. Runtime-agnostic and compiles to wasm. |
 | `crates/wireshock-types` | Shared JSON API types |
-| `docs` | Architecture, editions, self-hosting |
+| `docs` | Architecture, editions, AI/MCP permissions, self-hosting |
 
 ## Development
 
