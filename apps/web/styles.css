@@ -411,6 +411,15 @@ code {
 .btn.block {
   width: 100%;
 }
+/* Long upgrade labels must wrap inside the button, never clip. */
+.btn.upgrade-cta {
+  height: auto;
+  min-height: 46px;
+  padding-block: 10px;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+}
 
 .icon-btn {
   display: inline-grid;
