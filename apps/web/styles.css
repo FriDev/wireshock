@@ -7158,6 +7158,35 @@ textarea {
   }
 }
 
+/* Touch devices: banner actions meet 44px targets within the same banner height. */
+@media (max-width: 850px), (pointer: coarse) {
+  .demo-banner {
+    padding-top: calc(4px + var(--sat));
+    padding-bottom: 4px;
+  }
+  .demo-banner .demo-banner-cta {
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    padding-block: 0;
+    touch-action: manipulation;
+  }
+  .demo-banner .demo-banner-close.icon-btn {
+    width: 44px;
+    height: 44px;
+    touch-action: manipulation;
+  }
+}
+@media (max-width: 400px) {
+  /* Decorative icon wraps above the label once the actions reach 44px. */
+  .demo-banner-copy .i {
+    display: none;
+  }
+  .demo-banner-copy {
+    flex-wrap: nowrap;
+  }
+}
+
 /* Free → Pro upgrade paywall card */
 .upgrade-card {
   display: flex;
