@@ -17,6 +17,12 @@ A calm, fast, multi-account email client &amp; AI-safe MCP server written in Rus
 
 ---
 
+## Try it in 30 seconds
+
+- **No account, no real mail:** open the [interactive demo](https://app.wireshock.com/?demo). It runs on sample mailboxes, shows the unified inbox, Smart Inbox bundles and keyboard shortcuts, and never asks you to connect an account. When you like it, [create a free account](https://app.wireshock.com).
+- **Let an agent report first:** the [weekly inbox sweep guide](https://wireshock.com/guides/ai-inbox-sweep) walks through connecting an MCP client (Claude Code, Codex, Cursor) with the **Read only** preset and pasting a prompt that begins *"Do a read-only inbox sweep… Change nothing."* The agent groups newsletters and notifications by sender and proposes changes. Nothing changes until you switch to **Review changes** and approve each request in WireShock. Note that anything the agent reads is sent to its model provider. The agent connection needs a real account (hosted or self-hosted); the demo does not include it.
+- **Prefer to run it yourself?** See [Self-hosting](#self-hosting). Hosted Free and self-hosted run the same code.
+
 ## Features
 
 - **Smart inbox & Jev auto-categorization.** Unified inbox across Gmail, Outlook, iCloud, Fastmail, and any IMAP/POP3 account. Describe custom categories in plain English and let a BYOK decision model like **Jev** sort incoming mail automatically while manual sender rules always win.
@@ -51,6 +57,14 @@ On Linux with Docker and the Docker Compose v2 plugin, paste this into your term
 ```
 
 Enter a domain for automatic HTTPS or press Enter for a localhost install. Open the address the installer prints, enter the setup code, and create your administrator passkey. See the [self-hosting guide](docs/SELF_HOSTING.md) for manual installs and configuration.
+
+The installer pulls a prebuilt image from `ghcr.io/fridev/wireshock` and, when that registry is unavailable or requires a login (for example an anonymous `docker pull` is denied), automatically downloads the source and builds the image locally. The first build takes several minutes. To build from source yourself:
+
+```sh
+git clone https://github.com/FriDev/wireshock.git && cd wireshock
+export WIRESHOCK_SETUP_CODE=$(openssl rand -hex 24)   # required during first setup; keep it
+docker compose up -d --build        # http://127.0.0.1:8080; use --profile tls + WIRESHOCK_DOMAIN for HTTPS
+```
 
 ## Android APK
 
