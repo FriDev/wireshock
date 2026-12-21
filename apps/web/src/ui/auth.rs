@@ -416,7 +416,21 @@ pub fn AuthScreen() -> impl IntoView {
                         view! {
                             <h1 class="auth-title">{if signup { "Create your account" } else { "Email at the speed of thought." }}</h1>
                             <p class="auth-sub">{if signup {
-                                if pk { "One passkey, all your inboxes. No password to remember." } else { "All your inboxes, one calm place. We'll email you a code to confirm." }
+                                // Describe only the actions the form below actually shows:
+                                // Google, an emailed code (preferred when enabled), or a passkey
+                                // (only offered when emailed codes are off).
+                                let email = methods.get().magic_link;
+                                let google = methods.get().google;
+                                match (email, pk, google) {
+                                    (true, _, true) => "Continue with Google, or we'll email you a code to confirm.",
+                                    (true, _, false) => "All your inboxes, one calm place. We'll email you a code to confirm.",
+                                    (false, true, true) => "Use a passkey or Google. No password to remember.",
+                                    (false, true, false) => "One passkey, all your inboxes. No password to remember.",
+                                    (false, false, true) => "Continue with Google to get started.",
+                                    // Passkeys are enabled on the server but this browser can't use them.
+                                    (false, false, false) if methods.get().passkey => "This browser doesn't support passkeys. Open WireShock in a browser that does.",
+                                    (false, false, false) => "Sign-up isn't available here right now.",
+                                }
                             } else {
                                 "Every inbox you have, in one fast, calm place. Sign in to continue."
                             }}</p>
