@@ -212,9 +212,9 @@ pub(crate) fn UpgradePaywallCard(
                         {move || if busy.get() {
                             "Opening Stripe…"
                         } else if is_manageable.get() {
-                            "Add account seats in Stripe ($1/mo each)"
+                            "Add seats in Stripe ($1/mo each)"
                         } else {
-                            "Upgrade to Pro ($5/mo · 5 accounts · 5 GB cache · 1-min sync)"
+                            "Upgrade to Pro · $5/mo"
                         }}
                     </button>
                 </div>
