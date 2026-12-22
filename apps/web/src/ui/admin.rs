@@ -84,6 +84,25 @@ pub(crate) fn exit_demo_to_signup() {
     }
 }
 
+/// Demo-only replacement for every "connect a mailbox" surface: the demo has no real mailbox to
+/// connect, so it never shows provider or credential fields, only a clear way to sign up.
+#[component]
+pub(crate) fn DemoSignupCard(#[prop(optional)] compact: bool) -> impl IntoView {
+    let class = if compact { "set-card upgrade-card compact demo-signup-card" } else { "ob-card upgrade-card demo-signup-card" };
+    view! {
+        <section class=class aria-labelledby="demo-signup-title">
+            <div class="upgrade-head">
+                <span class="badge upgrade-badge">{icon("sparkles")}"Interactive demo"</span>
+                <h1 id="demo-signup-title" tabindex="-1">"Connect your own mail with a free account"</h1>
+                <p class="ob-lead">"The demo uses sample mailboxes, so it can't connect real ones. Create a free WireShock account to bring in Gmail, Outlook, iCloud or any IMAP mailbox."</p>
+            </div>
+            <div class="upgrade-demo-actions">
+                <button type="button" class="btn primary lg block demo-signup-cta" on:click=move |_| exit_demo_to_signup()>"Create Free Account"</button>
+            </div>
+        </section>
+    }
+}
+
 /// Reusable Free → Pro upgrade card shown when a user hits the account limit
 /// (in onboarding `#/add-account` or Settings → Accounts).
 #[component]

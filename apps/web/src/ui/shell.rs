@@ -162,6 +162,13 @@ fn Shell() -> impl IntoView {
                 {move || match screen.get() {
                     Screen::Mail => view! { <MailList /> <Reader /> }.into_any(),
                     Screen::Settings => view! { <SettingsPage /> }.into_any(),
+                    // The demo has no real mailbox to connect: never mount the provider/credential flow in it.
+                    Screen::Onboarding if app.demo.get() => view! {
+                        <main class="pane onboard" id="main"><div class="onboard-inner">
+                            <div class="onboard-top"><button class="icon-btn only-mobile-tablet" aria-label="Open navigation" on:click=move |_| crate::router::open_panel(crate::router::Panel::Drawer)>{icon("menu")}</button></div>
+                            <super::admin::DemoSignupCard />
+                        </div></main>
+                    }.into_any(),
                     Screen::Onboarding => view! { <Onboarding /> }.into_any(),
                 }}
                 <Show when=move || screen.get() == Screen::Mail && !has_open.get()>
