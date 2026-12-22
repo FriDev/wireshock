@@ -42,9 +42,17 @@ export function setDemo(on) {
   } catch (_) {}
 }
 
+// An explicit real sign-up / sign-in URL (no `?demo`) ends a demo session left in this tab:
+// `sessionStorage.wsDemo` otherwise keeps the tab in demo mode, including after Back/Forward.
+const REAL_AUTH_HASH = /^#\/(signup|login)(?:[/?]|$)/;
+
 export function demoRequested() {
   try {
     if (/[?&]demo\b/.test(location.search)) return true;
+    if (REAL_AUTH_HASH.test(location.hash)) {
+      sessionStorage.removeItem("wsDemo");
+      return false;
+    }
     return sessionStorage.getItem("wsDemo") === "1";
   } catch (_) {
     return false;
