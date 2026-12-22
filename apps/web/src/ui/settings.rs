@@ -292,7 +292,11 @@ fn AccountsSection() -> impl IntoView {
                 <a class="btn primary sm" href="#/add-account">{icon("plus")}"Add account"</a>
             </div>
 
-            <Show when=move || at_limit.get()>
+            // Shown from first paint, independent of the mailboxes loading or failing to load.
+            <Show when=move || app.demo.get()>
+                <super::admin::DemoSignupCard compact=true />
+            </Show>
+            <Show when=move || at_limit.get() && !app.demo.get()>
                 <super::admin::UpgradePaywallCard compact=true />
             </Show>
 
