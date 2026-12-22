@@ -26,15 +26,145 @@ fn parse_security(s: &str) -> Security {
     }
 }
 
+/// Outcome of a connection test for the IMAP/POP3 form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestVerdict {
+    /// Incoming and outgoing both work.
+    Ready,
+    /// Mail can be read, but sending failed.
+    ReceiveOnly,
+    /// Incoming failed: the mailbox cannot be read, so it must not be created.
+    Blocked,
+}
+
+fn test_verdict(t: &TestAccountResult) -> TestVerdict {
+    match (t.incoming_ok, t.outgoing_ok) {
+        (true, true) => TestVerdict::Ready,
+        (true, false) => TestVerdict::ReceiveOnly,
+        (false, _) => TestVerdict::Blocked,
+    }
+}
+
+/// What the add action may do for the current form contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddDecision {
+    NeedsTest,
+    Add,
+    AddReceiveOnly,
+    Blocked,
+}
+
+/// Identifies one test run: its sequence number and the input revision it started from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TestTicket {
+    seq: u32,
+    rev: u32,
+}
+
+/// The latest connection test. `rev` counts input edits (every edit bumps it,
+/// including a change that is later reverted), so a result is only honoured
+/// while no edit has happened since the test started. No form values are kept.
+#[derive(Default)]
+struct TestGate {
+    seq: u32,
+    rev: u32,
+    stored: Option<TestAccountResult>,
+}
+impl TestGate {
+    /// Any edit to a field the test depends on: drops the stored result.
+    fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        self.stored = None;
+    }
+    /// Start a test, superseding any earlier one.
+    fn begin(&mut self) -> TestTicket {
+        self.seq = self.seq.wrapping_add(1);
+        self.stored = None;
+        TestTicket {
+            seq: self.seq,
+            rev: self.rev,
+        }
+    }
+    /// No newer test has started, so this run still owns the pending state.
+    fn is_latest(&self, t: TestTicket) -> bool {
+        t.seq == self.seq
+    }
+    /// Latest test and no edit since it started: its outcome (result or error) applies.
+    fn is_current(&self, t: TestTicket) -> bool {
+        t.seq == self.seq && t.rev == self.rev
+    }
+    /// Record a successful response; dropped when superseded or the form was edited.
+    fn finish(&mut self, t: TestTicket, result: TestAccountResult) -> bool {
+        if self.is_current(t) {
+            self.stored = Some(result);
+            true
+        } else {
+            false
+        }
+    }
+    fn result(&self) -> Option<&TestAccountResult> {
+        self.stored.as_ref()
+    }
+    fn decision(&self) -> AddDecision {
+        match self.result().map(test_verdict) {
+            None => AddDecision::NeedsTest,
+            Some(TestVerdict::Ready) => AddDecision::Add,
+            Some(TestVerdict::ReceiveOnly) => AddDecision::AddReceiveOnly,
+            Some(TestVerdict::Blocked) => AddDecision::Blocked,
+        }
+    }
+}
+
+/// An input the connection test depends on. Every `set` invalidates the test
+/// result synchronously, before the new value is visible. That covers user
+/// edits, programmatic changes and change-then-revert, with no effect delay and
+/// no copy of the value kept.
+struct Touched<T: Send + Sync + 'static> {
+    sig: RwSignal<T>,
+    gate: RwSignal<TestGate>,
+}
+// Handles are Copy whatever `T` is (derive would demand `T: Copy`).
+impl<T: Send + Sync + 'static> Clone for Touched<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Send + Sync + 'static> Copy for Touched<T> {}
+impl<T: Clone + Send + Sync + 'static> Touched<T> {
+    fn new(value: T, gate: RwSignal<TestGate>) -> Self {
+        Self {
+            sig: RwSignal::new(value),
+            gate,
+        }
+    }
+    fn set(&self, value: T) {
+        self.gate.update(|g| g.touch());
+        self.sig.set(value);
+    }
+    fn get(&self) -> T {
+        self.sig.get()
+    }
+    fn get_untracked(&self) -> T {
+        self.sig.get_untracked()
+    }
+    fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        self.sig.with(f)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ServerForm {
-    host: RwSignal<String>,
-    port: RwSignal<String>,
-    security: RwSignal<Security>,
+    host: Touched<String>,
+    port: Touched<String>,
+    security: Touched<Security>,
 }
 impl ServerForm {
-    fn new() -> Self {
-        Self { host: RwSignal::new(String::new()), port: RwSignal::new(String::new()), security: RwSignal::new(Security::Tls) }
+    fn new(gate: RwSignal<TestGate>) -> Self {
+        Self {
+            host: Touched::new(String::new(), gate),
+            port: Touched::new(String::new(), gate),
+            security: Touched::new(Security::Tls, gate),
+        }
     }
     fn set(&self, c: &ServerConfig) {
         self.host.set(c.host.clone());
@@ -90,6 +220,17 @@ fn CopyField(label: &'static str, value: String) -> impl IntoView {
     }
 }
 
+/// What the onboarding view reads to decide what to draw: the step and whether the plan limit
+/// is reached. `at_limit` itself depends on `step`, and `step` MUST be read first: with the
+/// memo first, a later step change did not re-run the view when an account already existed, so
+/// the second-mailbox form never advanced past the email step. The regression test below runs
+/// this helper inside a render effect, so changing the order fails it.
+fn view_state(step: Memo<Step>, at_limit: Memo<bool>) -> (Step, bool) {
+    let current = step.get();
+    let limited = at_limit.get();
+    (current, limited)
+}
+
 #[component]
 pub fn Onboarding() -> impl IntoView {
     let app = app();
@@ -104,19 +245,20 @@ pub fn Onboarding() -> impl IntoView {
         _ => Step::Email,
     });
     let go = move |step| app.navigate(Route::AddAccountStep(step));
-    let email = RwSignal::new(String::new());
+    let gate = RwSignal::new(TestGate::default());
+    let test = Memo::new(move |_| gate.with(|g| g.result().cloned()));
+    let email = Touched::new(String::new(), gate);
     let display_name = RwSignal::new(app.user.with_untracked(|u| u.as_ref().and_then(|u| u.name.clone())).unwrap_or_default());
     let pending = RwSignal::new(None::<&'static str>);
     let busy = Signal::derive(move || pending.get().is_some());
     let error = RwSignal::new(None::<String>);
     let auto = RwSignal::new(None::<AutoConfig>);
-    let protocol = RwSignal::new(Protocol::Imap);
-    let incoming = ServerForm::new();
-    let outgoing = ServerForm::new();
-    let username = RwSignal::new(String::new());
-    let password = RwSignal::new(String::new());
+    let protocol = Touched::new(Protocol::Imap, gate);
+    let incoming = ServerForm::new(gate);
+    let outgoing = ServerForm::new(gate);
+    let username = Touched::new(String::new(), gate);
+    let password = Touched::new(String::new(), gate);
     let advanced = RwSignal::new(false);
-    let test = RwSignal::new(None::<TestAccountResult>);
     let client_id = RwSignal::new(String::new());
     let client_secret = RwSignal::new(String::new());
     let tenant = RwSignal::new(String::new());
@@ -126,6 +268,8 @@ pub fn Onboarding() -> impl IntoView {
     let new_account = RwSignal::new(None::<AccountId>);
     let notify_state = RwSignal::new(js::notif_permission());
     let limit_hit = RwSignal::new(false);
+    // Set when the mailbox was added although sending failed its test.
+    let receive_only = RwSignal::new(false);
     let show_manual_email = RwSignal::new(false);
 
     // Load saved bring-your-own OAuth clients and latest plan usage.
@@ -296,19 +440,6 @@ pub fn Onboarding() -> impl IntoView {
         }
     };
 
-    Effect::new(move |_| {
-        password.track();
-        username.track();
-        incoming.host.track();
-        incoming.port.track();
-        incoming.security.track();
-        outgoing.host.track();
-        outgoing.port.track();
-        outgoing.security.track();
-        protocol.track();
-        test.set(None);
-    });
-
     let start_gmail_app_password = move || {
         let em = email.get_untracked().trim().to_string();
         show_manual_email.set(em.is_empty());
@@ -357,7 +488,6 @@ pub fn Onboarding() -> impl IntoView {
     let run_test = move || {
         if busy.get_untracked() { return; }
         error.set(None);
-        test.set(None);
         let em = email.get_untracked().trim().to_string();
         if !em.contains('@') || em.ends_with('@') {
             error.set(Some("Enter a full email address, like you@example.com.".into()));
@@ -370,19 +500,24 @@ pub fn Onboarding() -> impl IntoView {
         let route = app.route.get_untracked();
         pending.set(Some("Testing your connection…"));
         let acc = build(AccountCredentials::Password { password: password.get_untracked() });
+        let ticket = gate.try_update(|g| g.begin()).unwrap_or(TestTicket { seq: 0, rev: 0 });
         spawn_local(async move {
             let result = api::post::<_, TestAccountResult>("/api/accounts/test", &acc).await;
-            if pending.try_set(None).is_none() && app.route.get_untracked() == route {
-                match result {
-                    Ok(r) => test.set(Some(r)),
-                    Err(e) => error.set(Some(e.message())),
-                }
+            // A newer test owns the pending state; leave it alone.
+            if !gate.try_with_untracked(|g| g.is_latest(ticket)).unwrap_or(false) { return; }
+            if pending.try_set(None).is_some() || app.route.get_untracked() != route { return; }
+            match result {
+                Ok(r) => { gate.try_update(|g| g.finish(ticket, r)); }
+                // Ignore errors for input that has since been edited.
+                Err(e) => if gate.with_untracked(|g| g.is_current(ticket)) { error.set(Some(e.message())) },
             }
         });
     };
 
     // Server account creation (self-hosted / demo).
-    let create_with = move |acc: NewAccount| {
+    // `receive_only_add` marks an add the user explicitly accepted although sending
+    // failed its test; it only takes effect once the account was really created.
+    let create_with = move |acc: NewAccount, receive_only_add: bool| {
         if busy.get_untracked() { return; }
         error.set(None);
         let route = app.route.get_untracked();
@@ -392,6 +527,11 @@ pub fn Onboarding() -> impl IntoView {
             let still_here = pending.try_set(None).is_none() && app.route.get_untracked() == route;
             match result {
                 Ok(r) => {
+                    // Only for the flow that is still on screen: a late completion after
+                    // navigating away must not change another flow's confirmation.
+                    if still_here {
+                        let _ = receive_only.try_set(receive_only_add);
+                    }
                     if let Some(url) = r.authorize_url {
                         if !still_here { return; }
                         if url.starts_with("/#") || url.starts_with('#') {
@@ -426,7 +566,21 @@ pub fn Onboarding() -> impl IntoView {
             }
         });
     };
-    let create = move |creds: AccountCredentials| create_with(build(creds));
+    let create = move |creds: AccountCredentials| create_with(build(creds), false);
+
+    // Add from the IMAP/POP3 form. Re-checks the gate at click time, so a failed
+    // incoming test can never create a mailbox whatever the button state.
+    let add_tested = move || {
+        if busy.get_untracked() { return; }
+        match gate.with_untracked(|g| g.decision()) {
+            decision @ (AddDecision::Add | AddDecision::AddReceiveOnly) => {
+                let creds = AccountCredentials::Password { password: password.get_untracked() };
+                create_with(build(creds), decision == AddDecision::AddReceiveOnly);
+            }
+            AddDecision::NeedsTest => error.set(Some("Test the connection first.".into())),
+            AddDecision::Blocked => error.set(Some("The incoming server check failed, so this mailbox wasn't added. Fix the details and test again.".into())),
+        }
+    };
 
     let finish = move || {
         if busy.get_untracked() { return; }
@@ -464,9 +618,9 @@ pub fn Onboarding() -> impl IntoView {
                 <div class="onboard-progress" role="status">
                     {move || pending.get().map(|label| view! { <super::ai_reply::FlowLoading label /> })}
                 </div>
-                {move || if at_account_limit.get() {
+                {move || { let (current_step, limited) = view_state(step, at_account_limit); if limited {
                     view! { <super::admin::UpgradePaywallCard /> }.into_any()
-                } else { match step.get() {
+                } else { match current_step {
                     Step::Email => view! {
                         <section class="ob-card">
                             {logo("ob-logo")}
@@ -853,7 +1007,7 @@ pub fn Onboarding() -> impl IntoView {
                                 </Show>
                                 <label class="field"><span>"Password or app password"</span>
                                     <input type="password" autocomplete="current-password" prop:value=move || password.get()
-                                        on:input=move |ev| { password.set(event_target_value(&ev)); test.set(None); } /></label>
+                                        on:input=move |ev| password.set(event_target_value(&ev)) /></label>
                                 <button type="button" class="disclosure" aria-expanded=move || advanced.get().to_string() on:click=move |_| advanced.update(|a| *a = !*a)>
                                     {icon("server")}"Server settings"<span class="chev" class:open=move || advanced.get()>{icon("chevron-down")}</span>
                                 </button>
@@ -885,18 +1039,33 @@ pub fn Onboarding() -> impl IntoView {
                                     }
                                 })}
                                 {move || {
-                                    let passed = test.get().map(|t| t.incoming_ok && t.outgoing_ok).unwrap_or(false);
-                                    if passed {
-                                        view! { <button type="button" class="btn primary lg block" disabled=move || busy.get()
-                                            on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>{icon("check")}"Add account"</button> }.into_any()
-                                    } else {
-                                        view! { <button type="submit" class="btn primary lg block" disabled=move || busy.get()>
-                                            {move || if busy.get() { "Testing connection…" } else { "Test connection" }}</button> }.into_any()
+                                    let retry_label = move || if busy.get() { "Testing connection…" } else if test.with(Option::is_some) { "Test again" } else { "Test connection" };
+                                    match test.get().map(|t| test_verdict(&t)) {
+                                        Some(TestVerdict::Ready) => view! {
+                                            <button type="button" class="btn primary lg block" disabled=move || busy.get() on:click=move |_| add_tested()>{icon("check")}"Add account"</button>
+                                        }.into_any(),
+                                        // Mail can be read; sending cannot. Only add on an explicit choice.
+                                        Some(TestVerdict::ReceiveOnly) => view! {
+                                            <div class="callout warn" role="alert">{icon("alert")}<div>
+                                                <b>"Sending isn't working with these settings."</b>
+                                                " You can still add this mailbox to read mail, but replies and new messages will fail until the outgoing server or password is corrected."
+                                            </div></div>
+                                            <button type="button" class="btn primary lg block" disabled=move || busy.get() on:click=move |_| add_tested()>{icon("check")}"Add for receiving only"</button>
+                                            <button type="submit" class="btn lg block" disabled=move || busy.get()>{retry_label}</button>
+                                        }.into_any(),
+                                        // Incoming failed: nothing is created. Offer a retry only.
+                                        Some(TestVerdict::Blocked) => view! {
+                                            <div class="callout warn" role="alert">{icon("alert")}<div>
+                                                <b>"This mailbox wasn't added."</b>
+                                                " We couldn't sign in to the incoming server. Check the password and server settings, then test again. If the error mentions a timeout or a busy server, wait a minute and retry."
+                                            </div></div>
+                                            <button type="submit" class="btn primary lg block" disabled=move || busy.get()>{retry_label}</button>
+                                        }.into_any(),
+                                        None => view! {
+                                            <button type="submit" class="btn primary lg block" disabled=move || busy.get()>{retry_label}</button>
+                                        }.into_any(),
                                     }
                                 }}
-                                <Show when=move || test.get().is_some_and(|t| !(t.incoming_ok && t.outgoing_ok))>
-                                    <button type="button" class="link sm" disabled=move || busy.get() on:click=move |_| create(AccountCredentials::Password { password: password.get_untracked() })>"Add anyway"</button>
-                                </Show>
                             </form>
                         </section>
                     }.into_any(),
@@ -906,8 +1075,12 @@ pub fn Onboarding() -> impl IntoView {
                         view! {
                         <section class="ob-card">
                             <div class="ob-success">{icon("check")}</div>
-                            <h1 tabindex="-1">"You're connected"</h1>
-                            <p class="ob-lead">"We’re pulling in your recent mail now. You can set these preferences before heading to your inbox."</p>
+                            <h1 tabindex="-1">{move || if receive_only.get() { "Added for receiving only" } else { "You're connected" }}</h1>
+                            <p class="ob-lead">{move || if receive_only.get() {
+                                "We’re pulling in your recent mail now. Sending isn’t working with these settings, so replies and new messages will fail until the outgoing server or password is corrected."
+                            } else {
+                                "We’re pulling in your recent mail now. You can set these preferences before heading to your inbox."
+                            }}</p>
                             <Show when=move || (first_run || (connected.get().is_some() && app.accounts.with(|accounts| accounts.len() <= 1))) && app.server_info.with(|info| info.as_ref().is_some_and(|i| i.open_tracking_available))>
                                 <div class="set-card ob-mail-preferences">
                                     <super::settings::OpenTrackingPreference onboarding=true />
@@ -945,7 +1118,7 @@ pub fn Onboarding() -> impl IntoView {
                             }}
                         </section>
                     }.into_any()},
-                }}}
+                }}}}
                 <Show when=move || error.get().is_some()>
                     <p id="onboard-error" class="form-error" role="alert" tabindex="-1">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
                 </Show>
@@ -979,7 +1152,7 @@ fn validate_client(provider: Provider, id: &str, secret: &str) -> Result<(), Str
 
 /// Email field shown in the OAuth guides (prefilled from the first step).
 #[component]
-fn EmailField(email: RwSignal<String>) -> impl IntoView {
+fn EmailField(email: Touched<String>) -> impl IntoView {
     view! {
         <label class="field"><span>"Email address"</span>
             <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com"
@@ -1005,5 +1178,198 @@ fn ServerFields(title: &'static str, form: ServerForm) -> impl IntoView {
                     </select></label>
             </div>
         </fieldset>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn res(incoming_ok: bool, outgoing_ok: bool) -> TestAccountResult {
+        TestAccountResult {
+            incoming_ok,
+            outgoing_ok,
+            incoming_error: (!incoming_ok).then(|| "synthetic incoming failure".into()),
+            outgoing_error: (!outgoing_ok).then(|| "synthetic outgoing failure".into()),
+        }
+    }
+
+    /// Run a test to completion with no edits in between.
+    fn run(g: &mut TestGate, r: TestAccountResult) -> bool {
+        let t = g.begin();
+        g.finish(t, r)
+    }
+
+    #[test]
+    fn success_allows_a_normal_add() {
+        let mut g = TestGate::default();
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+        assert!(run(&mut g, res(true, true)));
+        assert_eq!(g.decision(), AddDecision::Add);
+    }
+
+    #[test]
+    fn incoming_failure_blocks_creation() {
+        let mut g = TestGate::default();
+        run(&mut g, res(false, true));
+        assert_eq!(g.decision(), AddDecision::Blocked);
+        assert_eq!(test_verdict(&res(false, true)), TestVerdict::Blocked);
+    }
+
+    #[test]
+    fn both_failing_blocks_creation() {
+        let mut g = TestGate::default();
+        run(&mut g, res(false, false));
+        assert_eq!(g.decision(), AddDecision::Blocked);
+    }
+
+    #[test]
+    fn outgoing_only_failure_is_receive_only_never_a_plain_add() {
+        let mut g = TestGate::default();
+        run(&mut g, res(true, false));
+        assert_eq!(g.decision(), AddDecision::AddReceiveOnly);
+        assert_ne!(g.decision(), AddDecision::Add);
+    }
+
+    #[test]
+    fn retry_after_failure_replaces_the_result() {
+        let mut g = TestGate::default();
+        run(&mut g, res(false, false));
+        assert_eq!(g.decision(), AddDecision::Blocked);
+        // Starting a retry clears the old verdict immediately.
+        let t = g.begin();
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+        assert!(g.finish(t, res(true, true)));
+        assert_eq!(g.decision(), AddDecision::Add);
+    }
+
+    #[test]
+    fn any_edit_invalidates_a_stored_pass() {
+        let mut g = TestGate::default();
+        run(&mut g, res(true, true));
+        g.touch();
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+        assert!(g.result().is_none());
+    }
+
+    #[test]
+    fn change_then_revert_still_invalidates() {
+        let mut g = TestGate::default();
+        run(&mut g, res(true, true));
+        g.touch(); // edit
+        g.touch(); // revert to the tested value
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+    }
+
+    #[test]
+    fn pending_success_cannot_validate_edited_input() {
+        let mut g = TestGate::default();
+        let t = g.begin();
+        g.touch(); // user edits while the request is in flight
+        assert!(!g.finish(t, res(true, true)));
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+    }
+
+    #[test]
+    fn pending_success_cannot_validate_after_change_and_revert() {
+        let mut g = TestGate::default();
+        let t = g.begin();
+        g.touch();
+        g.touch();
+        assert!(!g.finish(t, res(true, true)));
+        assert_eq!(g.decision(), AddDecision::NeedsTest);
+    }
+
+    #[test]
+    fn stale_errors_are_ignored_but_current_ones_apply() {
+        let mut g = TestGate::default();
+        let stale = g.begin();
+        g.touch();
+        assert!(
+            !g.is_current(stale),
+            "error for edited input must be ignored"
+        );
+        let fresh = g.begin();
+        assert!(g.is_current(fresh));
+        assert!(!g.is_latest(stale) && g.is_latest(fresh));
+    }
+
+    #[test]
+    fn superseded_test_cannot_override_or_own_pending_state() {
+        let mut g = TestGate::default();
+        let first = g.begin();
+        let second = g.begin();
+        assert!(
+            !g.is_latest(first),
+            "an older response must not clear pending state"
+        );
+        assert!(g.finish(second, res(true, true)));
+        // The older response arrives last and is dropped.
+        assert!(!g.finish(first, res(false, false)));
+        assert_eq!(g.decision(), AddDecision::Add);
+    }
+
+    #[test]
+    fn blocked_decision_stays_blocked_until_retested() {
+        let mut g = TestGate::default();
+        run(&mut g, res(false, true));
+        // Repeated clicks cannot turn a failure into an add.
+        for _ in 0..3 {
+            assert_eq!(g.decision(), AddDecision::Blocked);
+        }
+    }
+    /// Runs the production `view_state` helper inside a render effect, with a plan-limit memo that
+    /// depends on the step like `at_account_limit` does. Returns how many times the effect re-ran
+    /// after the step changed, and the last step it saw.
+    fn view_after_step_change() -> (u32, Option<Step>) {
+        use any_spawner::Executor;
+        use leptos::reactive::effect::RenderEffect;
+        use leptos::reactive::owner::Owner;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+        let _ = Executor::init_futures_executor();
+        let owner = Owner::new();
+        owner.set();
+        let route = RwSignal::new(Step::Email);
+        let accounts = RwSignal::new(vec![1u8]);
+        let usage = RwSignal::new(Some(2u32));
+        let limit_hit = RwSignal::new(false);
+        let step = Memo::new(move |_| route.get());
+        let at_limit = Memo::new(move |_| {
+            if matches!(step.get(), Step::Notify) {
+                return false;
+            }
+            if limit_hit.get() {
+                return true;
+            }
+            let count = accounts.with(|a| a.len() as u32);
+            usage.with(|u| u.is_some_and(|max| count >= max))
+        });
+        let runs = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (counter, seen_in_effect) = (runs.clone(), seen.clone());
+        let _effect = RenderEffect::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            seen_in_effect
+                .lock()
+                .unwrap()
+                .push(view_state(step, at_limit).0);
+        });
+        Executor::poll_local();
+        let before = runs.load(Ordering::SeqCst);
+        route.set(Step::Manual);
+        Executor::poll_local();
+        let reruns = runs.load(Ordering::SeqCst) - before;
+        let last = seen.lock().unwrap().last().copied();
+        (reruns, last)
+    }
+
+    /// Regression for the second-mailbox stall: the view must re-run, and see the new step, when
+    /// the step changes while an account already exists.
+    #[test]
+    fn view_reruns_and_sees_new_step_with_an_existing_account() {
+        let (reruns, last) = view_after_step_change();
+        assert_eq!(reruns, 1);
+        assert_eq!(last, Some(Step::Manual));
     }
 }
