@@ -220,6 +220,17 @@ fn CopyField(label: &'static str, value: String) -> impl IntoView {
     }
 }
 
+/// What the onboarding view reads to decide what to draw: the step and whether the plan limit
+/// is reached. `at_limit` itself depends on `step`, and `step` MUST be read first: with the
+/// memo first, a later step change did not re-run the view when an account already existed, so
+/// the second-mailbox form never advanced past the email step. The regression test below runs
+/// this helper inside a render effect, so changing the order fails it.
+fn view_state(step: Memo<Step>, at_limit: Memo<bool>) -> (Step, bool) {
+    let current = step.get();
+    let limited = at_limit.get();
+    (current, limited)
+}
+
 #[component]
 pub fn Onboarding() -> impl IntoView {
     let app = app();
@@ -607,9 +618,9 @@ pub fn Onboarding() -> impl IntoView {
                 <div class="onboard-progress" role="status">
                     {move || pending.get().map(|label| view! { <super::ai_reply::FlowLoading label /> })}
                 </div>
-                {move || if at_account_limit.get() {
+                {move || { let (current_step, limited) = view_state(step, at_account_limit); if limited {
                     view! { <super::admin::UpgradePaywallCard /> }.into_any()
-                } else { match step.get() {
+                } else { match current_step {
                     Step::Email => view! {
                         <section class="ob-card">
                             {logo("ob-logo")}
@@ -1107,7 +1118,7 @@ pub fn Onboarding() -> impl IntoView {
                             }}
                         </section>
                     }.into_any()},
-                }}}
+                }}}}
                 <Show when=move || error.get().is_some()>
                     <p id="onboard-error" class="form-error" role="alert" tabindex="-1">{icon("alert")}{move || error.get().unwrap_or_default()}</p>
                 </Show>
@@ -1306,5 +1317,59 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(g.decision(), AddDecision::Blocked);
         }
+    }
+    /// Runs the production `view_state` helper inside a render effect, with a plan-limit memo that
+    /// depends on the step like `at_account_limit` does. Returns how many times the effect re-ran
+    /// after the step changed, and the last step it saw.
+    fn view_after_step_change() -> (u32, Option<Step>) {
+        use any_spawner::Executor;
+        use leptos::reactive::effect::RenderEffect;
+        use leptos::reactive::owner::Owner;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::{Arc, Mutex};
+        let _ = Executor::init_futures_executor();
+        let owner = Owner::new();
+        owner.set();
+        let route = RwSignal::new(Step::Email);
+        let accounts = RwSignal::new(vec![1u8]);
+        let usage = RwSignal::new(Some(2u32));
+        let limit_hit = RwSignal::new(false);
+        let step = Memo::new(move |_| route.get());
+        let at_limit = Memo::new(move |_| {
+            if matches!(step.get(), Step::Notify) {
+                return false;
+            }
+            if limit_hit.get() {
+                return true;
+            }
+            let count = accounts.with(|a| a.len() as u32);
+            usage.with(|u| u.is_some_and(|max| count >= max))
+        });
+        let runs = Arc::new(AtomicU32::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (counter, seen_in_effect) = (runs.clone(), seen.clone());
+        let _effect = RenderEffect::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            seen_in_effect
+                .lock()
+                .unwrap()
+                .push(view_state(step, at_limit).0);
+        });
+        Executor::poll_local();
+        let before = runs.load(Ordering::SeqCst);
+        route.set(Step::Manual);
+        Executor::poll_local();
+        let reruns = runs.load(Ordering::SeqCst) - before;
+        let last = seen.lock().unwrap().last().copied();
+        (reruns, last)
+    }
+
+    /// Regression for the second-mailbox stall: the view must re-run, and see the new step, when
+    /// the step changes while an account already exists.
+    #[test]
+    fn view_reruns_and_sees_new_step_with_an_existing_account() {
+        let (reruns, last) = view_after_step_change();
+        assert_eq!(reruns, 1);
+        assert_eq!(last, Some(Step::Manual));
     }
 }
