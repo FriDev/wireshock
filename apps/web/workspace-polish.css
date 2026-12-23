@@ -1167,3 +1167,18 @@
     animation: none;
   }
 }
+
+/* First-run Email step on phones (zero mailboxes, <=480px): move the provider choices up without changing text sizes or hiding the menu.
+   Everything is in normal flow and scoped to .ob-first-run, so it stops applying when the step changes. */
+@media (max-width: 480px) {
+  .onboard-inner:has(.ob-card.ob-first-run) { padding-top: calc(4px + var(--sat)); }
+  .onboard-inner:has(.ob-card.ob-first-run) .onboard-top { margin-bottom: 0; }
+  .ob-card.ob-first-run { margin-top: 0; padding: 12px 14px 16px; }
+  .ob-card.ob-first-run .ob-logo { display: none; }
+  .ob-card.ob-first-run .ob-lead { margin: 4px 0 8px; }
+  .ob-card.ob-first-run .ob-form { gap: 8px; }
+  .ob-card.ob-first-run .field { gap: 4px; }
+  .ob-card.ob-first-run .divider { margin: 8px 0 6px; }
+  .ob-card.ob-first-run .choice-list { gap: 8px; }
+  .ob-card.ob-first-run .choice-list.compact .choice { padding: 8px 12px; }
+}

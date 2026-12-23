@@ -127,6 +127,15 @@ pub fn Onboarding() -> impl IntoView {
     let notify_state = RwSignal::new(js::notif_permission());
     let limit_hit = RwSignal::new(false);
     let show_manual_email = RwSignal::new(false);
+    // First run on a narrow touch screen: don't auto-focus the email field (the keyboard would cover the provider choices).
+    // Same width as the compact first-run layout in workspace-polish.css; wider or fine-pointer screens keep autofocus.
+    let narrow_touch = web_sys::window()
+        .and_then(|w| {
+            w.match_media("(pointer: coarse) and (max-width: 480px)")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|m| m.matches());
 
     // Load saved bring-your-own OAuth clients and latest plan usage.
     spawn_local(async move {
@@ -468,14 +477,14 @@ pub fn Onboarding() -> impl IntoView {
                     view! { <super::admin::UpgradePaywallCard /> }.into_any()
                 } else { match step.get() {
                     Step::Email => view! {
-                        <section class="ob-card">
+                        <section class=if first_run { "ob-card ob-first-run" } else { "ob-card" }>
                             {logo("ob-logo")}
                             <h1 tabindex="-1">{if first_run { "Let's bring in your mail" } else { "Add an account" }}</h1>
                             <p class="ob-lead">"Gmail, Outlook, iCloud, Fastmail, or any IMAP or POP3 mailbox. We'll find the settings for you."</p>
                             <form class="ob-form" on:submit=move |ev| { ev.prevent_default(); show_manual_email.set(false); lookup(); } novalidate>
                                 <label class="field">
                                     <span>"Email address"</span>
-                                    <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus readonly=move || busy.get()
+                                    <input type="email" inputmode="email" autocomplete="email" placeholder="you@example.com" autofocus=!(first_run && narrow_touch) readonly=move || busy.get()
                                         prop:value=move || email.get() on:input=move |ev| email.set(event_target_value(&ev)) />
                                 </label>
                                 <label class="field">
