@@ -130,7 +130,11 @@ pub fn Onboarding() -> impl IntoView {
     // First run on a narrow touch screen: don't auto-focus the email field (the keyboard would cover the provider choices).
     // Same width as the compact first-run layout in workspace-polish.css; wider or fine-pointer screens keep autofocus.
     let narrow_touch = web_sys::window()
-        .and_then(|w| w.match_media("(pointer: coarse) and (max-width: 480px)").ok().flatten())
+        .and_then(|w| {
+            w.match_media("(pointer: coarse) and (max-width: 480px)")
+                .ok()
+                .flatten()
+        })
         .is_some_and(|m| m.matches());
 
     // Load saved bring-your-own OAuth clients and latest plan usage.
