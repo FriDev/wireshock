@@ -70,6 +70,36 @@ pub(crate) async fn register_push() -> Result<(), String> {
     Ok(())
 }
 
+/// Keyboard focus landed on a link inside the scrolling panel: if the panel clips it (for example only a couple of
+/// pixels are above the fold, so the browser does not scroll), bring it into view at the nearest edge, instantly.
+/// Pointer focus, page load and links that are already fully visible are left alone, and focus never moves.
+fn reveal_focused_link(ev: web_sys::FocusEvent) {
+    use wasm_bindgen::JsCast;
+    let Some(el) = ev
+        .target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+    else {
+        return;
+    };
+    let Some(panel) = el.closest(".onboard").ok().flatten() else {
+        return;
+    };
+    if !el.matches(":focus-visible").unwrap_or(false) {
+        return;
+    }
+    let (r, p) = (
+        el.get_bounding_client_rect(),
+        panel.get_bounding_client_rect(),
+    );
+    if r.top() >= p.top() && r.bottom() <= p.bottom() {
+        return;
+    }
+    let opts = web_sys::ScrollIntoViewOptions::new();
+    opts.set_block(web_sys::ScrollLogicalPosition::Nearest);
+    opts.set_behavior(web_sys::ScrollBehavior::Instant);
+    el.scroll_into_view_with_scroll_into_view_options(&opts);
+}
+
 #[component]
 fn CopyField(label: &'static str, value: String) -> impl IntoView {
     let copied = RwSignal::new(false);
@@ -769,11 +799,12 @@ pub fn Onboarding() -> impl IntoView {
                             <ol class="guide">
                                 <li>
                                     <h3>"Create an app registration"</h3>
+                                    <p>"Opens in a new tab. Come back here to copy the Name and Redirect URI."</p>
+                                    <a class="btn sm ms-app-link" href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener" on:focus=reveal_focused_link>"Open App registrations"{icon("external")}</a>
                                     <p>"Sign in to the Entra admin center and open "<b>"App registrations → New registration"</b>". Give it a name and, under "<b>"Supported account types"</b>", choose "<b>"Accounts in any organizational directory and personal Microsoft accounts"</b>"."</p>
                                     <CopyField label="Name" value="WireShock Mail".to_string() />
                                     <p>"Under "<b>"Redirect URI"</b>", pick the platform "<b>"Web"</b>" and paste this address. Then click "<b>"Register"</b>"."</p>
                                     <CopyField label="Redirect URI" value=redirect.clone() />
-                                    <a class="btn sm" href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener">"Open App registrations"{icon("external")}</a>
                                 </li>
                                 <li>
                                     <h3>"Add mail permissions"</h3>

@@ -490,3 +490,10 @@
   padding: 0;
   border: 0;
 }
+
+/* Microsoft guide "Open App registrations" link: keyboard focus ring drawn inside the box so it is never clipped
+   where the scrolling panel reveals the link flush with an edge. currentColor follows the button text in both themes. */
+.ob-card .guide a.ms-app-link:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: -3px;
+}
