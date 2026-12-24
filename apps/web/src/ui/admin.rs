@@ -9,6 +9,17 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wireshock_types::*;
 
+/// Message for a failed checkout or portal request. Only an offline or timed-out
+/// request gets billing copy, because billing requests are never retried
+/// automatically. Every server-provided error keeps its own message.
+fn billing_error_message(err: &api::ApiErr) -> String {
+    if err.is_offline() {
+        "We couldn't open Stripe. Check your connection and try again.".into()
+    } else {
+        err.message()
+    }
+}
+
 fn fmt_bytes(b: u64) -> String {
     let b = b as f64;
     if b >= 1024.0 * 1024.0 * 1024.0 {
@@ -134,7 +145,7 @@ pub(crate) fn UpgradePaywallCard(
                     return;
                 }
                 Ok(_) => error.set(Some("Could not open Stripe. Please try again.".into())),
-                Err(err) => error.set(Some(err.message())),
+                Err(err) => error.set(Some(billing_error_message(&err))),
             }
             busy.set(false);
         });
@@ -278,7 +289,7 @@ fn HostedBilling() -> impl IntoView {
             match api::post::<_, BillingLink>(path, &serde_json::json!({})).await {
                 Ok(link) if web_sys::window().is_some_and(|w| w.location().set_href(&link.url).is_ok()) => return,
                 Ok(_) => error.set(Some("Could not open Stripe. Please try again.".into())),
-                Err(err) => error.set(Some(err.message())),
+                Err(err) => error.set(Some(billing_error_message(&err))),
             }
             busy.set(false);
         });
@@ -752,5 +763,46 @@ fn PlanSelect(id: String, plan: Plan, users: RwSignal<Option<Result<Vec<AdminUse
             <option value="free">"Free"</option>
             <option value="pro">"Pro"</option>
         </select>
+    }
+}
+
+#[cfg(test)]
+mod billing_error_tests {
+    use super::billing_error_message;
+    use crate::api::ApiErr;
+
+    fn http(status: u16, code: &str, message: &str) -> ApiErr {
+        ApiErr::Http { status, code: code.into(), message: message.into() }
+    }
+
+    #[test]
+    fn offline_gets_billing_copy() {
+        assert_eq!(
+            billing_error_message(&ApiErr::Offline),
+            "We couldn't open Stripe. Check your connection and try again."
+        );
+    }
+
+    #[test]
+    fn server_errors_keep_their_message() {
+        let lock = "A billing request is already in progress. Try again in a moment.";
+        let down = "Billing is temporarily unavailable. Please try again.";
+        assert_eq!(billing_error_message(&http(409, "conflict", lock)), lock);
+        assert_eq!(billing_error_message(&http(503, "billing_unavailable", down)), down);
+        assert_eq!(
+            billing_error_message(&http(500, "", "")),
+            "The server returned an error (500)."
+        );
+        for err in [ApiErr::Unauthorized, ApiErr::Decode("x".into())] {
+            assert_eq!(billing_error_message(&err), err.message());
+        }
+    }
+
+    #[test]
+    fn shared_offline_copy_is_unchanged() {
+        assert_eq!(
+            ApiErr::Offline.message(),
+            "You're offline. We'll retry when the connection is back."
+        );
     }
 }
