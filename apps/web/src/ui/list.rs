@@ -1372,12 +1372,25 @@ fn LocalDrafts() -> impl IntoView {
     }
 }
 
+/// Troubleshooting guide for an OAuth account that needs reconnecting, as (link text, URL).
+/// Keyed on `auth_kind`, which the server derives from the stored credentials, and never on
+/// `provider`, which the client supplies and can disagree with the credentials (an app-password
+/// Gmail account has provider Gmail). Password accounts get no OAuth help. There is deliberately
+/// no wildcard arm: a new `AuthKind` must decide here. The link text does not assume a cause.
+fn recovery_guide(kind: AuthKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        AuthKind::Password => None,
+        AuthKind::GmailOauth => Some(("Open Google troubleshooting", "https://wireshock.com/guides/gmail-oauth#trouble")),
+        AuthKind::MicrosoftOauth => Some(("Open Microsoft troubleshooting", "https://wireshock.com/guides/outlook-oauth#trouble")),
+    }
+}
+
 #[component]
 fn ReauthBanner(acc: Account) -> impl IntoView {
     let app = app();
     let id = acc.id.clone();
     let busy = RwSignal::new(false);
-    let reconnect = move |_| {
+    let reconnect = move |_: leptos::ev::MouseEvent| {
         let id = id.clone();
         busy.set(true);
         spawn_local(async move {
@@ -1395,16 +1408,28 @@ fn ReauthBanner(acc: Account) -> impl IntoView {
             busy.set(false);
         });
     };
-    let msg = match &acc.status {
-        AccountStatus::AuthError { message } => message.clone(),
-        _ => String::new(),
-    };
+    // Email, current AuthError message and troubleshooting link are derived together from the CURRENT
+    // account (looked up by id), not from the snapshot the list handed us when the banner was created.
+    // The memo holds only these three values, so unrelated account updates (sync time, colour, ...)
+    // neither re-render the banner nor re-announce the alert. If the account is no longer in
+    // AuthError, or is gone, nothing is shown.
+    let current_id = acc.id.clone();
+    let current = Memo::new(move |_| {
+        app.accounts.with(|l| {
+            l.iter().find(|x| x.id == current_id).and_then(|x| match &x.status {
+                AccountStatus::AuthError { message } => Some((x.email.clone(), message.clone(), recovery_guide(x.auth_kind))),
+                _ => None,
+            })
+        })
+    });
     view! {
-        <div class="banner warn" role="alert">
-            {icon("alert")}
-            <span><strong>{acc.email.clone()}</strong>" needs to be reconnected. "{msg}</span>
-            <button class="btn sm" disabled=move || busy.get() on:click=reconnect>"Reconnect"</button>
-        </div>
+        {move || current.get().map(|(email, msg, guide)| { let has_guide = guide.is_some(); view! {
+            <div class="banner warn" role="alert">
+                {icon("alert")}
+                <span class:banner-text=move || has_guide><strong>{email}</strong>" needs to be reconnected. "{msg}{guide.map(|(label, href)| view! { <a class="btn banner-link" href=href target="_blank" rel="noopener noreferrer">{label}{icon("external")}</a> })}</span>
+                <button class="btn sm" disabled=move || busy.get() on:click=reconnect.clone()>"Reconnect"</button>
+            </div>
+        } })}
     }
 }
 
