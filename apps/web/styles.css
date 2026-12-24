@@ -1031,6 +1031,36 @@ textarea:focus {
 .banner.warn .i {
   color: var(--warning);
 }
+/* Banners with a troubleshooting link: the text column may shrink and wrap (long addresses break), the link wraps inside the column (a word may break only when the column is narrower than the word) instead of forcing it wider, and Reconnect keeps its width. */
+.banner .banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.banner .banner-text + .btn {
+  flex: none;
+}
+.banner .banner-link {
+  display: flex;
+  justify-content: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: 38px;
+  margin-top: 6px;
+  padding-block: 8px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.banner .banner-link .i {
+  flex: none;
+}
+@media (pointer: coarse) {
+  .banner .banner-link {
+    min-height: 44px;
+  }
+}
 
 .local-drafts {
   margin: 0 12px 8px;
